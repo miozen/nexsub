@@ -109,12 +109,21 @@ describe("Worker HTTP and scheduled runtime loop", () => {
     expect(summary.schemaStatus).toBe("compatible");
     expect(summary.writable).toBe(true);
 
-    // Ensure no premature business tables were created
+    // Ensure scheduled handler creates zero business rows or premature S03+ tables
+    const billCount = await testEnv.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM bills`,
+    ).first<{ cnt: number }>();
+    const subCount = await testEnv.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM subscriptions`,
+    ).first<{ cnt: number }>();
+    expect(billCount?.cnt).toBe(0);
+    expect(subCount?.cnt).toBe(0);
+
     const tables = await testEnv.DB.prepare(
       `SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC`,
     ).all<{ name: string }>();
     const names = tables.results.map((r) => r.name);
-    expect(names).not.toContain("bills");
-    expect(names).not.toContain("subscriptions");
+    expect(names).not.toContain("settlements");
+    expect(names).not.toContain("outbox");
   });
 });

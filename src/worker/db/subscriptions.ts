@@ -1,0 +1,829 @@
+import {
+  computeOccurrenceStart,
+  isValidIsoDate,
+  type CycleUnit,
+} from "../../domain/cycles/calendar";
+import {
+  isValidBillingMode,
+  isValidBusinessType,
+  isValidCycleUnit,
+  resolveInheritedOffsets,
+  validateMinorAmount,
+} from "../../domain/subscriptions/rules";
+import { resolvePlatformIconKey } from "../../domain/system/referenceSeed";
+import type {
+  BillingMode,
+  BusinessType,
+  CycleScheduleItem,
+  SubscriptionItem,
+  SubscriptionStatus,
+} from "../../shared/api";
+import { prepareAuditStatement } from "./audit";
+import { readPreferences } from "./settings";
+
+interface SubscriptionRow {
+  id: string;
+  name: string;
+  platform_id: string | null;
+  category_id: string | null;
+  business_type: BusinessType;
+  billing_mode: BillingMode;
+  plan_name: string;
+  region_code: string | null;
+  account_identifier: string;
+  amount_minor: number;
+  currency_code: string;
+  payment_method_note: string;
+  auto_renew: number;
+  status: SubscriptionStatus;
+  lead_days_override: number | null;
+  due_offset_days_override: number | null;
+  renewal_remind_days_override: number | null;
+  notes: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+  plat_icon_key: string | null;
+  plat_cat_icon_key: string | null;
+  cat_icon_key: string | null;
+  car_id: string | null;
+  sched_id: string | null;
+  sched_anchor_date: string | null;
+  sched_unit: CycleUnit | null;
+  sched_interval: number | null;
+  sched_next_index: number | null;
+  sched_last_issued_start_date: string | null;
+  sched_status: "active" | "paused" | "ended" | null;
+  sched_timezone_snapshot: string | null;
+}
+
+function mapSchedule(row: SubscriptionRow): CycleScheduleItem | null {
+  if (
+    !row.sched_id ||
+    !row.sched_anchor_date ||
+    !row.sched_unit ||
+    row.sched_interval === null ||
+    row.sched_next_index === null ||
+    !row.sched_status ||
+    !row.sched_timezone_snapshot
+  ) {
+    return null;
+  }
+
+  const nextStartDate =
+    row.sched_status === "active"
+      ? computeOccurrenceStart(
+          row.sched_anchor_date,
+          row.sched_unit,
+          row.sched_interval,
+          row.sched_next_index,
+        )
+      : null;
+
+  return {
+    id: row.sched_id,
+    subjectType: "subscription",
+    subjectId: row.id,
+    anchorDate: row.sched_anchor_date,
+    cycleUnit: row.sched_unit,
+    cycleInterval: row.sched_interval,
+    nextIndex: row.sched_next_index,
+    lastIssuedStartDate: row.sched_last_issued_start_date,
+    nextStartDate,
+    status: row.sched_status,
+    timezoneSnapshot: row.sched_timezone_snapshot,
+  };
+}
+
+export async function listSubscriptions(
+  db: D1Database,
+): Promise<SubscriptionItem[]> {
+  const prefs = await readPreferences(db);
+  const rows = await db
+    .prepare(
+      `SELECT s.*,
+              p.icon_key AS plat_icon_key,
+              pc.icon_key AS plat_cat_icon_key,
+              c.icon_key AS cat_icon_key,
+              car.id AS car_id,
+              cs.id AS sched_id,
+              cs.anchor_date AS sched_anchor_date,
+              cs.cycle_unit AS sched_unit,
+              cs.cycle_interval AS sched_interval,
+              cs.next_index AS sched_next_index,
+              cs.last_issued_start_date AS sched_last_issued_start_date,
+              cs.status AS sched_status,
+              cs.timezone_snapshot AS sched_timezone_snapshot
+       FROM subscriptions s
+       LEFT JOIN reference_platforms p ON p.id = s.platform_id
+       LEFT JOIN reference_categories pc ON pc.id = p.category_id
+       LEFT JOIN reference_categories c ON c.id = s.category_id
+       LEFT JOIN cars car ON car.subscription_id = s.id
+       LEFT JOIN cycle_schedules cs ON cs.subject_type = 'subscription' AND cs.subject_id = s.id
+       ORDER BY CASE s.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, s.name ASC`,
+    )
+    .all<SubscriptionRow>();
+
+  return rows.results.map((r) => {
+    const resolvedOffsets = resolveInheritedOffsets({
+      overrides: [
+        { leadDays: r.lead_days_override, dueOffsetDays: r.due_offset_days_override },
+      ],
+      systemLeadDays: prefs.defaultLeadDays,
+      systemDueOffsetDays: prefs.defaultDueOffsetDays,
+    });
+    const effectiveLeadDays = resolvedOffsets.ok
+      ? resolvedOffsets.leadDays
+      : prefs.defaultLeadDays;
+    const effectiveDueOffsetDays = resolvedOffsets.ok
+      ? resolvedOffsets.dueOffsetDays
+      : prefs.defaultDueOffsetDays;
+
+    return {
+      id: r.id,
+      name: r.name,
+      platformId: r.platform_id,
+      categoryId: r.category_id,
+      effectiveIconKey: resolvePlatformIconKey(
+        r.plat_icon_key,
+        r.cat_icon_key ?? r.plat_cat_icon_key,
+      ),
+      businessType: r.business_type,
+      billingMode: r.billing_mode,
+      planName: r.plan_name,
+      regionCode: r.region_code,
+      accountIdentifier: r.account_identifier,
+      amountMinor: r.amount_minor,
+      currencyCode: r.currency_code,
+      paymentMethodNote: r.payment_method_note,
+      autoRenew: r.auto_renew === 1,
+      status: r.status,
+      leadDaysOverride: r.lead_days_override,
+      dueOffsetDaysOverride: r.due_offset_days_override,
+      renewalRemindDaysOverride: r.renewal_remind_days_override,
+      effectiveLeadDays,
+      effectiveDueOffsetDays,
+      notes: r.notes,
+      version: r.version,
+      schedule: mapSchedule(r),
+      carId: r.car_id,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  });
+}
+
+export async function createSubscription(params: {
+  db: D1Database;
+  name: string;
+  platformId?: string | null;
+  categoryId?: string | null;
+  businessType: string;
+  billingMode: string;
+  planName?: string;
+  regionCode?: string | null;
+  accountIdentifier?: string;
+  amountMinor: number;
+  currencyCode: string;
+  paymentMethodNote?: string;
+  autoRenew?: boolean;
+  leadDaysOverride?: number | null;
+  dueOffsetDaysOverride?: number | null;
+  renewalRemindDaysOverride?: number | null;
+  notes?: string;
+  anchorDate?: string;
+  cycleUnit?: string;
+  cycleInterval?: number;
+  requestId: string;
+}): Promise<
+  | { ok: true; subscriptionId: string }
+  | { ok: false; code: "BAD_INPUT" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const name = params.name.trim();
+  if (name.length < 1 || name.length > 80) {
+    return { ok: false, code: "BAD_INPUT", message: "订阅名称长度须为 1–80 个字符。" };
+  }
+  if (!isValidBusinessType(params.businessType)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的业务类型。" };
+  }
+  if (!isValidBillingMode(params.billingMode)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的计费方式。" };
+  }
+
+  const amountMinor = params.billingMode === "free" ? 0 : params.amountMinor;
+  if (!validateMinorAmount(amountMinor)) {
+    return { ok: false, code: "BAD_INPUT", message: "订阅金额必须为合法的非负最小单位整数。" };
+  }
+
+  const currencyCode = params.currencyCode.trim().toUpperCase();
+  const currencyRow = await params.db
+    .prepare(`SELECT code FROM reference_currencies WHERE code = ? LIMIT 1`)
+    .bind(currencyCode)
+    .first<{ code: string }>();
+  if (!currencyRow) {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: `币种 ${currencyCode} 不存在。` };
+  }
+
+  const platformId = params.platformId?.trim() || null;
+  let resolvedCategoryId = params.categoryId?.trim() || null;
+  if (platformId) {
+    const plat = await params.db
+      .prepare(`SELECT id, category_id FROM reference_platforms WHERE id = ? LIMIT 1`)
+      .bind(platformId)
+      .first<{ id: string; category_id: string | null }>();
+    if (!plat) {
+      return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "所选平台不存在。" };
+    }
+    if (!resolvedCategoryId) {
+      resolvedCategoryId = plat.category_id;
+    }
+  }
+
+  if (resolvedCategoryId) {
+    const cat = await params.db
+      .prepare(`SELECT id FROM reference_categories WHERE id = ? LIMIT 1`)
+      .bind(resolvedCategoryId)
+      .first<{ id: string }>();
+    if (!cat) {
+      return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "所选分类不存在。" };
+    }
+  }
+
+  const prefs = await readPreferences(params.db);
+  const offsetCheck = resolveInheritedOffsets({
+    overrides: [
+      {
+        leadDays: params.leadDaysOverride ?? null,
+        dueOffsetDays: params.dueOffsetDaysOverride ?? null,
+      },
+    ],
+    systemLeadDays: prefs.defaultLeadDays,
+    systemDueOffsetDays: prefs.defaultDueOffsetDays,
+  });
+  if (!offsetCheck.ok) {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: offsetCheck.message };
+  }
+
+  const anchorDate = params.anchorDate?.trim() || new Date().toISOString().slice(0, 10);
+  if (!isValidIsoDate(anchorDate)) {
+    return { ok: false, code: "BAD_INPUT", message: "账期锚点日期必须为 yyyy-MM-dd。" };
+  }
+
+  const cycleUnit = params.cycleUnit ?? "month";
+  if (!isValidCycleUnit(cycleUnit)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的周期单位。" };
+  }
+  const cycleInterval = params.cycleInterval ?? 1;
+  if (!Number.isInteger(cycleInterval) || cycleInterval < 1 || cycleInterval > 120) {
+    return { ok: false, code: "BAD_INPUT", message: "周期步长须为 1–120 的正整数。" };
+  }
+
+  const subscriptionId = `sub_${crypto.randomUUID().slice(0, 8)}`;
+  const scheduleId = `sched_${crypto.randomUUID().slice(0, 8)}`;
+  const nowIso = new Date().toISOString();
+
+  const statements: D1PreparedStatement[] = [
+    params.db
+      .prepare(
+        `INSERT INTO subscriptions (
+           id, name, platform_id, category_id, business_type, billing_mode,
+           plan_name, region_code, account_identifier, amount_minor, currency_code,
+           payment_method_note, auto_renew, status, lead_days_override,
+           due_offset_days_override, renewal_remind_days_override, notes,
+           version, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .bind(
+        subscriptionId,
+        name,
+        platformId,
+        resolvedCategoryId,
+        params.businessType,
+        params.billingMode,
+        (params.planName ?? "").trim().slice(0, 60),
+        params.regionCode?.trim() || null,
+        (params.accountIdentifier ?? "").trim().slice(0, 120),
+        amountMinor,
+        currencyCode,
+        (params.paymentMethodNote ?? "").trim().slice(0, 80),
+        params.autoRenew === false ? 0 : 1,
+        params.leadDaysOverride ?? null,
+        params.dueOffsetDaysOverride ?? null,
+        params.renewalRemindDaysOverride ?? null,
+        (params.notes ?? "").trim().slice(0, 500),
+        nowIso,
+        nowIso,
+      ),
+    params.db
+      .prepare(
+        `INSERT INTO cycle_schedules (
+           id, subject_type, subject_id, anchor_date, cycle_unit, cycle_interval,
+           next_index, last_issued_start_date, status, timezone_snapshot,
+           version, created_at, updated_at
+         ) VALUES (?, 'subscription', ?, ?, ?, ?, 0, NULL, 'active', ?, 1, ?, ?)`,
+      )
+      .bind(
+        scheduleId,
+        subscriptionId,
+        anchorDate,
+        cycleUnit,
+        cycleInterval,
+        prefs.timezone,
+        nowIso,
+        nowIso,
+      ),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "subscription.create",
+      entityType: "subscription",
+      entityId: subscriptionId,
+      summary: `创建订阅：${name} (${params.businessType}/${params.billingMode})`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ];
+
+  await params.db.batch(statements);
+  return { ok: true, subscriptionId };
+}
+
+export async function updateSubscription(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  name?: string;
+  planName?: string;
+  regionCode?: string | null;
+  accountIdentifier?: string;
+  paymentMethodNote?: string;
+  autoRenew?: boolean;
+  leadDaysOverride?: number | null;
+  dueOffsetDaysOverride?: number | null;
+  renewalRemindDaysOverride?: number | null;
+  notes?: string;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      code: "BAD_INPUT" | "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY";
+      message: string;
+    }
+> {
+  const existing = await params.db
+    .prepare(`SELECT * FROM subscriptions WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<SubscriptionRow>();
+
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "订阅不存在。" };
+  }
+  if (existing.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+  }
+  if (existing.status === "archived") {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "已归档订阅不可编辑。" };
+  }
+
+  const name = params.name !== undefined ? params.name.trim() : existing.name;
+  if (name.length < 1 || name.length > 80) {
+    return { ok: false, code: "BAD_INPUT", message: "订阅名称长度须为 1–80 个字符。" };
+  }
+
+  const leadDaysOverride =
+    params.leadDaysOverride !== undefined
+      ? params.leadDaysOverride
+      : existing.lead_days_override;
+  const dueOffsetDaysOverride =
+    params.dueOffsetDaysOverride !== undefined
+      ? params.dueOffsetDaysOverride
+      : existing.due_offset_days_override;
+
+  const prefs = await readPreferences(params.db);
+  const offsetCheck = resolveInheritedOffsets({
+    overrides: [{ leadDays: leadDaysOverride, dueOffsetDays: dueOffsetDaysOverride }],
+    systemLeadDays: prefs.defaultLeadDays,
+    systemDueOffsetDays: prefs.defaultDueOffsetDays,
+  });
+  if (!offsetCheck.ok) {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: offsetCheck.message };
+  }
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  try {
+    await params.db.batch([
+      params.db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+        )
+        .bind(guardId, params.id, params.expectedVersion),
+      params.db
+        .prepare(
+          `UPDATE subscriptions
+           SET name = ?, plan_name = ?, region_code = ?, account_identifier = ?,
+               payment_method_note = ?, auto_renew = ?, lead_days_override = ?,
+               due_offset_days_override = ?, renewal_remind_days_override = ?,
+               notes = ?, version = version + 1, updated_at = ?
+           WHERE id = ? AND version = ?`,
+        )
+        .bind(
+          name,
+          params.planName !== undefined
+            ? params.planName.trim().slice(0, 60)
+            : existing.plan_name,
+          params.regionCode !== undefined ? params.regionCode : existing.region_code,
+          params.accountIdentifier !== undefined
+            ? params.accountIdentifier.trim().slice(0, 120)
+            : existing.account_identifier,
+          params.paymentMethodNote !== undefined
+            ? params.paymentMethodNote.trim().slice(0, 80)
+            : existing.payment_method_note,
+          params.autoRenew !== undefined
+            ? params.autoRenew
+              ? 1
+              : 0
+            : existing.auto_renew,
+          leadDaysOverride,
+          dueOffsetDaysOverride,
+          params.renewalRemindDaysOverride !== undefined
+            ? params.renewalRemindDaysOverride
+            : existing.renewal_remind_days_override,
+          params.notes !== undefined
+            ? params.notes.trim().slice(0, 500)
+            : existing.notes,
+          nowIso,
+          params.id,
+          params.expectedVersion,
+        ),
+      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "subscription.update",
+        entityType: "subscription",
+        entityId: params.id,
+        summary: `更新订阅资料：${name}`,
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("check") || msg.includes("constraint")) {
+      return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+    }
+    throw err;
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Revise future subscription schedule/price without altering already-issued bills (D59, D258).
+ */
+export async function reviseSubscriptionSchedule(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  effectiveFrom: string;
+  cycleUnit: string;
+  cycleInterval: number;
+  amountMinor: number;
+  currencyCode: string;
+  priceConfirmed: boolean;
+  reason?: string;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      code: "BAD_INPUT" | "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY";
+      message: string;
+    }
+> {
+  if (!isValidIsoDate(params.effectiveFrom)) {
+    return { ok: false, code: "BAD_INPUT", message: "生效日期必须为 yyyy-MM-dd。" };
+  }
+  if (!isValidCycleUnit(params.cycleUnit)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的周期单位。" };
+  }
+  if (!Number.isInteger(params.cycleInterval) || params.cycleInterval < 1) {
+    return { ok: false, code: "BAD_INPUT", message: "周期步长须为正整数。" };
+  }
+  if (!validateMinorAmount(params.amountMinor)) {
+    return { ok: false, code: "BAD_INPUT", message: "金额不合法。" };
+  }
+
+  const sub = await params.db
+    .prepare(`SELECT * FROM subscriptions WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<SubscriptionRow>();
+  if (!sub) {
+    return { ok: false, code: "NOT_FOUND", message: "订阅不存在。" };
+  }
+  if (sub.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+  }
+
+  const sched = await params.db
+    .prepare(
+      `SELECT * FROM cycle_schedules WHERE subject_type = 'subscription' AND subject_id = ? LIMIT 1`,
+    )
+    .bind(params.id)
+    .first<{
+      id: string;
+      anchor_date: string;
+      cycle_unit: string;
+      cycle_interval: number;
+      last_issued_start_date: string | null;
+    }>();
+
+  if (!sched) {
+    return { ok: false, code: "NOT_FOUND", message: "订阅周期计划不存在。" };
+  }
+
+  const cycleChanged =
+    sched.cycle_unit !== params.cycleUnit ||
+    sched.cycle_interval !== params.cycleInterval;
+  if (cycleChanged && !params.priceConfirmed) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "变更周期必须勾选确认每期价格 (priceConfirmed)。",
+    };
+  }
+
+  if (
+    sched.last_issued_start_date &&
+    params.effectiveFrom <= sched.last_issued_start_date
+  ) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: `新周期生效日必须晚于已出账期起始日 (${sched.last_issued_start_date})，不会静默修改已出账单。`,
+    };
+  }
+
+  const nextAmount = sub.billing_mode === "free" ? 0 : params.amountMinor;
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+
+  try {
+    await params.db.batch([
+      params.db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+        )
+        .bind(guardId, params.id, params.expectedVersion),
+      params.db
+        .prepare(
+          `INSERT INTO cycle_revisions (
+             id, schedule_id, effective_from, prev_anchor_date, prev_unit, prev_interval,
+             new_anchor_date, new_unit, new_interval, new_amount_minor, new_currency_code,
+             price_confirmed, reason, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          `rev_${crypto.randomUUID().slice(0, 8)}`,
+          sched.id,
+          params.effectiveFrom,
+          sched.anchor_date,
+          sched.cycle_unit,
+          sched.cycle_interval,
+          params.effectiveFrom,
+          params.cycleUnit,
+          params.cycleInterval,
+          nextAmount,
+          params.currencyCode.trim().toUpperCase(),
+          params.priceConfirmed ? 1 : 0,
+          (params.reason ?? "").trim().slice(0, 200),
+          nowIso,
+        ),
+      params.db
+        .prepare(
+          `UPDATE cycle_schedules
+           SET anchor_date = ?, cycle_unit = ?, cycle_interval = ?, next_index = 0,
+               version = version + 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(
+          params.effectiveFrom,
+          params.cycleUnit,
+          params.cycleInterval,
+          nowIso,
+          sched.id,
+        ),
+      params.db
+        .prepare(
+          `UPDATE subscriptions
+           SET amount_minor = ?, currency_code = ?, version = version + 1, updated_at = ?
+           WHERE id = ? AND version = ?`,
+        )
+        .bind(
+          nextAmount,
+          params.currencyCode.trim().toUpperCase(),
+          nowIso,
+          params.id,
+          params.expectedVersion,
+        ),
+      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "subscription.revise_schedule",
+        entityType: "subscription",
+        entityId: params.id,
+        summary: `修订订阅未来周期自 ${params.effectiveFrom} 起 (${params.cycleInterval} ${params.cycleUnit})`,
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("check") || msg.includes("constraint")) {
+      return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+    }
+    throw err;
+  }
+
+  return { ok: true };
+}
+
+export async function pauseSubscription(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; code: "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const sub = await params.db
+    .prepare(`SELECT id, status, version, name FROM subscriptions WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; status: SubscriptionStatus; version: number; name: string }>();
+
+  if (!sub) return { ok: false, code: "NOT_FOUND", message: "订阅不存在。" };
+  if (sub.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+  }
+  if (sub.status !== "active") {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "仅运行中的订阅可暂停。" };
+  }
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  await params.db.batch([
+    params.db
+      .prepare(
+        `INSERT INTO _d1_guards (id, must_be_one)
+         SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+      )
+      .bind(guardId, params.id, params.expectedVersion),
+    params.db
+      .prepare(
+        `UPDATE subscriptions SET status = 'paused', version = version + 1, updated_at = ? WHERE id = ?`,
+      )
+      .bind(nowIso, params.id),
+    params.db
+      .prepare(
+        `UPDATE cycle_schedules SET status = 'paused', version = version + 1, updated_at = ?
+         WHERE subject_type = 'subscription' AND subject_id = ?`,
+      )
+      .bind(nowIso, params.id),
+    params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "subscription.pause",
+      entityType: "subscription",
+      entityId: params.id,
+      summary: `暂停订阅：${sub.name}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
+}
+
+export async function resumeSubscription(params: {
+  db: D1Database;
+  id: string;
+  resumeAnchorDate: string;
+  expectedVersion: number;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      code: "BAD_INPUT" | "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY";
+      message: string;
+    }
+> {
+  if (!isValidIsoDate(params.resumeAnchorDate)) {
+    return { ok: false, code: "BAD_INPUT", message: "恢复锚点日期必须为 yyyy-MM-dd。" };
+  }
+
+  const sub = await params.db
+    .prepare(`SELECT id, status, version, name FROM subscriptions WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; status: SubscriptionStatus; version: number; name: string }>();
+
+  if (!sub) return { ok: false, code: "NOT_FOUND", message: "订阅不存在。" };
+  if (sub.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+  }
+  if (sub.status !== "paused") {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "仅已暂停的订阅可恢复。" };
+  }
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  await params.db.batch([
+    params.db
+      .prepare(
+        `INSERT INTO _d1_guards (id, must_be_one)
+         SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+      )
+      .bind(guardId, params.id, params.expectedVersion),
+    params.db
+      .prepare(
+        `UPDATE subscriptions SET status = 'active', version = version + 1, updated_at = ? WHERE id = ?`,
+      )
+      .bind(nowIso, params.id),
+    params.db
+      .prepare(
+        `UPDATE cycle_schedules
+         SET anchor_date = ?, next_index = 0, status = 'active', version = version + 1, updated_at = ?
+         WHERE subject_type = 'subscription' AND subject_id = ?`,
+      )
+      .bind(params.resumeAnchorDate, nowIso, params.id),
+    params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "subscription.resume",
+      entityType: "subscription",
+      entityId: params.id,
+      summary: `恢复订阅 ${sub.name}，新账期锚点 ${params.resumeAnchorDate}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
+}
+
+export async function archiveSubscription(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; code: "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const sub = await params.db
+    .prepare(`SELECT id, status, version, name FROM subscriptions WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; status: SubscriptionStatus; version: number; name: string }>();
+
+  if (!sub) return { ok: false, code: "NOT_FOUND", message: "订阅不存在。" };
+  if (sub.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+  }
+  if (sub.status === "archived") {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "订阅已归档。" };
+  }
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  await params.db.batch([
+    params.db
+      .prepare(
+        `INSERT INTO _d1_guards (id, must_be_one)
+         SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+      )
+      .bind(guardId, params.id, params.expectedVersion),
+    params.db
+      .prepare(
+        `UPDATE subscriptions SET status = 'archived', version = version + 1, updated_at = ? WHERE id = ?`,
+      )
+      .bind(nowIso, params.id),
+    params.db
+      .prepare(
+        `UPDATE cycle_schedules SET status = 'ended', version = version + 1, updated_at = ?
+         WHERE subject_type = 'subscription' AND subject_id = ?`,
+      )
+      .bind(nowIso, params.id),
+    params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "subscription.archive",
+      entityType: "subscription",
+      entityId: params.id,
+      summary: `归档订阅：${sub.name}（保留全部历史）`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
+}

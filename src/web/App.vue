@@ -9,13 +9,18 @@ import {
 } from "./api/client";
 import { fetchHealthStatus } from "./api/health";
 import AuthGateView from "./views/AuthGateView.vue";
+import BillsPreviewView from "./views/BillsPreviewView.vue";
+import CarsMembersView from "./views/CarsMembersView.vue";
 import SettingsView from "./views/SettingsView.vue";
+import SubscriptionsView from "./views/SubscriptionsView.vue";
 
 const loading = ref(true);
 const health = ref<HealthStatusData | null>(null);
 const session = ref<SessionStatusData | null>(null);
 const bootError = ref<string | null>(null);
-const activePage = ref<"overview" | "settings">("overview");
+const activePage = ref<
+  "overview" | "subscriptions" | "cars" | "bills" | "settings"
+>("overview");
 
 function applyTheme(theme: ThemePreference): void {
   const root = document.documentElement;
@@ -158,6 +163,30 @@ onMounted(() => {
             <button
               type="button"
               class="nav-btn"
+              :class="{ active: activePage === 'subscriptions' }"
+              @click="activePage = 'subscriptions'"
+            >
+              订阅
+            </button>
+            <button
+              type="button"
+              class="nav-btn"
+              :class="{ active: activePage === 'cars' }"
+              @click="activePage = 'cars'"
+            >
+              合租与成员
+            </button>
+            <button
+              type="button"
+              class="nav-btn"
+              :class="{ active: activePage === 'bills' }"
+              @click="activePage = 'bills'"
+            >
+              账单预览
+            </button>
+            <button
+              type="button"
+              class="nav-btn"
               :class="{ active: activePage === 'settings' }"
               @click="activePage = 'settings'"
             >
@@ -202,6 +231,21 @@ onMounted(() => {
           当前已完成单所有者安全认证、默认系统设置、预置基础资料与参考汇率管理；订阅、合租、账单、资金与 Telegram 模块将在后续阶段逐步交付。
         </p>
       </section>
+
+      <SubscriptionsView
+        v-else-if="activePage === 'subscriptions'"
+        :maintenance-mode="session.maintenanceMode"
+      />
+
+      <CarsMembersView
+        v-else-if="activePage === 'cars'"
+        :maintenance-mode="session.maintenanceMode"
+      />
+
+      <BillsPreviewView
+        v-else-if="activePage === 'bills'"
+        :maintenance-mode="session.maintenanceMode"
+      />
 
       <SettingsView
         v-else

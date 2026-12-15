@@ -1,0 +1,447 @@
+import { applyD1Migrations, env, reset } from "cloudflare:test";
+import { afterEach, describe, expect, it } from "vitest";
+import type {
+  ApiSuccess,
+  BillBatchItem,
+  CarItem,
+  MemberItem,
+  MembershipItem,
+  SessionStatusData,
+} from "../../src/shared/api";
+import { issueDueBills, listBills } from "../../src/worker/db/bills";
+import type { WorkerBindings } from "../../src/worker/env";
+import { createApp } from "../../src/worker/http/app";
+
+type D1Migration = Parameters<typeof applyD1Migrations>[1][number];
+
+interface TestEnv extends WorkerBindings {
+  DB: D1Database;
+  TEST_MIGRATIONS: D1Migration[];
+}
+
+const testEnv = env as unknown as TestEnv;
+const BOOTSTRAP_SECRET = "bootstrap-secret-synthetic-99887766";
+const OWNER_PASSWORD = "NexSub#Owner2026!";
+
+afterEach(async () => {
+  await reset();
+});
+
+async function authClient(app: ReturnType<typeof createApp>) {
+  const configuredEnv: TestEnv = {
+    ...testEnv,
+    ADMIN_BOOTSTRAP_SECRET: BOOTSTRAP_SECRET,
+  };
+  const resp = await app.fetch(
+    new Request("https://nexsub.local/api/v1/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bootstrapSecret: BOOTSTRAP_SECRET,
+        password: OWNER_PASSWORD,
+      }),
+    }),
+    configuredEnv,
+  );
+  const body = (await resp.json()) as ApiSuccess<SessionStatusData>;
+  const cookie = resp.headers.get("set-cookie")?.split(";")[0] ?? "";
+  return {
+    env: configuredEnv,
+    cookie,
+    csrf: body.data.csrfToken ?? "",
+  };
+}
+
+describe("S02 Cars, Concurrent Seats, Join/Leave, Batches, and Global Members (AC-M01/M02/M08, AC-03/04)", () => {
+  it("prevents two concurrent requests from grabbing the last available seat (AC-M02)", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    // Free shared_host subscription with a paid car (AC-M03!)
+    const subResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Shared Host Free Cost",
+          businessType: "shared_host",
+          billingMode: "free",
+          amountMinor: 0,
+          currencyCode: "CNY",
+        }),
+      }),
+      client.env,
+    );
+    const subId = (
+      (await subResp.json()) as ApiSuccess<{ subscriptionId: string }>
+    ).data.subscriptionId;
+
+    // Car with total=3, owner=1, pending=1 -> only 1 external seat available!
+    const carResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/cars", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          subscriptionId: subId,
+          title: "1-Seat Race Car",
+          totalCapacity: 3,
+          reservedOwnerSeats: 1,
+          reservedPendingSeats: 1,
+          disabledSeats: 0,
+          defaultAmountMinor: 1500,
+          currencyCode: "CNY",
+        }),
+      }),
+      client.env,
+    );
+    const carId = ((await carResp.json()) as ApiSuccess<{ carId: string }>).data.carId;
+
+    const createMember = async (displayName: string) => {
+      const r = await app.fetch(
+        new Request("https://nexsub.local/api/v1/members", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ displayName }),
+        }),
+        client.env,
+      );
+      return ((await r.json()) as ApiSuccess<MemberItem>).data.id;
+    };
+
+    const m1 = await createMember("Racer One");
+    const m2 = await createMember("Racer Two");
+
+    // Two concurrent requests race for the last seat (even without expectedCarVersion!)
+    const [j1, j2] = await Promise.all([
+      app.fetch(
+        new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            memberId: m1,
+            platformAccount: "one@example.com",
+            startDate: "2026-12-15",
+            joinChargeMode: "full_current",
+          }),
+        }),
+        client.env,
+      ),
+      app.fetch(
+        new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            memberId: m2,
+            platformAccount: "two@example.com",
+            startDate: "2026-12-15",
+            joinChargeMode: "full_current",
+          }),
+        }),
+        client.env,
+      ),
+    ]);
+
+    expect([j1.status, j2.status].sort()).toEqual([201, 409]);
+
+    const carsList = await app.fetch(
+      new Request("https://nexsub.local/api/v1/cars", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const car = ((await carsList.json()) as ApiSuccess<CarItem[]>).data[0];
+    expect(car?.seats.occupiedSeats).toBe(1);
+    expect(car?.seats.availableSeats).toBe(0);
+  });
+
+  it("handles immediate/scheduled leave, conflict flagging, re-join, and compatible bill batching (AC-M01/M02)", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    const subResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Netflix 4K",
+          platformId: "plat_netflix",
+          businessType: "shared_host",
+          billingMode: "recurring",
+          amountMinor: 6000,
+          currencyCode: "CNY",
+          anchorDate: "2026-12-01",
+        }),
+      }),
+      client.env,
+    );
+    const subId = (
+      (await subResp.json()) as ApiSuccess<{ subscriptionId: string }>
+    ).data.subscriptionId;
+
+    const carResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/cars", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          subscriptionId: subId,
+          title: "Netflix Car",
+          totalCapacity: 5,
+          reservedOwnerSeats: 1,
+          reservedPendingSeats: 0,
+          disabledSeats: 0,
+          defaultAmountMinor: 1500,
+          currencyCode: "CNY",
+        }),
+      }),
+      client.env,
+    );
+    const carId = ((await carResp.json()) as ApiSuccess<{ carId: string }>).data.carId;
+
+    const mkMember = async (name: string) => {
+      const r = await app.fetch(
+        new Request("https://nexsub.local/api/v1/members", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ displayName: name }),
+        }),
+        client.env,
+      );
+      return ((await r.json()) as ApiSuccess<MemberItem>).data.id;
+    };
+    const mA = await mkMember("Alice Quarterly");
+    const mB = await mkMember("Bob Yearly");
+    const mC = await mkMember("Charlie USD");
+
+    // Member A: quarterly starting 2027-01-01, full_current
+    const joinA = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          memberId: mA,
+          platformAccount: "alice@example.com",
+          startDate: "2027-01-01",
+          anchorDate: "2027-01-01",
+          cycleUnit: "quarter",
+          cycleInterval: 1,
+          joinChargeMode: "full_current",
+          priceMinorOverride: 4500,
+          priceConfirmed: true,
+        }),
+      }),
+      client.env,
+    );
+    expect(joinA.status).toBe(201);
+    const mshipAId = (
+      (await joinA.json()) as ApiSuccess<{ membershipId: string }>
+    ).data.membershipId;
+
+    // Member B: yearly starting same 2027-01-01, same currency & due rule -> MUST merge into SAME batch!
+    const joinB = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          memberId: mB,
+          platformAccount: "bob@example.com",
+          startDate: "2027-01-01",
+          anchorDate: "2027-01-01",
+          cycleUnit: "year",
+          cycleInterval: 1,
+          joinChargeMode: "full_current",
+          priceMinorOverride: 16000,
+          priceConfirmed: true,
+        }),
+      }),
+      client.env,
+    );
+    expect(joinB.status).toBe(201);
+
+    // Member C: different currency (USD) on same startDate -> MUST be separate batch!
+    const joinC = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          memberId: mC,
+          platformAccount: "charlie@example.com",
+          startDate: "2027-01-01",
+          anchorDate: "2027-01-01",
+          cycleUnit: "month",
+          cycleInterval: 1,
+          joinChargeMode: "full_current",
+          currencyOverride: "USD",
+          priceMinorOverride: 500,
+          priceConfirmed: true,
+        }),
+      }),
+      client.env,
+    );
+    expect(joinC.status).toBe(201);
+
+    const batchesResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/bill-batches", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const batches = (
+      (await batchesResp.json()) as ApiSuccess<BillBatchItem[]>
+    ).data;
+    expect(batches).toHaveLength(2);
+    const cnyBatch = batches.find((b) => b.currencyCode === "CNY");
+    expect(cnyBatch?.billCount).toBe(2);
+    expect(cnyBatch?.totalOriginalMinor).toBe(20500);
+    // Quarterly and yearly keep their own distinct end dates
+    expect(
+      cnyBatch?.bills.map((b) => b.serviceEndDate).sort(),
+    ).toEqual(["2027-04-01", "2028-01-01"]);
+
+    // Scheduled leave for Member A on 2027-01-01 -> flags pre-issued 2027-01-01 bill as leaveConflict!
+    const leaveResp = await app.fetch(
+      new Request(
+        `https://nexsub.local/api/v1/memberships/${mshipAId}/leave`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            effectiveDate: "2027-01-01",
+            expectedVersion: 1,
+          }),
+        },
+      ),
+      client.env,
+    );
+    expect(leaveResp.status).toBe(200);
+    const billsA = await listBills(testEnv.DB, { subjectId: mshipAId });
+    expect(billsA[0]?.leaveConflict).toBe(true);
+
+    // Confirm platform removal todo
+    const confirmResp = await app.fetch(
+      new Request(
+        `https://nexsub.local/api/v1/memberships/${mshipAId}/confirm-platform-removal`,
+        { method: "POST", headers, body: JSON.stringify({ note: "removed" }) },
+      ),
+      client.env,
+    );
+    expect(confirmResp.status).toBe(200);
+
+    // Finalize scheduled leave when date arrives -> releases seat, allows re-join as new membership
+    const finalized = await issueDueBills({
+      db: testEnv.DB,
+      asOfDate: "2027-01-01",
+      requestId: "req_finalize",
+    });
+    expect(finalized.endedScheduledLeavesCount).toBe(1);
+
+    const rejoinResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          memberId: mA,
+          platformAccount: "alice.new@example.com",
+          startDate: "2027-02-01",
+          joinChargeMode: "next_cycle",
+        }),
+      }),
+      client.env,
+    );
+    expect(rejoinResp.status).toBe(201);
+
+    const allMshipsResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/memberships", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const allMships = (
+      (await allMshipsResp.json()) as ApiSuccess<MembershipItem[]>
+    ).data;
+    expect(allMships.filter((m) => m.memberId === mA)).toHaveLength(2);
+  });
+
+  it("keeps lossless long TG IDs separate even with identical nicknames (AC-M08 / AC-04)", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    const mkMember = async (displayName: string) => {
+      const r = await app.fetch(
+        new Request("https://nexsub.local/api/v1/members", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ displayName }),
+        }),
+        client.env,
+      );
+      return ((await r.json()) as ApiSuccess<MemberItem>).data;
+    };
+
+    // Two distinct members sharing same TG display nickname "SameNick"
+    const m1 = await mkMember("Alice-One");
+    const m2 = await mkMember("Alice-Two");
+
+    // Exceeds JS MAX_SAFE_INTEGER (9007199254740991)
+    const longId1 = "9007199254740993001";
+    const longId2 = "9007199254740993002";
+
+    const b1 = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/members/${m1.id}/bind-tg`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ tgUserId: longId1, tgDisplayName: "SameNick" }),
+      }),
+      client.env,
+    );
+    expect(b1.status).toBe(200);
+
+    // Binding same TG ID to m2 rejected with 409 CONFLICT
+    const dupBind = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/members/${m2.id}/bind-tg`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ tgUserId: longId1, tgDisplayName: "SameNick" }),
+      }),
+      client.env,
+    );
+    expect(dupBind.status).toBe(409);
+
+    const b2 = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/members/${m2.id}/bind-tg`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ tgUserId: longId2, tgDisplayName: "SameNick" }),
+      }),
+      client.env,
+    );
+    expect(b2.status).toBe(200);
+
+    const listResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/members", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const members = ((await listResp.json()) as ApiSuccess<MemberItem[]>).data;
+    expect(members.find((m) => m.id === m1.id)?.tgIdentity?.tgUserId).toBe(longId1);
+    expect(members.find((m) => m.id === m2.id)?.tgIdentity?.tgUserId).toBe(longId2);
+  });
+});

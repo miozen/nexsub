@@ -29,7 +29,7 @@ export class ApiClientError extends Error {
   }
 }
 
-async function requestJson<T>(
+export async function requestJson<T>(
   path: string,
   options: {
     method?: "GET" | "POST" | "PATCH" | "DELETE";

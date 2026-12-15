@@ -68,6 +68,7 @@ describe("D1 migrations and installation metadata", () => {
     expect(appliedNames).toEqual([
       "0001_init_system_meta.sql",
       "0002_s01_2_auth_settings_seed.sql",
+      "0003_s02_subscriptions_cars_cycles.sql",
     ]);
   });
 

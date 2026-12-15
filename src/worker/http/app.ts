@@ -6,7 +6,9 @@ import { resolveRuntimeConfig, type WorkerBindings } from "../env";
 import { AppHttpError, jsonErrorResponse, successEnvelope } from "./errors";
 import type { AppVariables } from "./guards";
 import { registerAuthRoutes } from "./routesAuth";
+import { registerCarsAndMembersRoutes } from "./routesCarsMembers";
 import { registerSettingsAndOpsRoutes } from "./routesSettings";
+import { registerSubscriptionAndBillRoutes } from "./routesSubscriptions";
 
 export type NexSubHonoApp = Hono<{
   Bindings: WorkerBindings;
@@ -78,6 +80,8 @@ export function createApp(): NexSubHonoApp {
 
   registerAuthRoutes(app);
   registerSettingsAndOpsRoutes(app);
+  registerSubscriptionAndBillRoutes(app);
+  registerCarsAndMembersRoutes(app);
 
   app.all("/api/*", (c) => {
     return jsonErrorResponse(
