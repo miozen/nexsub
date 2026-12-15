@@ -6,6 +6,7 @@ import {
 import { escapeTgHtml, formatMinorAmount } from "../../domain/notifications/templates";
 import { computeAccountForecastFromDb, listAccounts } from "../db/accounts";
 import { isOwnerInitialized } from "../db/auth";
+import { sendEncryptedBackupToAdminDm } from "../db/backup";
 import { issueDueBills } from "../db/bills";
 import { checkDatabaseWriteGate } from "../db/installation";
 import { readPreferences } from "../db/settings";
@@ -557,6 +558,39 @@ export async function runScheduledCycle(params: {
     if (outboxDead > 0 || outboxUnknown > 0) {
       finalStatus = "partial_failed";
       errorSummary = `Outbox 存在 ${outboxDead} 条死信与 ${outboxUnknown} 条结果未知待核对。`;
+    }
+
+    // Phase 3.5: Lowest-priority optional encrypted backup to Admin DM (D207, D230)
+    if (
+      params.runKind !== "manual_outbox" &&
+      params.env.BACKUP_ENCRYPTION_KEY?.trim() &&
+      params.env.TELEGRAM_BOT_TOKEN?.trim()
+    ) {
+      const bSched = await db
+        .prepare(
+          `SELECT auto_backup_enabled, frequency, last_sent_at
+           FROM backup_schedule_config WHERE id = 1 LIMIT 1`,
+        )
+        .first<{
+          auto_backup_enabled: number;
+          frequency: "weekly" | "daily";
+          last_sent_at: string | null;
+        }>();
+
+      if (bSched && bSched.auto_backup_enabled === 1) {
+        const minIntervalMs =
+          bSched.frequency === "daily" ? 23 * 3600 * 1000 : 6.9 * 24 * 3600 * 1000;
+        const lastMs = bSched.last_sent_at ? Date.parse(bSched.last_sent_at) : 0;
+        if (!lastMs || now.getTime() - lastMs >= minIntervalMs) {
+          await sendEncryptedBackupToAdminDm({
+            db,
+            env: params.env,
+            backupKind: "auto_telegram_dm",
+            transport: params.transport,
+            requestId: jobRunId,
+          });
+        }
+      }
     }
 
     // Phase 4: Bounded 30-day short-lived operational log cleanup (D227, D274, AC-M11)

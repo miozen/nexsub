@@ -15,6 +15,7 @@ export interface WorkerBindings {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_API_BASE_URL?: string;
+  BACKUP_ENCRYPTION_KEY?: string;
 }
 
 export interface RuntimeConfig {

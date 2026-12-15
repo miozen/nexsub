@@ -875,6 +875,87 @@ export interface SanitizedDiagnosticsSummary {
   recentAuditErrors: AuditEventItem[];
 }
 
+export interface BackupRecordItem {
+  id: string;
+  backupKind: "manual_download" | "auto_telegram_dm" | "pre_restore_checkpoint";
+  formatVersion: number;
+  schemaVersion: number;
+  runtimeEpoch: number;
+  snapshotAt: string;
+  manifestSha256: string;
+  byteSize: number;
+  recordCounts: Record<string, number>;
+  status: "succeeded" | "failed";
+  deliveryStatus: "downloaded" | "sent" | "failed" | "local_only";
+  errorMessage: string;
+  createdAt: string;
+}
+
+export interface RestoreJobItem {
+  id: string;
+  sourceManifestSha256: string;
+  sourceSchemaVersion: number;
+  sourceSnapshotAt: string;
+  preRestoreCheckpointId: string | null;
+  previousEpoch: number;
+  newEpoch: number | null;
+  status: "previewed" | "applying" | "completed" | "failed" | "rolled_back";
+  errorMessage: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BackupScheduleConfig {
+  autoBackupEnabled: boolean;
+  frequency: "weekly" | "daily";
+  lastSentAt: string | null;
+  lastStatus: string | null;
+  keyConfigured: boolean;
+  version: number;
+  updatedAt: string;
+}
+
+export interface BackupModuleStatusData {
+  restoreState: "normal" | "restoring" | "failed";
+  schedule: BackupScheduleConfig;
+  backups: BackupRecordItem[];
+  restores: RestoreJobItem[];
+}
+
+export interface RestorePreviewResult {
+  formatVersion: number;
+  schemaVersion: number;
+  sourceEpoch: number;
+  snapshotAt: string;
+  manifestSha256: string;
+  counts: Record<string, number>;
+  billTotalsByCurrency: Array<{
+    currencyCode: string;
+    originalMinor: number;
+    finalMinor: number;
+    netSettledMinor: number;
+    remainingMinor: number;
+  }>;
+  accountBalanceSums: Array<{
+    accountId: string;
+    name: string;
+    currencyCode: string;
+    ledgerSumMinor: number;
+  }>;
+  warnings: string[];
+}
+
+export interface RestoreCommitResult {
+  restoreJobId: string;
+  checkpointBackupId: string | null;
+  previousEpoch: number;
+  newEpoch: number;
+  maintenanceMode: boolean;
+  automationPaused: boolean;
+  restoredCounts: Record<string, number>;
+}
+
+
 
 
 

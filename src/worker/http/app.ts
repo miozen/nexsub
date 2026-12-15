@@ -7,6 +7,7 @@ import { AppHttpError, jsonErrorResponse, successEnvelope } from "./errors";
 import type { AppVariables } from "./guards";
 import { registerAccountAndQrRoutes } from "./routesAccounts";
 import { registerAuthRoutes } from "./routesAuth";
+import { registerBackupAndRestoreRoutes } from "./routesBackup";
 import { registerBillingSettlementRoutes } from "./routesBills";
 import { registerCarsAndMembersRoutes } from "./routesCarsMembers";
 import { registerReportsDataAndOpsRoutes } from "./routesReports";
@@ -90,6 +91,7 @@ export function createApp(): NexSubHonoApp {
   registerBillingSettlementRoutes(app);
   registerTelegramAndSchedulerRoutes(app);
   registerReportsDataAndOpsRoutes(app);
+  registerBackupAndRestoreRoutes(app);
 
   app.all("/api/*", (c) => {
     return jsonErrorResponse(

@@ -127,11 +127,20 @@ describe("Worker HTTP and scheduled runtime loop", () => {
     expect(settlementCount?.cnt).toBe(0);
     expect(outboxCount?.cnt).toBe(0);
 
+    const backupCount = await testEnv.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM backup_records`,
+    ).first<{ cnt: number }>();
+    const restoreCount = await testEnv.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM restore_jobs`,
+    ).first<{ cnt: number }>();
+    expect(backupCount?.cnt).toBe(0);
+    expect(restoreCount?.cnt).toBe(0);
+
     const tables = await testEnv.DB.prepare(
       `SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC`,
     ).all<{ name: string }>();
     const names = tables.results.map((r) => r.name);
-    expect(names).not.toContain("backup_records");
-    expect(names).not.toContain("restore_jobs");
+    expect(names).toContain("backup_records");
+    expect(names).toContain("restore_jobs");
   });
 });

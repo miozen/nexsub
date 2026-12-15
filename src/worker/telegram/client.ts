@@ -323,4 +323,27 @@ export class TelegramApiClient {
       message_id: Number(params.messageId),
     });
   }
+
+  sendDocumentByBytes(params: {
+    chatId: string;
+    bytes: Uint8Array;
+    filename: string;
+    caption?: string;
+  }): Promise<TelegramApiResponse<Message.DocumentMessage>> {
+    const form = new FormData();
+    form.set("chat_id", params.chatId);
+    const copy = new Uint8Array(params.bytes.byteLength);
+    copy.set(params.bytes);
+    form.set(
+      "document",
+      new Blob([copy], { type: "application/octet-stream" }),
+      params.filename,
+    );
+    if (params.caption) {
+      form.set("caption", params.caption);
+    }
+    return this.invoke<Message.DocumentMessage>("sendDocument", form, {
+      isCreationSend: true,
+    });
+  }
 }

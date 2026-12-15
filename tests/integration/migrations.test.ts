@@ -72,6 +72,7 @@ describe("D1 migrations and installation metadata", () => {
       "0004_s03_billing_payments_accounts_outbox.sql",
       "0005_s04_telegram_notifications_scheduler.sql",
       "0006_s05_csv_import_batches.sql",
+      "0007_s06_backup_restore.sql",
     ]);
   });
 

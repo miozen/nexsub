@@ -15,6 +15,10 @@ export function setCsrfToken(token: string | null): void {
   currentCsrfToken = token;
 }
 
+export function getCsrfToken(): string | null {
+  return currentCsrfToken;
+}
+
 export class ApiClientError extends Error {
   public readonly status: number;
   public readonly code: string;

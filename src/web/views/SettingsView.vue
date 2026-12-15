@@ -3,15 +3,18 @@ import { computed, onMounted, reactive, ref } from "vue";
 import { LOCAL_ICON_KEYS } from "../../domain/system/referenceSeed";
 import type {
   AuditEventItem,
+  BackupModuleStatusData,
   CsvImportPreviewResult,
   LocalIconKey,
   OpsStatusData,
   ReferenceDataBundle,
+  RestorePreviewResult,
   SessionStatusData,
   SystemPreferences,
 } from "../../shared/api";
 import {
   ApiClientError,
+  getCsrfToken,
   createCategoryItem,
   createCurrencyItem,
   createPlatformItem,
@@ -39,6 +42,13 @@ import {
   previewSubscriptionsCsvApi,
   runShortTermCleanupApi,
 } from "../api/s05";
+import {
+  commitRestoreApi,
+  getBackupStatusApi,
+  previewRestoreApi,
+  sendBackupToTelegramApi,
+  updateBackupScheduleApi,
+} from "../api/s06";
 import LocalIcon from "../components/LocalIcon.vue";
 
 const props = defineProps<{
@@ -373,6 +383,107 @@ async function loadAuditEvents(): Promise<void> {
       limit: 50,
     });
   }, "审计日志已刷新。");
+}
+
+const backupStatus = ref<BackupModuleStatusData | null>(null);
+const backupPassphrase = ref("");
+const restoreFileBase64 = ref("");
+const restorePreview = ref<RestorePreviewResult | null>(null);
+const restoreConfirmChecked = ref(false);
+const restoreConfirmPassword = ref("");
+
+async function loadBackupStatus(): Promise<void> {
+  await runAction(async () => {
+    backupStatus.value = await getBackupStatusApi();
+  }, "备份与恢复状态已加载。");
+}
+
+async function handleExportEncryptedBackup(): Promise<void> {
+  await runAction(async () => {
+    const csrf = getCsrfToken();
+    const resp = await fetch("/api/v1/backups/export", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+      },
+      body: JSON.stringify(
+        backupPassphrase.value.trim() ? { keyPassphrase: backupPassphrase.value.trim() } : {},
+      ),
+    });
+    if (!resp.ok) {
+      const errJson = (await resp.json()) as { error?: { message?: string } };
+      throw new Error(errJson.error?.message ?? `备份导出失败 (${resp.status})`);
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "nexsub-backup.nxbk";
+    a.click();
+    URL.revokeObjectURL(url);
+    backupStatus.value = await getBackupStatusApi();
+  }, "全量加密备份包已生成并下载。");
+}
+
+async function handleToggleAutoBackup(): Promise<void> {
+  if (!backupStatus.value) return;
+  await runAction(async () => {
+    await updateBackupScheduleApi({
+      autoBackupEnabled: !backupStatus.value?.schedule.autoBackupEnabled,
+      frequency: backupStatus.value?.schedule.frequency ?? "weekly",
+    });
+    backupStatus.value = await getBackupStatusApi();
+  }, "自动加密备份配置已更新。");
+}
+
+async function handleSendBackupDm(): Promise<void> {
+  await runAction(async () => {
+    await sendBackupToTelegramApi(backupPassphrase.value.trim() || undefined);
+    backupStatus.value = await getBackupStatusApi();
+  }, "已发送加密全量备份至管理员 Telegram 私聊。");
+}
+
+async function handleRestoreFileSelect(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  const buf = new Uint8Array(await file.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < buf.length; i += 1) {
+    bin += String.fromCharCode(buf[i] ?? 0);
+  }
+  restoreFileBase64.value = btoa(bin);
+  restorePreview.value = null;
+}
+
+async function handlePreviewRestore(): Promise<void> {
+  await runAction(async () => {
+    restorePreview.value = await previewRestoreApi({
+      backupBase64: restoreFileBase64.value,
+      keyPassphrase: backupPassphrase.value.trim() || undefined,
+    });
+  }, "备份包校验通过，请核对预览统计后决定是否替换恢复。");
+}
+
+async function handleCommitRestore(): Promise<void> {
+  await runAction(async () => {
+    const res = await commitRestoreApi({
+      backupBase64: restoreFileBase64.value,
+      keyPassphrase: backupPassphrase.value.trim() || undefined,
+      currentPassword: restoreConfirmPassword.value,
+      confirmed: restoreConfirmChecked.value,
+    });
+    restoreConfirmPassword.value = "";
+    restoreConfirmChecked.value = false;
+    restorePreview.value = null;
+    restoreFileBase64.value = "";
+    emit("maintenanceChanged", res.maintenanceMode);
+    backupStatus.value = await getBackupStatusApi();
+    opsStatus.value = await getOpsStatus();
+    notice.value = `恢复完成：新代次 Epoch ${res.newEpoch}，已自动锁定只读维护态，请核实后手工解除。`;
+  }, "替换式恢复执行完成。");
 }
 
 onMounted(() => {
@@ -1043,6 +1154,99 @@ onMounted(() => {
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- S06: 全量加密备份与替换式恢复 -->
+    <section class="card stack">
+      <div class="card-header">
+        <h2 class="card-title">全量加密备份与替换式恢复</h2>
+        <div class="row-gap">
+          <button class="button button-small button-ghost" type="button" @click="loadBackupStatus">
+            刷新备份状态
+          </button>
+          <button class="button button-small" type="button" :disabled="saving" @click="handleExportEncryptedBackup">
+            导出加密备份 (.nxbk)
+          </button>
+          <button
+            class="button button-small button-ghost"
+            type="button"
+            :disabled="saving"
+            @click="handleSendBackupDm"
+          >
+            加密发送至管理员私聊
+          </button>
+        </div>
+      </div>
+
+      <div class="form-grid">
+        <label class="field">
+          <span>独立备份加密/解密密钥（可选覆盖，至少 16 位；不填写则使用部署 Secret）</span>
+          <input
+            v-model="backupPassphrase"
+            type="password"
+            placeholder="建议独立离线保管，与登录密码分开"
+          />
+        </label>
+        <div v-if="backupStatus" class="field">
+          <span>自动私聊备份（默认关）</span>
+          <div class="row-gap">
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleToggleAutoBackup"
+            >
+              {{ backupStatus.schedule.autoBackupEnabled ? `已开启 (${backupStatus.schedule.frequency})` : "已关闭（点击开启）" }}
+            </button>
+            <span class="muted">恢复状态：{{ backupStatus.restoreState }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="stack">
+        <strong>替换式恢复（需预览校验、二次确认及管理员密码，恢复后将生成新代次并保持维护态）</strong>
+        <input type="file" accept=".nxbk,application/octet-stream" @change="handleRestoreFileSelect" />
+        <div class="row-gap">
+          <button
+            class="button button-small button-ghost"
+            type="button"
+            :disabled="saving || !restoreFileBase64"
+            @click="handlePreviewRestore"
+          >
+            校验并预览恢复包
+          </button>
+        </div>
+
+        <div v-if="restorePreview" class="notice stack">
+          <div>
+            快照时间：{{ restorePreview.snapshotAt }} · Schema v{{ restorePreview.schemaVersion }} · 原代次 Epoch {{ restorePreview.sourceEpoch }}
+          </div>
+          <div class="muted">
+            表记录统计：{{ JSON.stringify(restorePreview.counts) }}
+          </div>
+          <div v-for="w in restorePreview.warnings" :key="w" class="warn-box">{{ w }}</div>
+          <div class="form-grid">
+            <label class="field">
+              <span>管理员密码二次确认</span>
+              <input v-model="restoreConfirmPassword" type="password" placeholder="输入当前管理员密码" />
+            </label>
+            <label class="row-gap">
+              <input v-model="restoreConfirmChecked" type="checkbox" style="width: auto" />
+              <span>确认以替换方式覆盖当前业务数据（保留认证与会话，旧 TG 按钮将作废）</span>
+            </label>
+          </div>
+          <div>
+            <button
+              class="button button-small button-warn"
+              type="button"
+              :disabled="saving || !restoreConfirmChecked || !restoreConfirmPassword"
+              @click="handleCommitRestore"
+            >
+              执行替换式恢复
+            </button>
+          </div>
         </div>
       </div>
     </section>
