@@ -23,6 +23,12 @@ export default tseslint.config(
     },
   },
   {
+    files: ["**/*.ts", "**/*.vue"],
+    rules: {
+      "no-undef": "off",
+    },
+  },
+  {
     rules: {
       "@typescript-eslint/no-unused-vars": [
         "error",
@@ -34,6 +40,7 @@ export default tseslint.config(
       "vue/multi-word-component-names": "off",
       "vue/max-attributes-per-line": "off",
       "vue/singleline-html-element-content-newline": "off",
+      "vue/html-self-closing": "off",
     },
   },
 );

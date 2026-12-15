@@ -8,6 +8,7 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
+import { CURRENT_SCHEMA_VERSION } from "../../src/domain/system/schema";
 import type { ApiErrorBody, ApiSuccess, HealthStatusData } from "../../src/shared/api";
 import { createApp } from "../../src/worker/http/app";
 import type { WorkerBindings } from "../../src/worker/env";
@@ -42,6 +43,10 @@ describe("Worker HTTP and scheduled runtime loop", () => {
     expect(body.data.checks.database).toBe("error");
     expect(body.data.checks.schema).toBe("uninitialized");
     expect(body.data.checks.schemaVersion).toBeNull();
+
+    // Uninitialized DB must reject /api/v1/auth/session cleanly with 503
+    const sessionResp = await SELF.fetch("https://nexsub.local/api/v1/auth/session");
+    expect(sessionResp.status).toBe(503);
   });
 
   it("handles missing DB binding safely without crashing", async () => {
@@ -69,7 +74,7 @@ describe("Worker HTTP and scheduled runtime loop", () => {
     expect(healthBody.data.status).toBe("ok");
     expect(healthBody.data.checks.database).toBe("connected");
     expect(healthBody.data.checks.schema).toBe("compatible");
-    expect(healthBody.data.checks.schemaVersion).toBe(1);
+    expect(healthBody.data.checks.schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
     expect(healthBody.data.checks.maintenanceMode).toBe(false);
 
     // Unknown API route must return structured 404 JSON, never HTML
@@ -104,7 +109,7 @@ describe("Worker HTTP and scheduled runtime loop", () => {
     expect(summary.schemaStatus).toBe("compatible");
     expect(summary.writable).toBe(true);
 
-    // Ensure no unexpected tables or business rows were created
+    // Ensure no premature business tables were created
     const tables = await testEnv.DB.prepare(
       `SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC`,
     ).all<{ name: string }>();

@@ -1,5 +1,6 @@
 import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
+import { CURRENT_SCHEMA_VERSION } from "../../src/domain/system/schema";
 import {
   checkDatabaseWriteGate,
   readInstallationState,
@@ -32,13 +33,13 @@ describe("D1 migrations and installation metadata", () => {
     expect(appliedBefore).toEqual([]);
   });
 
-  it("applies migrations idempotently without overwriting existing metadata", async () => {
+  it("applies sequential migrations idempotently without overwriting existing metadata", async () => {
     await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
 
     const firstState = await readInstallationState(testEnv.DB);
     expect(firstState.status).toBe("connected");
     expect(firstState.installation).not.toBeNull();
-    expect(firstState.installation?.schemaVersion).toBe(1);
+    expect(firstState.installation?.schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
     expect(firstState.installation?.runtimeEpoch).toBe(1);
     expect(firstState.installation?.maintenanceMode).toBe(false);
     expect(firstState.installation?.automationPaused).toBe(false);
@@ -61,20 +62,30 @@ describe("D1 migrations and installation metadata", () => {
     const afterState = await readInstallationState(testEnv.DB);
     expect(afterState.installation?.runtimeEpoch).toBe(7);
     expect(afterState.installation?.maintenanceMode).toBe(true);
+    expect(afterState.installation?.schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
 
     const appliedNames = await listAppliedMigrations(testEnv.DB);
-    expect(appliedNames).toEqual(["0001_init_system_meta.sql"]);
+    expect(appliedNames).toEqual([
+      "0001_init_system_meta.sql",
+      "0002_s01_2_auth_settings_seed.sql",
+    ]);
   });
 
   it("enforces schema compatibility and maintenance write gates", async () => {
     await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
 
-    const okGate = await checkDatabaseWriteGate(testEnv.DB, 1);
+    const okGate = await checkDatabaseWriteGate(
+      testEnv.DB,
+      CURRENT_SCHEMA_VERSION,
+    );
     expect(okGate.dbStatus).toBe("connected");
     expect(okGate.compatibility.compatible).toBe(true);
     expect(okGate.compatibility.writable).toBe(true);
 
-    const versionMismatch = await checkDatabaseWriteGate(testEnv.DB, 2);
+    const versionMismatch = await checkDatabaseWriteGate(
+      testEnv.DB,
+      CURRENT_SCHEMA_VERSION + 1,
+    );
     expect(versionMismatch.compatibility.compatible).toBe(false);
     expect(versionMismatch.compatibility.writable).toBe(false);
     expect(versionMismatch.compatibility.status).toBe("incompatible");
@@ -83,7 +94,10 @@ describe("D1 migrations and installation metadata", () => {
       `UPDATE installation SET maintenance_mode = 1 WHERE id = 1`,
     ).run();
 
-    const maintenanceGate = await checkDatabaseWriteGate(testEnv.DB, 1);
+    const maintenanceGate = await checkDatabaseWriteGate(
+      testEnv.DB,
+      CURRENT_SCHEMA_VERSION,
+    );
     expect(maintenanceGate.compatibility.compatible).toBe(true);
     expect(maintenanceGate.compatibility.writable).toBe(false);
     expect(maintenanceGate.compatibility.status).toBe("maintenance");

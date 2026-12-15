@@ -9,6 +9,9 @@ export interface WorkerBindings {
   APP_ENV?: string;
   APP_VERSION?: string;
   EXPECTED_SCHEMA_VERSION?: string;
+  ADMIN_BOOTSTRAP_SECRET?: string;
+  ADMIN_RECOVERY_SECRET?: string;
+  ADMIN_RECOVERY_EXPIRES_AT?: string;
 }
 
 export interface RuntimeConfig {

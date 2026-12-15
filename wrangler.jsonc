@@ -27,11 +27,12 @@
     "crons": ["0 * * * *"]
   },
   // Non-sensitive runtime defaults.
-  // Secrets (ADMIN_BOOTSTRAP_SECRET, TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET,
-  // BACKUP_ENCRYPTION_KEY, etc.) must ONLY be set via Cloudflare Secrets or local .dev.vars.
+  // Secrets (ADMIN_BOOTSTRAP_SECRET, ADMIN_RECOVERY_SECRET, ADMIN_RECOVERY_EXPIRES_AT,
+  // TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, BACKUP_ENCRYPTION_KEY, etc.)
+  // must ONLY be set via Cloudflare Secrets or local .dev.vars.
   "vars": {
     "APP_ENV": "development",
     "APP_VERSION": "0.1.0",
-    "EXPECTED_SCHEMA_VERSION": "1"
+    "EXPECTED_SCHEMA_VERSION": "2"
   }
 }

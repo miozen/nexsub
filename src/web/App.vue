@@ -1,153 +1,216 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import type { HealthStatusData } from "../shared/api";
+import type { HealthStatusData, SessionStatusData, ThemePreference } from "../shared/api";
+import {
+  ApiClientError,
+  getSessionStatus,
+  getSettings,
+  submitLogout,
+} from "./api/client";
 import { fetchHealthStatus } from "./api/health";
+import AuthGateView from "./views/AuthGateView.vue";
+import SettingsView from "./views/SettingsView.vue";
 
-const loading = ref(false);
-const httpStatus = ref<number | null>(null);
+const loading = ref(true);
 const health = ref<HealthStatusData | null>(null);
-const requestId = ref<string | null>(null);
-const errorMessage = ref<string | null>(null);
+const session = ref<SessionStatusData | null>(null);
+const bootError = ref<string | null>(null);
+const activePage = ref<"overview" | "settings">("overview");
 
-const statusLabel = computed(() => {
-  if (loading.value && !health.value && !errorMessage.value) {
-    return "检测中";
-  }
-  if (errorMessage.value) {
-    return "连接异常";
-  }
-  if (health.value?.status === "ok") {
-    return "运行正常";
-  }
-  if (health.value?.status === "degraded") {
-    return "降级 / 未初始化";
-  }
-  return "未知";
-});
-
-const badgeClass = computed(() => {
-  if (errorMessage.value) {
-    return "badge badge-error";
-  }
-  if (health.value?.status === "ok") {
-    return "badge badge-ok";
-  }
-  return "badge badge-degraded";
-});
-
-function formatDbStatus(status: string): string {
-  switch (status) {
-    case "connected":
-      return "已连接";
-    case "unconfigured":
-      return "未绑定 (DB)";
-    case "error":
-      return "连接/查询异常";
-    default:
-      return status;
+function applyTheme(theme: ThemePreference): void {
+  const root = document.documentElement;
+  if (theme === "system") {
+    root.removeAttribute("data-theme");
+  } else {
+    root.setAttribute("data-theme", theme);
   }
 }
 
-function formatSchemaStatus(status: string): string {
-  switch (status) {
-    case "compatible":
-      return "版本兼容";
-    case "uninitialized":
-      return "未初始化（需执行迁移）";
-    case "incompatible":
-      return "版本不兼容";
-    case "maintenance":
-      return "只读维护模式";
-    default:
-      return "未知";
-  }
-}
+const schemaReady = computed(
+  () =>
+    health.value?.checks.database === "connected" &&
+    (health.value?.checks.schema === "compatible" ||
+      health.value?.checks.schema === "maintenance"),
+);
 
-async function loadHealth(): Promise<void> {
+async function bootstrap(): Promise<void> {
   loading.value = true;
-  errorMessage.value = null;
-
+  bootError.value = null;
   try {
-    const result = await fetchHealthStatus();
-    httpStatus.value = result.httpStatus;
-    if (result.payload.ok) {
-      health.value = result.payload.data;
-      requestId.value = result.payload.requestId;
+    const healthRes = await fetchHealthStatus();
+    if (healthRes.payload.ok) {
+      health.value = healthRes.payload.data;
     } else {
-      health.value = null;
-      requestId.value = result.payload.error.requestId;
-      errorMessage.value = `${result.payload.error.code}: ${result.payload.error.message}`;
+      bootError.value = healthRes.payload.error.message;
+      return;
+    }
+
+    if (schemaReady.value) {
+      session.value = await getSessionStatus();
+      if (session.value.authenticated) {
+        try {
+          const prefs = await getSettings();
+          applyTheme(prefs.theme);
+        } catch {
+          // Keep system theme fallback if prefs read fails
+        }
+      }
+    } else {
+      session.value = null;
     }
   } catch (err) {
-    health.value = null;
-    httpStatus.value = null;
-    requestId.value = null;
-    errorMessage.value = err instanceof Error ? err.message : "请求健康检查接口失败";
+    bootError.value = err instanceof ApiClientError || err instanceof Error
+      ? err.message
+      : "连接服务失败";
   } finally {
     loading.value = false;
   }
 }
 
+function handleAuthenticated(nextSession: SessionStatusData): void {
+  session.value = nextSession;
+  activePage.value = "overview";
+  void bootstrap();
+}
+
+async function handleLogout(): Promise<void> {
+  try {
+    await submitLogout();
+  } catch {
+    // Ignore already-revoked errors
+  }
+  await bootstrap();
+}
+
+function handleMaintenanceChanged(enabled: boolean): void {
+  if (session.value) {
+    session.value = { ...session.value, maintenanceMode: enabled };
+  }
+  if (health.value) {
+    health.value = {
+      ...health.value,
+      status: enabled ? "degraded" : "ok",
+      checks: {
+        ...health.value.checks,
+        maintenanceMode: enabled,
+        schema: enabled ? "maintenance" : "compatible",
+      },
+    };
+  }
+}
+
 onMounted(() => {
-  void loadHealth();
+  void bootstrap();
 });
 </script>
 
 <template>
-  <main class="page">
-    <header class="header">
-      <div>
-        <h1 class="title">NexSub</h1>
-        <p class="subtitle">S01.1 工程基础设施与前后端连通验证页</p>
-      </div>
-      <button class="button" type="button" :disabled="loading" @click="loadHealth">
-        {{ loading ? "检测中..." : "重新检测" }}
-      </button>
-    </header>
+  <div class="page">
+    <div v-if="loading" class="card">正在检查 NexSub 服务与会话状态...</div>
 
-    <section class="card" aria-live="polite">
+    <div v-else-if="bootError || !schemaReady" class="card stack">
       <div class="card-header">
-        <h2 class="card-title">Worker &amp; D1 基础运行状态</h2>
-        <span :class="badgeClass">{{ statusLabel }}</span>
+        <h1 class="title">NexSub · 环境未就绪</h1>
+        <button class="button" type="button" @click="bootstrap">重新检测</button>
       </div>
-
-      <div v-if="errorMessage" class="error-box">
-        {{ errorMessage }}
-      </div>
-
+      <div v-if="bootError" class="error-box">{{ bootError }}</div>
       <dl v-if="health" class="grid">
         <div class="item">
-          <dt>应用版本 / 环境</dt>
-          <dd>{{ health.appVersion }} · {{ health.environment }}</dd>
-        </div>
-        <div class="item">
-          <dt>HTTP 状态</dt>
-          <dd>{{ httpStatus ?? "-" }}</dd>
-        </div>
-        <div class="item">
           <dt>数据库绑定</dt>
-          <dd>{{ formatDbStatus(health.checks.database) }}</dd>
+          <dd>{{ health.checks.database }}</dd>
         </div>
         <div class="item">
           <dt>Schema 状态</dt>
-          <dd>{{ formatSchemaStatus(health.checks.schema) }}</dd>
+          <dd>{{ health.checks.schema }}</dd>
         </div>
         <div class="item">
-          <dt>数据库版本 / 期望版本</dt>
+          <dt>实际 / 期望版本</dt>
           <dd>
             {{ health.checks.schemaVersion ?? "未初始化" }} /
             {{ health.checks.expectedSchemaVersion }}
           </dd>
         </div>
-        <div class="item">
-          <dt>请求标识</dt>
-          <dd>{{ requestId ?? "-" }}</dd>
-        </div>
       </dl>
-
       <p class="notice">
-        当前处于 S01.1 基础设施阶段，仅验证静态资源、API 路由、数据库迁移版本门禁及前后端通信，不含业务功能或敏感配置展示。
+        系统不会在请求中自动建表或迁移。请先完成受控数据库迁移后再刷新本页。
       </p>
-    </section>
-  </main>
+    </div>
+
+    <AuthGateView
+      v-else-if="!session?.authenticated"
+      :initialized="Boolean(session?.initialized)"
+      @authenticated="handleAuthenticated"
+    />
+
+    <div v-else class="stack">
+      <header class="topbar card">
+        <div class="row-gap">
+          <strong class="brand">NexSub</strong>
+          <nav class="nav">
+            <button
+              type="button"
+              class="nav-btn"
+              :class="{ active: activePage === 'overview' }"
+              @click="activePage = 'overview'"
+            >
+              系统概览
+            </button>
+            <button
+              type="button"
+              class="nav-btn"
+              :class="{ active: activePage === 'settings' }"
+              @click="activePage = 'settings'"
+            >
+              系统设置
+            </button>
+          </nav>
+        </div>
+        <div class="row-gap">
+          <span v-if="session.maintenanceMode" class="badge badge-degraded">
+            只读维护模式
+          </span>
+          <button class="button button-small button-ghost" type="button" @click="handleLogout">
+            退出登录
+          </button>
+        </div>
+      </header>
+
+      <div v-if="session.maintenanceMode" class="warn-box">
+        当前实例处于只读维护模式：除诊断、认证与维护切换外，系统设置及后续业务写入均已暂停。
+      </div>
+
+      <section v-if="activePage === 'overview'" class="card stack">
+        <div class="card-header">
+          <h2 class="card-title">S01.2 基础与安全就绪状态</h2>
+          <span class="badge badge-ok">已认证</span>
+        </div>
+        <dl v-if="health" class="grid">
+          <div class="item">
+            <dt>应用版本 / 环境</dt>
+            <dd>{{ health.appVersion }} · {{ health.environment }}</dd>
+          </div>
+          <div class="item">
+            <dt>Schema 版本</dt>
+            <dd>v{{ health.checks.schemaVersion }} / v{{ health.checks.expectedSchemaVersion }}</dd>
+          </div>
+          <div class="item">
+            <dt>会话过期时间 (UTC)</dt>
+            <dd>{{ session.session?.expiresAt ?? "-" }}</dd>
+          </div>
+        </dl>
+        <p class="notice">
+          当前已完成单所有者安全认证、默认系统设置、预置基础资料与参考汇率管理；订阅、合租、账单、资金与 Telegram 模块将在后续阶段逐步交付。
+        </p>
+      </section>
+
+      <SettingsView
+        v-else
+        :maintenance-mode="session.maintenanceMode"
+        @theme-changed="applyTheme"
+        @maintenance-changed="handleMaintenanceChanged"
+        @session-updated="(next) => (session = next)"
+        @logged-out="bootstrap"
+      />
+    </div>
+  </div>
 </template>

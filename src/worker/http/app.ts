@@ -4,10 +4,9 @@ import type { HealthStatusData, SchemaHealthState } from "../../shared/api";
 import { readInstallationState } from "../db/installation";
 import { resolveRuntimeConfig, type WorkerBindings } from "../env";
 import { AppHttpError, jsonErrorResponse, successEnvelope } from "./errors";
-
-export interface AppVariables {
-  requestId: string;
-}
+import type { AppVariables } from "./guards";
+import { registerAuthRoutes } from "./routesAuth";
+import { registerSettingsAndOpsRoutes } from "./routesSettings";
 
 export type NexSubHonoApp = Hono<{
   Bindings: WorkerBindings;
@@ -77,6 +76,9 @@ export function createApp(): NexSubHonoApp {
     return c.json(successEnvelope(payload, requestId), healthy ? 200 : 503);
   });
 
+  registerAuthRoutes(app);
+  registerSettingsAndOpsRoutes(app);
+
   app.all("/api/*", (c) => {
     return jsonErrorResponse(
       c,
@@ -92,7 +94,7 @@ export function createApp(): NexSubHonoApp {
       c,
       503,
       "TELEGRAM_NOT_CONFIGURED",
-      "Telegram webhook is not enabled in S01.1.",
+      "Telegram webhook is not enabled in S01.",
       c.get("requestId"),
     );
   });

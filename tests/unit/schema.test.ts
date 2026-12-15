@@ -37,7 +37,7 @@ describe("schema compatibility domain rules", () => {
   });
 
   it("marks missing installation metadata as uninitialized and non-writable", () => {
-    const result = evaluateSchemaCompatibility(null, 1);
+    const result = evaluateSchemaCompatibility(null, CURRENT_SCHEMA_VERSION);
     expect(result.compatible).toBe(false);
     expect(result.writable).toBe(false);
     expect(result.status).toBe("uninitialized");
@@ -45,17 +45,20 @@ describe("schema compatibility domain rules", () => {
   });
 
   it("marks matching installation metadata as compatible and writable", () => {
-    const result = evaluateSchemaCompatibility(makeInstallation(), 1);
+    const result = evaluateSchemaCompatibility(
+      makeInstallation(),
+      CURRENT_SCHEMA_VERSION,
+    );
     expect(result.compatible).toBe(true);
     expect(result.writable).toBe(true);
     expect(result.status).toBe("compatible");
-    expect(result.actualVersion).toBe(1);
+    expect(result.actualVersion).toBe(CURRENT_SCHEMA_VERSION);
   });
 
   it("rejects mismatched schema version", () => {
     const result = evaluateSchemaCompatibility(
-      makeInstallation({ schemaVersion: 2 }),
-      1,
+      makeInstallation({ schemaVersion: CURRENT_SCHEMA_VERSION + 1 }),
+      CURRENT_SCHEMA_VERSION,
     );
     expect(result.compatible).toBe(false);
     expect(result.writable).toBe(false);
@@ -65,7 +68,7 @@ describe("schema compatibility domain rules", () => {
   it("marks maintenance mode as compatible but non-writable", () => {
     const result = evaluateSchemaCompatibility(
       makeInstallation({ maintenanceMode: true }),
-      1,
+      CURRENT_SCHEMA_VERSION,
     );
     expect(result.compatible).toBe(true);
     expect(result.writable).toBe(false);

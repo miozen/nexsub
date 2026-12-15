@@ -1,0 +1,869 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from "vue";
+import { LOCAL_ICON_KEYS } from "../../domain/system/referenceSeed";
+import type {
+  LocalIconKey,
+  OpsStatusData,
+  ReferenceDataBundle,
+  SessionStatusData,
+  SystemPreferences,
+} from "../../shared/api";
+import {
+  ApiClientError,
+  createCategoryItem,
+  createCurrencyItem,
+  createPlatformItem,
+  createRegionItem,
+  deleteExchangeRateItem,
+  getOpsStatus,
+  getReferenceData,
+  getSettings,
+  patchSettings,
+  restoreSettingsDefaults,
+  seedReferenceDefaults,
+  submitPasswordChange,
+  submitRevokeAllSessions,
+  toggleMaintenanceMode,
+  updateCategoryItem,
+  updateCurrencyItem,
+  updatePlatformItem,
+  updateRegionItem,
+  upsertExchangeRateItem,
+} from "../api/client";
+import LocalIcon from "../components/LocalIcon.vue";
+
+const props = defineProps<{
+  maintenanceMode: boolean;
+}>();
+
+const emit = defineEmits<{
+  themeChanged: [theme: SystemPreferences["theme"]];
+  maintenanceChanged: [enabled: boolean];
+  sessionUpdated: [session: SessionStatusData];
+  loggedOut: [];
+}>();
+
+type SettingsTab = "general" | "reference" | "rates" | "security";
+const activeTab = ref<SettingsTab>("general");
+const loading = ref(false);
+const saving = ref(false);
+const notice = ref<string | null>(null);
+const errorMessage = ref<string | null>(null);
+
+const prefs = ref<SystemPreferences | null>(null);
+const refData = ref<ReferenceDataBundle | null>(null);
+const opsStatus = ref<OpsStatusData | null>(null);
+
+const prefForm = reactive({
+  timezone: "Asia/Shanghai",
+  baseCurrency: "CNY",
+  theme: "system" as SystemPreferences["theme"],
+  dateFormat: "YYYY-MM-DD" as SystemPreferences["dateFormat"],
+  sessionTtlDays: 7,
+  defaultLeadDays: 7,
+  defaultDueOffsetDays: 0,
+  defaultTrustMode: "trust" as SystemPreferences["defaultTrustMode"],
+  defaultRenewalRemindDays: 7,
+  defaultLowBalanceRemindDays: 7,
+  defaultDailyNotifyTime: "09:00",
+  defaultForecastDays: 30,
+});
+
+const restorePassword = ref("");
+const newCategory = reactive({ name: "", iconKey: "package" as LocalIconKey, sortOrder: 200 });
+const newPlatform = reactive({ name: "", categoryId: "", iconKey: "", sortOrder: 200 });
+const newCurrency = reactive({ code: "", name: "", symbol: "", minorUnits: 2, sortOrder: 200 });
+const newRegion = reactive({ code: "", name: "", sortOrder: 200 });
+const newRate = reactive({ fromCurrency: "USD", toCurrency: "CNY", rateDecimal: "", note: "" });
+
+const pwdForm = reactive({ currentPassword: "", newPassword: "", confirmPassword: "" });
+const securityActionPassword = ref("");
+
+const activeCurrencies = computed(() =>
+  (refData.value?.currencies ?? []).filter((c) => c.isActive),
+);
+
+function syncPrefForm(data: SystemPreferences): void {
+  prefs.value = data;
+  prefForm.timezone = data.timezone;
+  prefForm.baseCurrency = data.baseCurrency;
+  prefForm.theme = data.theme;
+  prefForm.dateFormat = data.dateFormat;
+  prefForm.sessionTtlDays = data.sessionTtlDays;
+  prefForm.defaultLeadDays = data.defaultLeadDays;
+  prefForm.defaultDueOffsetDays = data.defaultDueOffsetDays;
+  prefForm.defaultTrustMode = data.defaultTrustMode;
+  prefForm.defaultRenewalRemindDays = data.defaultRenewalRemindDays;
+  prefForm.defaultLowBalanceRemindDays = data.defaultLowBalanceRemindDays;
+  prefForm.defaultDailyNotifyTime = data.defaultDailyNotifyTime;
+  prefForm.defaultForecastDays = data.defaultForecastDays;
+  emit("themeChanged", data.theme);
+}
+
+async function loadAll(): Promise<void> {
+  loading.value = true;
+  errorMessage.value = null;
+  try {
+    const [p, r, o] = await Promise.all([
+      getSettings(),
+      getReferenceData(),
+      getOpsStatus(),
+    ]);
+    syncPrefForm(p);
+    refData.value = r;
+    opsStatus.value = o;
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "加载设置失败。";
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function runAction(fn: () => Promise<void>, okMsg: string): Promise<void> {
+  errorMessage.value = null;
+  notice.value = null;
+  saving.value = true;
+  try {
+    await fn();
+    notice.value = okMsg;
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "操作失败，请重试。";
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function savePreferences(): Promise<void> {
+  if (!prefs.value) return;
+  const expectedVersion = prefs.value.version;
+  await runAction(async () => {
+    const updated = await patchSettings({
+      expectedVersion,
+      timezone: prefForm.timezone,
+      baseCurrency: prefForm.baseCurrency,
+      theme: prefForm.theme,
+      dateFormat: prefForm.dateFormat,
+      sessionTtlDays: prefForm.sessionTtlDays,
+      defaultLeadDays: prefForm.defaultLeadDays,
+      defaultDueOffsetDays: prefForm.defaultDueOffsetDays,
+      defaultTrustMode: prefForm.defaultTrustMode,
+      defaultRenewalRemindDays: prefForm.defaultRenewalRemindDays,
+      defaultLowBalanceRemindDays: prefForm.defaultLowBalanceRemindDays,
+      defaultDailyNotifyTime: prefForm.defaultDailyNotifyTime,
+      defaultForecastDays: prefForm.defaultForecastDays,
+    });
+    syncPrefForm(updated);
+  }, "系统设置与默认规则已保存。");
+}
+
+async function handleRestoreDefaults(): Promise<void> {
+  await runAction(async () => {
+    const updated = await restoreSettingsDefaults(restorePassword.value);
+    restorePassword.value = "";
+    syncPrefForm(updated);
+  }, "已恢复业务默认设置（历史记录与安全凭据未受影响）。");
+}
+
+async function handleSeedDefaults(): Promise<void> {
+  await runAction(async () => {
+    const res = await seedReferenceDefaults();
+    refData.value = res.bundle;
+  }, "已完成默认基础资料补缺（未覆盖任何已修改条目）。");
+}
+
+async function handleAddCategory(): Promise<void> {
+  await runAction(async () => {
+    refData.value = await createCategoryItem({
+      name: newCategory.name,
+      iconKey: newCategory.iconKey,
+      sortOrder: newCategory.sortOrder,
+    });
+    newCategory.name = "";
+  }, "分类已新增。");
+}
+
+async function handleToggleCategory(id: string, currentActive: boolean): Promise<void> {
+  await runAction(async () => {
+    refData.value = await updateCategoryItem(id, { isActive: !currentActive });
+  }, currentActive ? "分类已停用。" : "分类已启用。");
+}
+
+async function handleAddPlatform(): Promise<void> {
+  await runAction(async () => {
+    refData.value = await createPlatformItem({
+      name: newPlatform.name,
+      categoryId: newPlatform.categoryId || null,
+      iconKey: newPlatform.iconKey || null,
+      sortOrder: newPlatform.sortOrder,
+    });
+    newPlatform.name = "";
+  }, "平台档案已新增。");
+}
+
+async function handleTogglePlatform(id: string, currentActive: boolean): Promise<void> {
+  await runAction(async () => {
+    refData.value = await updatePlatformItem(id, { isActive: !currentActive });
+  }, currentActive ? "平台已停用。" : "平台已启用。");
+}
+
+async function handleAddCurrency(): Promise<void> {
+  await runAction(async () => {
+    refData.value = await createCurrencyItem({
+      code: newCurrency.code,
+      name: newCurrency.name,
+      symbol: newCurrency.symbol,
+      minorUnits: newCurrency.minorUnits,
+      sortOrder: newCurrency.sortOrder,
+    });
+    newCurrency.code = "";
+    newCurrency.name = "";
+    newCurrency.symbol = "";
+  }, "币种已新增。");
+}
+
+async function handleToggleCurrency(code: string, currentActive: boolean): Promise<void> {
+  await runAction(async () => {
+    refData.value = await updateCurrencyItem(code, { isActive: !currentActive });
+  }, currentActive ? "币种已停用。" : "币种已启用。");
+}
+
+async function handleAddRegion(): Promise<void> {
+  await runAction(async () => {
+    refData.value = await createRegionItem({
+      code: newRegion.code,
+      name: newRegion.name,
+      sortOrder: newRegion.sortOrder,
+    });
+    newRegion.code = "";
+    newRegion.name = "";
+  }, "订阅地区已新增。");
+}
+
+async function handleToggleRegion(id: string, currentActive: boolean): Promise<void> {
+  await runAction(async () => {
+    refData.value = await updateRegionItem(id, { isActive: !currentActive });
+  }, currentActive ? "地区已停用。" : "地区已启用。");
+}
+
+async function handleUpsertRate(): Promise<void> {
+  await runAction(async () => {
+    refData.value = await upsertExchangeRateItem({
+      fromCurrency: newRate.fromCurrency,
+      toCurrency: newRate.toCurrency,
+      rateDecimal: newRate.rateDecimal,
+      note: newRate.note,
+    });
+    newRate.rateDecimal = "";
+    newRate.note = "";
+  }, "参考汇率已保存（仅作参考，不修改历史资金记录）。");
+}
+
+async function handleDeleteRate(id: string): Promise<void> {
+  await runAction(async () => {
+    refData.value = await deleteExchangeRateItem(id);
+  }, "参考汇率已移除。");
+}
+
+async function handleChangePassword(): Promise<void> {
+  if (pwdForm.newPassword !== pwdForm.confirmPassword) {
+    errorMessage.value = "两次输入的新密码不一致。";
+    return;
+  }
+  await runAction(async () => {
+    const nextSession = await submitPasswordChange(
+      pwdForm.currentPassword,
+      pwdForm.newPassword,
+    );
+    pwdForm.currentPassword = "";
+    pwdForm.newPassword = "";
+    pwdForm.confirmPassword = "";
+    emit("sessionUpdated", nextSession);
+  }, "管理员密码已更新，旧会话已全部撤销。");
+}
+
+async function handleRevokeAllSessions(): Promise<void> {
+  await runAction(async () => {
+    await submitRevokeAllSessions(securityActionPassword.value);
+    securityActionPassword.value = "";
+    emit("loggedOut");
+  }, "已清除全部会话。");
+}
+
+async function handleToggleMaintenance(): Promise<void> {
+  await runAction(async () => {
+    const res = await toggleMaintenanceMode(
+      !props.maintenanceMode,
+      securityActionPassword.value,
+    );
+    securityActionPassword.value = "";
+    emit("maintenanceChanged", res.maintenanceMode);
+    opsStatus.value = await getOpsStatus();
+  }, props.maintenanceMode ? "已退出只读维护模式。" : "已开启只读维护模式。");
+}
+
+onMounted(() => {
+  void loadAll();
+});
+</script>
+
+<template>
+  <div class="stack">
+    <div class="tabs" role="tablist">
+      <button
+        type="button"
+        class="tab"
+        :class="{ 'tab-active': activeTab === 'general' }"
+        @click="activeTab = 'general'"
+      >
+        一般与默认规则
+      </button>
+      <button
+        type="button"
+        class="tab"
+        :class="{ 'tab-active': activeTab === 'reference' }"
+        @click="activeTab = 'reference'"
+      >
+        基础资料
+      </button>
+      <button
+        type="button"
+        class="tab"
+        :class="{ 'tab-active': activeTab === 'rates' }"
+        @click="activeTab = 'rates'"
+      >
+        参考汇率
+      </button>
+      <button
+        type="button"
+        class="tab"
+        :class="{ 'tab-active': activeTab === 'security' }"
+        @click="activeTab = 'security'"
+      >
+        安全与维护
+      </button>
+    </div>
+
+    <div v-if="errorMessage" class="error-box">{{ errorMessage }}</div>
+    <div v-if="notice" class="ok-box">{{ notice }}</div>
+    <div v-if="loading" class="card">正在加载系统设置...</div>
+
+    <section v-if="activeTab === 'general' && prefs" class="card stack">
+      <div class="card-header">
+        <h2 class="card-title">一般设置与全局业务默认值</h2>
+        <span class="muted">版本 v{{ prefs.version }}</span>
+      </div>
+
+      <form class="form-grid" @submit.prevent="savePreferences">
+        <label class="field">
+          <span>界面语言</span>
+          <input value="简体中文 (zh-CN)" disabled />
+        </label>
+
+        <label class="field">
+          <span>默认时区 (IANA)</span>
+          <input v-model="prefForm.timezone" :disabled="props.maintenanceMode" required />
+        </label>
+
+        <label class="field">
+          <span>本位币</span>
+          <select v-model="prefForm.baseCurrency" :disabled="props.maintenanceMode">
+            <option v-for="c in activeCurrencies" :key="c.code" :value="c.code">
+              {{ c.code }} · {{ c.name }} ({{ c.symbol }})
+            </option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>界面配色</span>
+          <select v-model="prefForm.theme" :disabled="props.maintenanceMode">
+            <option value="system">跟随系统</option>
+            <option value="light">浅色模式</option>
+            <option value="dark">深色模式</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>日期格式</span>
+          <select v-model="prefForm.dateFormat" :disabled="props.maintenanceMode">
+            <option value="YYYY-MM-DD">YYYY-MM-DD</option>
+            <option value="YYYY/MM/DD">YYYY/MM/DD</option>
+            <option value="MM-DD">MM-DD</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>会话有效期（天）</span>
+          <input
+            v-model.number="prefForm.sessionTtlDays"
+            type="number"
+            min="1"
+            max="90"
+            :disabled="props.maintenanceMode"
+          />
+        </label>
+
+        <label class="field">
+          <span>默认提前出账天数</span>
+          <input
+            v-model.number="prefForm.defaultLeadDays"
+            type="number"
+            min="0"
+            max="90"
+            :disabled="props.maintenanceMode"
+          />
+        </label>
+
+        <label class="field">
+          <span>默认提前截止天数</span>
+          <input
+            v-model.number="prefForm.defaultDueOffsetDays"
+            type="number"
+            min="0"
+            max="90"
+            :disabled="props.maintenanceMode"
+          />
+        </label>
+
+        <label class="field">
+          <span>默认合租审核模式</span>
+          <select v-model="prefForm.defaultTrustMode" :disabled="props.maintenanceMode">
+            <option value="trust">信任模式（默认）</option>
+            <option value="review">审核模式</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>平台续费提醒提前天数</span>
+          <input
+            v-model.number="prefForm.defaultRenewalRemindDays"
+            type="number"
+            min="0"
+            max="90"
+            :disabled="props.maintenanceMode"
+          />
+        </label>
+
+        <label class="field">
+          <span>余额缺口提醒提前天数</span>
+          <input
+            v-model.number="prefForm.defaultLowBalanceRemindDays"
+            type="number"
+            min="0"
+            max="90"
+            :disabled="props.maintenanceMode"
+          />
+        </label>
+
+        <label class="field">
+          <span>日常提醒时间 (HH:MM)</span>
+          <input
+            v-model="prefForm.defaultDailyNotifyTime"
+            pattern="^([01]\d|2[0-3]):[0-5]\d$"
+            :disabled="props.maintenanceMode"
+          />
+        </label>
+
+        <label class="field">
+          <span>默认预测窗口（天）</span>
+          <input
+            v-model.number="prefForm.defaultForecastDays"
+            type="number"
+            min="1"
+            max="365"
+            :disabled="props.maintenanceMode"
+          />
+        </label>
+
+        <div class="actions-row full-span">
+          <button
+            class="button"
+            type="submit"
+            :disabled="saving || props.maintenanceMode"
+          >
+            {{ saving ? "保存中..." : "保存默认设置" }}
+          </button>
+        </div>
+      </form>
+
+      <div class="divider" />
+
+      <form class="inline-form" @submit.prevent="handleRestoreDefaults">
+        <label class="field">
+          <span>恢复业务默认设置（需二次验证密码；不影响账单、余额或安全凭据）</span>
+          <input
+            v-model="restorePassword"
+            type="password"
+            placeholder="输入当前管理员密码以确认"
+            required
+            :disabled="props.maintenanceMode"
+          />
+        </label>
+        <button
+          class="button button-warn"
+          type="submit"
+          :disabled="saving || props.maintenanceMode"
+        >
+          恢复默认设置
+        </button>
+      </form>
+    </section>
+
+    <section v-if="activeTab === 'reference' && refData" class="stack">
+      <div class="card row-between">
+        <div>
+          <h2 class="card-title">基础资料与本地默认图标</h2>
+          <p class="muted">仅使用内置 SVG 图标，不向外部请求图标资源；引用或预置项优先停用而非硬删。</p>
+        </div>
+        <button
+          class="button button-ghost"
+          type="button"
+          :disabled="saving || props.maintenanceMode"
+          @click="handleSeedDefaults"
+        >
+          补缺默认预置资料
+        </button>
+      </div>
+
+      <div class="card stack">
+        <h3 class="card-title">平台档案 ({{ refData.platforms.length }})</h3>
+        <form class="inline-form" @submit.prevent="handleAddPlatform">
+          <input
+            v-model="newPlatform.name"
+            placeholder="新平台名称"
+            required
+            :disabled="props.maintenanceMode"
+          />
+          <select v-model="newPlatform.categoryId" :disabled="props.maintenanceMode">
+            <option value="">默认分类（未分类用“其他”图标）</option>
+            <option v-for="c in refData.categories" :key="c.id" :value="c.id">
+              {{ c.name }}
+            </option>
+          </select>
+          <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+            新增平台
+          </button>
+        </form>
+        <div class="list-grid">
+          <div
+            v-for="p in refData.platforms"
+            :key="p.id"
+            class="list-item"
+            :class="{ inactive: !p.isActive }"
+          >
+            <div class="row-gap">
+              <LocalIcon :name="p.effectiveIconKey" />
+              <div>
+                <strong>{{ p.name }}</strong>
+                <div class="muted small">{{ p.effectiveIconKey }}</div>
+              </div>
+            </div>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleTogglePlatform(p.id, p.isActive)"
+            >
+              {{ p.isActive ? "停用" : "启用" }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack">
+        <h3 class="card-title">订阅分类 ({{ refData.categories.length }})</h3>
+        <form class="inline-form" @submit.prevent="handleAddCategory">
+          <input
+            v-model="newCategory.name"
+            placeholder="新分类名称"
+            required
+            :disabled="props.maintenanceMode"
+          />
+          <select v-model="newCategory.iconKey" :disabled="props.maintenanceMode">
+            <option v-for="icon in LOCAL_ICON_KEYS" :key="icon" :value="icon">
+              图标: {{ icon }}
+            </option>
+          </select>
+          <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+            新增分类
+          </button>
+        </form>
+        <div class="list-grid">
+          <div
+            v-for="c in refData.categories"
+            :key="c.id"
+            class="list-item"
+            :class="{ inactive: !c.isActive }"
+          >
+            <div class="row-gap">
+              <LocalIcon :name="c.iconKey" />
+              <div>
+                <strong>{{ c.name }}</strong>
+                <div class="muted small">{{ c.iconKey }}</div>
+              </div>
+            </div>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleToggleCategory(c.id, c.isActive)"
+            >
+              {{ c.isActive ? "停用" : "启用" }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack">
+        <h3 class="card-title">币种与精度 ({{ refData.currencies.length }})</h3>
+        <form class="inline-form" @submit.prevent="handleAddCurrency">
+          <input
+            v-model="newCurrency.code"
+            placeholder="ISO代码 (如 KRW)"
+            maxlength="3"
+            required
+            :disabled="props.maintenanceMode"
+          />
+          <input
+            v-model="newCurrency.name"
+            placeholder="名称 (如 韩元)"
+            required
+            :disabled="props.maintenanceMode"
+          />
+          <input
+            v-model="newCurrency.symbol"
+            placeholder="符号 (如 ₩)"
+            required
+            :disabled="props.maintenanceMode"
+          />
+          <select v-model.number="newCurrency.minorUnits" :disabled="props.maintenanceMode">
+            <option :value="2">2 位小数</option>
+            <option :value="0">0 位小数</option>
+            <option :value="3">3 位小数</option>
+          </select>
+          <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+            新增币种
+          </button>
+        </form>
+        <div class="list-grid">
+          <div
+            v-for="cur in refData.currencies"
+            :key="cur.code"
+            class="list-item"
+            :class="{ inactive: !cur.isActive }"
+          >
+            <div>
+              <strong>{{ cur.code }} · {{ cur.name }}</strong>
+              <div class="muted small">{{ cur.symbol }} · 精度 {{ cur.minorUnits }} 位</div>
+            </div>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleToggleCurrency(cur.code, cur.isActive)"
+            >
+              {{ cur.isActive ? "停用" : "启用" }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack">
+        <h3 class="card-title">订阅地区 ({{ refData.regions.length }})</h3>
+        <form class="inline-form" @submit.prevent="handleAddRegion">
+          <input
+            v-model="newRegion.code"
+            placeholder="地区代码 (如 MY)"
+            required
+            :disabled="props.maintenanceMode"
+          />
+          <input
+            v-model="newRegion.name"
+            placeholder="地区名称 (如 马来西亚)"
+            required
+            :disabled="props.maintenanceMode"
+          />
+          <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+            新增地区
+          </button>
+        </form>
+        <div class="list-grid">
+          <div
+            v-for="r in refData.regions"
+            :key="r.id"
+            class="list-item"
+            :class="{ inactive: !r.isActive }"
+          >
+            <div>
+              <strong>{{ r.code }} · {{ r.name }}</strong>
+            </div>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleToggleRegion(r.id, r.isActive)"
+            >
+              {{ r.isActive ? "停用" : "启用" }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="activeTab === 'rates' && refData" class="card stack">
+      <div>
+        <h2 class="card-title">手动参考汇率</h2>
+        <p class="muted">
+          遵循 <code>1 源币种 = 汇率 目标币种</code>，仅作当前参考折算，不自动拉取外部汇率，也不重算历史资金快照。
+        </p>
+      </div>
+
+      <form class="inline-form" @submit.prevent="handleUpsertRate">
+        <select v-model="newRate.fromCurrency" :disabled="props.maintenanceMode">
+          <option v-for="c in activeCurrencies" :key="c.code" :value="c.code">
+            {{ c.code }}
+          </option>
+        </select>
+        <span>→</span>
+        <select v-model="newRate.toCurrency" :disabled="props.maintenanceMode">
+          <option v-for="c in activeCurrencies" :key="c.code" :value="c.code">
+            {{ c.code }}
+          </option>
+        </select>
+        <input
+          v-model="newRate.rateDecimal"
+          placeholder="汇率（如 7.25）"
+          required
+          :disabled="props.maintenanceMode"
+        />
+        <input
+          v-model="newRate.note"
+          placeholder="备注（选填）"
+          :disabled="props.maintenanceMode"
+        />
+        <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+          保存汇率
+        </button>
+      </form>
+
+      <div v-if="refData.exchangeRates.length === 0" class="muted">
+        暂无手动参考汇率；系统不会把缺失折算伪装成 0。
+      </div>
+      <div v-else class="stack">
+        <div
+          v-for="rate in refData.exchangeRates"
+          :key="rate.id"
+          class="list-item"
+        >
+          <div>
+            <strong>1 {{ rate.fromCurrency }} = {{ rate.rateDecimal }} {{ rate.toCurrency }}</strong>
+            <div class="muted small">
+              更新：{{ rate.updatedAt }} {{ rate.note ? `· ${rate.note}` : "" }}
+            </div>
+          </div>
+          <button
+            class="button button-small button-warn"
+            type="button"
+            :disabled="saving || props.maintenanceMode"
+            @click="handleDeleteRate(rate.id)"
+          >
+            删除
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="activeTab === 'security'" class="stack">
+      <div class="card stack">
+        <h2 class="card-title">修改管理员密码</h2>
+        <p class="muted">修改成功后将立即撤销全部既有会话并轮换当前会话。</p>
+        <form class="stack" @submit.prevent="handleChangePassword">
+          <label class="field">
+            <span>当前密码</span>
+            <input
+              v-model="pwdForm.currentPassword"
+              type="password"
+              autocomplete="current-password"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <label class="field">
+            <span>新密码（至少 12 位高强度密码）</span>
+            <input
+              v-model="pwdForm.newPassword"
+              type="password"
+              autocomplete="new-password"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <label class="field">
+            <span>确认新密码</span>
+            <input
+              v-model="pwdForm.confirmPassword"
+              type="password"
+              autocomplete="new-password"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <div>
+            <button
+              class="button"
+              type="submit"
+              :disabled="saving || props.maintenanceMode"
+            >
+              更新密码
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card stack">
+        <h2 class="card-title">会话控制与只读维护门禁</h2>
+        <div v-if="opsStatus" class="grid">
+          <div class="item">
+            <dt>应用 / Schema 版本</dt>
+            <dd>{{ opsStatus.appVersion }} · v{{ opsStatus.schemaVersion }} / v{{ opsStatus.expectedSchemaVersion }}</dd>
+          </div>
+          <div class="item">
+            <dt>运行代次 (Epoch)</dt>
+            <dd>{{ opsStatus.runtimeEpoch ?? "-" }}</dd>
+          </div>
+          <div class="item">
+            <dt>维护模式</dt>
+            <dd>{{ props.maintenanceMode ? "已开启（只读）" : "正常可写" }}</dd>
+          </div>
+        </div>
+
+        <label class="field">
+          <span>敏感操作二次验证密码</span>
+          <input
+            v-model="securityActionPassword"
+            type="password"
+            placeholder="输入当前管理员密码后执行下方操作"
+          />
+        </label>
+
+        <div class="actions-row">
+          <button
+            class="button button-warn"
+            type="button"
+            :disabled="saving || !securityActionPassword"
+            @click="handleToggleMaintenance"
+          >
+            {{ props.maintenanceMode ? "退出只读维护模式" : "进入只读维护模式" }}
+          </button>
+          <button
+            class="button button-ghost"
+            type="button"
+            :disabled="saving || !securityActionPassword"
+            @click="handleRevokeAllSessions"
+          >
+            清除全部会话并下线
+          </button>
+        </div>
+      </div>
+    </section>
+  </div>
+</template>

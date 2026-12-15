@@ -4,6 +4,7 @@ import {
   type SchemaCompatibilityResult,
 } from "../../domain/system/schema";
 import type { DatabaseHealthState } from "../../shared/api";
+import { prepareAuditStatement } from "./audit";
 
 interface InstallationRow {
   id: number;
@@ -87,11 +88,12 @@ export async function readInstallationState(
 export interface DatabaseWriteGateResult {
   dbStatus: DatabaseHealthState;
   compatibility: SchemaCompatibilityResult;
+  installation: InstallationState | null;
 }
 
 /**
- * Shared read-only schema/maintenance gate to be invoked by future write
- * endpoints and scheduled tasks before executing business side effects.
+ * Shared read-only schema/maintenance gate invoked before business or settings
+ * mutations and scheduled tasks.
  */
 export async function checkDatabaseWriteGate(
   db: D1Database | undefined,
@@ -102,6 +104,7 @@ export async function checkDatabaseWriteGate(
   if (readResult.status === "unconfigured") {
     return {
       dbStatus: "unconfigured",
+      installation: null,
       compatibility: {
         compatible: false,
         writable: false,
@@ -116,6 +119,7 @@ export async function checkDatabaseWriteGate(
   if (readResult.status === "error") {
     return {
       dbStatus: "error",
+      installation: null,
       compatibility: {
         compatible: false,
         writable: false,
@@ -132,9 +136,39 @@ export async function checkDatabaseWriteGate(
 
   return {
     dbStatus: "connected",
+    installation: readResult.installation,
     compatibility: evaluateSchemaCompatibility(
       readResult.installation,
       expectedVersion,
     ),
   };
+}
+
+export async function setMaintenanceMode(params: {
+  db: D1Database;
+  enabled: boolean;
+  requestId: string;
+}): Promise<InstallationState | null> {
+  const nowIso = new Date().toISOString();
+  await params.db.batch([
+    params.db
+      .prepare(
+        `UPDATE installation
+         SET maintenance_mode = ?, updated_at = ?
+         WHERE id = 1`,
+      )
+      .bind(params.enabled ? 1 : 0, nowIso),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "ops.maintenance.toggle",
+      entityType: "installation",
+      entityId: "1",
+      summary: params.enabled ? "启用只读维护模式" : "退出只读维护模式",
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+
+  const after = await readInstallationState(params.db);
+  return after.status === "connected" ? after.installation : null;
 }

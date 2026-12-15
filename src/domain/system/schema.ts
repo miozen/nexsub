@@ -1,6 +1,6 @@
-export const CURRENT_SCHEMA_VERSION = 1;
-export const MIN_SUPPORTED_SCHEMA_VERSION = 1;
-export const MAX_SUPPORTED_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
+export const MIN_SUPPORTED_SCHEMA_VERSION = 2;
+export const MAX_SUPPORTED_SCHEMA_VERSION = 2;
 
 export interface InstallationState {
   schemaVersion: number;
