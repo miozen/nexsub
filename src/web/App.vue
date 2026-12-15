@@ -9,8 +9,10 @@ import {
 } from "./api/client";
 import { fetchHealthStatus } from "./api/health";
 import AuthGateView from "./views/AuthGateView.vue";
-import BillsPreviewView from "./views/BillsPreviewView.vue";
+import BillsView from "./views/BillsView.vue";
 import CarsMembersView from "./views/CarsMembersView.vue";
+import FundsView from "./views/FundsView.vue";
+import NotificationsView from "./views/NotificationsView.vue";
 import SettingsView from "./views/SettingsView.vue";
 import SubscriptionsView from "./views/SubscriptionsView.vue";
 
@@ -19,7 +21,7 @@ const health = ref<HealthStatusData | null>(null);
 const session = ref<SessionStatusData | null>(null);
 const bootError = ref<string | null>(null);
 const activePage = ref<
-  "overview" | "subscriptions" | "cars" | "bills" | "settings"
+  "overview" | "subscriptions" | "cars" | "bills" | "funds" | "notifications" | "settings"
 >("overview");
 
 function applyTheme(theme: ThemePreference): void {
@@ -85,6 +87,18 @@ async function handleLogout(): Promise<void> {
     // Ignore already-revoked errors
   }
   await bootstrap();
+}
+
+function handleAutomationChanged(paused: boolean): void {
+  if (health.value) {
+    health.value = {
+      ...health.value,
+      checks: {
+        ...health.value.checks,
+        automationPaused: paused,
+      },
+    };
+  }
 }
 
 function handleMaintenanceChanged(enabled: boolean): void {
@@ -182,7 +196,23 @@ onMounted(() => {
               :class="{ active: activePage === 'bills' }"
               @click="activePage = 'bills'"
             >
-              账单预览
+              账单
+            </button>
+            <button
+              type="button"
+              class="nav-btn"
+              :class="{ active: activePage === 'funds' }"
+              @click="activePage = 'funds'"
+            >
+              资金
+            </button>
+            <button
+              type="button"
+              class="nav-btn"
+              :class="{ active: activePage === 'notifications' }"
+              @click="activePage = 'notifications'"
+            >
+              通知与调度
             </button>
             <button
               type="button"
@@ -242,9 +272,21 @@ onMounted(() => {
         :maintenance-mode="session.maintenanceMode"
       />
 
-      <BillsPreviewView
+      <BillsView
         v-else-if="activePage === 'bills'"
         :maintenance-mode="session.maintenanceMode"
+      />
+
+      <FundsView
+        v-else-if="activePage === 'funds'"
+        :maintenance-mode="session.maintenanceMode"
+      />
+
+      <NotificationsView
+        v-else-if="activePage === 'notifications'"
+        :maintenance-mode="session.maintenanceMode"
+        :automation-paused="health?.checks.automationPaused ?? false"
+        @automation-changed="handleAutomationChanged"
       />
 
       <SettingsView

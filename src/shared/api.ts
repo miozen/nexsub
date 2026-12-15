@@ -10,7 +10,8 @@ export type ApiErrorCode =
   | "MAINTENANCE_MODE"
   | "SERVICE_UNAVAILABLE"
   | "INTERNAL_ERROR"
-  | "TELEGRAM_NOT_CONFIGURED";
+  | "TELEGRAM_NOT_CONFIGURED"
+  | "TELEGRAM_API_ERROR";
 
 export interface ApiSuccess<T> {
   ok: true;
@@ -217,6 +218,8 @@ export interface SubscriptionItem {
   leadDaysOverride: number | null;
   dueOffsetDaysOverride: number | null;
   renewalRemindDaysOverride: number | null;
+  defaultAccountId: string | null;
+  defaultChannelId: string | null;
   effectiveLeadDays: number;
   effectiveDueOffsetDays: number;
   notes: string;
@@ -324,6 +327,7 @@ export interface BillItem {
   subjectNameSnapshot: string;
   currencyCode: string;
   originalAmountMinor: number;
+  adjustmentMinor: number;
   finalAmountMinor: number;
   netSettledMinor: number;
   remainingMinor: number;
@@ -333,8 +337,11 @@ export interface BillItem {
   dueDate: string;
   timezoneSnapshot: string;
   status: "pending" | "settled" | "voided";
+  displayStatus: "pending" | "partial" | "settled" | "voided";
+  hasPendingClaim: boolean;
   isOverdue: boolean;
   leaveConflict: boolean;
+  voidReason: string | null;
   version: number;
   createdAt: string;
 }
@@ -353,8 +360,312 @@ export interface BillBatchItem {
   compatibilityKey: string;
   status: "open" | "settled" | "voided";
   totalOriginalMinor: number;
+  totalFinalMinor: number;
   totalRemainingMinor: number;
   billCount: number;
   bills: BillItem[];
 }
+
+export type ChannelKind = "wechat" | "alipay" | "bank_card" | "gift_card" | "general";
+export type AccountKind = "bank_card" | "wallet" | "gift_card" | "other";
+export type SettlementSource = "manual_verified" | "self_reported" | "inferred";
+export type VerificationStatus = "verified" | "unverified" | "inferred";
+
+export interface PaymentChannelItem {
+  id: string;
+  name: string;
+  kind: ChannelKind;
+  isActive: boolean;
+  notes: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaymentAccountItem {
+  id: string;
+  channelId: string | null;
+  channelName: string | null;
+  name: string;
+  accountKind: AccountKind;
+  currencyCode: string;
+  balanceEnabled: boolean;
+  currentBalanceMinor: number | null;
+  safetyMarginMinor: number;
+  lowBalanceRemindDaysOverride: number | null;
+  isActive: boolean;
+  notes: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QrAssetItem {
+  id: string;
+  channelId: string | null;
+  channelName: string | null;
+  label: string;
+  contentType: "image/png" | "image/jpeg" | "image/webp";
+  byteSize: number;
+  sha256Hex: string;
+  isActive: boolean;
+  sortOrder: number;
+  createdAt: string;
+}
+
+export interface BillAdjustmentItem {
+  id: string;
+  billId: string;
+  signedAmountMinor: number;
+  kind: "discount" | "waiver" | "surcharge" | "correction";
+  reason: string;
+  actor: string;
+  createdAt: string;
+}
+
+export interface SettlementItem {
+  id: string;
+  billId: string;
+  kind: "payment" | "refund" | "correction";
+  signedBillMinor: number;
+  billCurrencyCode: string;
+  source: SettlementSource;
+  verificationStatus: VerificationStatus;
+  relatedSettlementId: string | null;
+  note: string;
+  occurredAt: string;
+  accountId: string | null;
+  accountName: string | null;
+  signedAccountMinor: number | null;
+  accountCurrencyCode: string | null;
+  feeMinor: number;
+  baseCostMinor: number | null;
+  baseCostCurrencyCode: string | null;
+  exchangeRateText: string | null;
+  reconciledAt: string | null;
+}
+
+export interface PaymentClaimItem {
+  id: string;
+  billId: string;
+  billTitle: string;
+  memberId: string | null;
+  memberName: string | null;
+  claimedAmountMinor: number;
+  currencyCode: string;
+  status: "pending" | "accepted" | "rejected";
+  source: "member_self_report" | "web_manual";
+  reviewNote: string;
+  reviewedAt: string | null;
+  settlementId: string | null;
+  createdAt: string;
+}
+
+export interface BillDetailData {
+  bill: BillItem;
+  adjustments: BillAdjustmentItem[];
+  settlements: SettlementItem[];
+  claims: PaymentClaimItem[];
+}
+
+export interface AccountLedgerItem {
+  id: string;
+  accountId: string;
+  signedMinor: number;
+  currencyCode: string;
+  kind:
+    | "bill_payment"
+    | "bill_refund"
+    | "bill_correction"
+    | "recharge"
+    | "calibration"
+    | "transfer_out"
+    | "transfer_in"
+    | "fee"
+    | "initial";
+  sourceType: string;
+  sourceId: string;
+  purchaseCostMinor: number | null;
+  purchaseCostCurrencyCode: string | null;
+  note: string;
+  occurredAt: string;
+  createdAt: string;
+}
+
+export interface BulkConfirmResultItem {
+  billId: string;
+  ok: boolean;
+  code?: string;
+  message?: string;
+}
+
+export interface BulkConfirmResult {
+  total: number;
+  succeeded: number;
+  failed: number;
+  results: BulkConfirmResultItem[];
+}
+
+export type MessageTheme = "attendant" | "plain";
+
+export type OutboxStatus =
+  | "pending"
+  | "leased"
+  | "sent"
+  | "retry"
+  | "unknown"
+  | "dead"
+  | "cancelled";
+
+export interface TelegramConfigStatus {
+  botTokenConfigured: boolean;
+  webhookSecretConfigured: boolean;
+  botId: string | null;
+  botUsername: string | null;
+  adminBound: boolean;
+  adminTgUserId: string | null;
+  adminTgUsername: string | null;
+  adminPrivateChatId: string | null;
+  webhookUrl: string | null;
+  webhookVerifiedAt: string | null;
+  pinBillsDefault: boolean;
+  updatedAt: string;
+}
+
+export interface TelegramTargetItem {
+  id: string;
+  chatId: string;
+  topicId: string | null;
+  chatType: "group" | "supergroup" | "private";
+  title: string;
+  topicTitle: string;
+  botCanSend: boolean;
+  botCanPin: boolean;
+  memberVisibilityConfirmed: boolean;
+  isActive: boolean;
+  lastSeenAt: string;
+}
+
+export interface TelegramDiscoveryItem {
+  id: string;
+  tgUserId: string;
+  tgUsername: string | null;
+  tgDisplayName: string;
+  chatId: string;
+  topicId: string | null;
+  source: "discovery" | "interaction" | "registration";
+  boundMemberId: string | null;
+  boundMemberName: string | null;
+  lastSeenAt: string;
+}
+
+export interface CarNotificationConfigItem {
+  carId: string;
+  targetId: string | null;
+  qrAssetIds: string[];
+  themeOverride: MessageTheme | null;
+  pinBillOverride: boolean | null;
+  customTitle: string;
+  customOpening: string;
+  customClosing: string;
+  customSalutation: string;
+  hideOptionalSummary: boolean;
+  notifyEnabled: boolean;
+  version: number;
+  updatedAt: string;
+}
+
+export interface NotificationRulesConfig {
+  globalEnabled: boolean;
+  renewalEnabled: boolean;
+  lowBalanceEnabled: boolean;
+  carBillEnabled: boolean;
+  overdueReminderEnabled: boolean;
+  leaveReminderEnabled: boolean;
+  dailyDigestEnabled: boolean;
+  dailyDigestOnlyWhenTodos: boolean;
+  adminAlertEnabled: boolean;
+  autoInferredEnabled: boolean;
+  version: number;
+  updatedAt: string;
+}
+
+export interface MessageTemplateConfig {
+  defaultTheme: MessageTheme;
+  titleTemplate: string;
+  openingTemplate: string;
+  closingTemplate: string;
+  salutation: string;
+  hideOptionalSummary: boolean;
+  version: number;
+  updatedAt: string;
+}
+
+export interface OutboxEventItem {
+  id: string;
+  eventKey: string;
+  eventType: string;
+  targetType: string;
+  targetId: string;
+  status: OutboxStatus;
+  attempts: number;
+  nextAttemptAt: string;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface JobRunItem {
+  id: string;
+  runKind: "cron" | "manual_cron" | "manual_outbox";
+  status:
+    | "running"
+    | "succeeded"
+    | "partial_failed"
+    | "failed"
+    | "skipped_paused"
+    | "skipped_maintenance"
+    | "skipped_lease";
+  startedAt: string;
+  finishedAt: string | null;
+  generatedBills: number;
+  inferredPayments: number;
+  scheduledReminders: number;
+  outboxSent: number;
+  outboxRetried: number;
+  outboxDead: number;
+  outboxUnknown: number;
+  errorSummary: string;
+}
+
+export interface TelegramDiagnosticsResult {
+  botReachable: boolean;
+  botUsername: string | null;
+  webhookConfigured: boolean;
+  adminDmReachable: boolean;
+  targetChecks: Array<{
+    targetId: string;
+    title: string;
+    reachable: boolean;
+    canPin: boolean;
+    detail: string;
+  }>;
+  issues: string[];
+}
+
+export interface TelegramModuleStatusData {
+  config: TelegramConfigStatus;
+  outboxCounts: Record<OutboxStatus, number>;
+  lastJobRun: JobRunItem | null;
+  heartbeatHealthy: boolean;
+  heartbeatWarning: string | null;
+}
+
+export interface RenderedBatchPreview {
+  text: string;
+  mode: "single_message" | "photo_caption" | "text_plus_photo_reply";
+  buttonsRemoved: boolean;
+}
+
+
 

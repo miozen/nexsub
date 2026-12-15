@@ -5,10 +5,13 @@ import { readInstallationState } from "../db/installation";
 import { resolveRuntimeConfig, type WorkerBindings } from "../env";
 import { AppHttpError, jsonErrorResponse, successEnvelope } from "./errors";
 import type { AppVariables } from "./guards";
+import { registerAccountAndQrRoutes } from "./routesAccounts";
 import { registerAuthRoutes } from "./routesAuth";
+import { registerBillingSettlementRoutes } from "./routesBills";
 import { registerCarsAndMembersRoutes } from "./routesCarsMembers";
 import { registerSettingsAndOpsRoutes } from "./routesSettings";
 import { registerSubscriptionAndBillRoutes } from "./routesSubscriptions";
+import { registerTelegramAndSchedulerRoutes } from "./routesTelegram";
 
 export type NexSubHonoApp = Hono<{
   Bindings: WorkerBindings;
@@ -82,6 +85,9 @@ export function createApp(): NexSubHonoApp {
   registerSettingsAndOpsRoutes(app);
   registerSubscriptionAndBillRoutes(app);
   registerCarsAndMembersRoutes(app);
+  registerAccountAndQrRoutes(app);
+  registerBillingSettlementRoutes(app);
+  registerTelegramAndSchedulerRoutes(app);
 
   app.all("/api/*", (c) => {
     return jsonErrorResponse(
@@ -96,9 +102,9 @@ export function createApp(): NexSubHonoApp {
   app.all("/telegram/*", (c) => {
     return jsonErrorResponse(
       c,
-      503,
-      "TELEGRAM_NOT_CONFIGURED",
-      "Telegram webhook is not enabled in S01.",
+      404,
+      "NOT_FOUND",
+      "Telegram route not found.",
       c.get("requestId"),
     );
   });

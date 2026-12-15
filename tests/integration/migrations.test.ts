@@ -69,6 +69,8 @@ describe("D1 migrations and installation metadata", () => {
       "0001_init_system_meta.sql",
       "0002_s01_2_auth_settings_seed.sql",
       "0003_s02_subscriptions_cars_cycles.sql",
+      "0004_s03_billing_payments_accounts_outbox.sql",
+      "0005_s04_telegram_notifications_scheduler.sql",
     ]);
   });
 

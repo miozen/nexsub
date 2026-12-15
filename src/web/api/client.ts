@@ -32,7 +32,7 @@ export class ApiClientError extends Error {
 export async function requestJson<T>(
   path: string,
   options: {
-    method?: "GET" | "POST" | "PATCH" | "DELETE";
+    method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
     body?: unknown;
   } = {},
 ): Promise<T> {

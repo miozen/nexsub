@@ -12,6 +12,9 @@ export interface WorkerBindings {
   ADMIN_BOOTSTRAP_SECRET?: string;
   ADMIN_RECOVERY_SECRET?: string;
   ADMIN_RECOVERY_EXPIRES_AT?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  TELEGRAM_API_BASE_URL?: string;
 }
 
 export interface RuntimeConfig {

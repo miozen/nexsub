@@ -172,3 +172,32 @@ export async function setMaintenanceMode(params: {
   const after = await readInstallationState(params.db);
   return after.status === "connected" ? after.installation : null;
 }
+
+export async function setAutomationPaused(params: {
+  db: D1Database;
+  paused: boolean;
+  requestId: string;
+}): Promise<InstallationState | null> {
+  const nowIso = new Date().toISOString();
+  await params.db.batch([
+    params.db
+      .prepare(
+        `UPDATE installation
+         SET automation_paused = ?, updated_at = ?
+         WHERE id = 1`,
+      )
+      .bind(params.paused ? 1 : 0, nowIso),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "ops.automation.toggle",
+      entityType: "installation",
+      entityId: "1",
+      summary: params.paused ? "暂停自动化出账与通知调度" : "恢复自动化出账与通知调度",
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+
+  const after = await readInstallationState(params.db);
+  return after.status === "connected" ? after.installation : null;
+}
