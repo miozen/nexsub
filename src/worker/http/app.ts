@@ -9,6 +9,7 @@ import { registerAccountAndQrRoutes } from "./routesAccounts";
 import { registerAuthRoutes } from "./routesAuth";
 import { registerBillingSettlementRoutes } from "./routesBills";
 import { registerCarsAndMembersRoutes } from "./routesCarsMembers";
+import { registerReportsDataAndOpsRoutes } from "./routesReports";
 import { registerSettingsAndOpsRoutes } from "./routesSettings";
 import { registerSubscriptionAndBillRoutes } from "./routesSubscriptions";
 import { registerTelegramAndSchedulerRoutes } from "./routesTelegram";
@@ -88,6 +89,7 @@ export function createApp(): NexSubHonoApp {
   registerAccountAndQrRoutes(app);
   registerBillingSettlementRoutes(app);
   registerTelegramAndSchedulerRoutes(app);
+  registerReportsDataAndOpsRoutes(app);
 
   app.all("/api/*", (c) => {
     return jsonErrorResponse(

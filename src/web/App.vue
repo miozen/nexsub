@@ -12,7 +12,9 @@ import AuthGateView from "./views/AuthGateView.vue";
 import BillsView from "./views/BillsView.vue";
 import CarsMembersView from "./views/CarsMembersView.vue";
 import FundsView from "./views/FundsView.vue";
+import FinanceView from "./views/FinanceView.vue";
 import NotificationsView from "./views/NotificationsView.vue";
+import OverviewView from "./views/OverviewView.vue";
 import SettingsView from "./views/SettingsView.vue";
 import SubscriptionsView from "./views/SubscriptionsView.vue";
 
@@ -21,7 +23,7 @@ const health = ref<HealthStatusData | null>(null);
 const session = ref<SessionStatusData | null>(null);
 const bootError = ref<string | null>(null);
 const activePage = ref<
-  "overview" | "subscriptions" | "cars" | "bills" | "funds" | "notifications" | "settings"
+  "overview" | "subscriptions" | "cars" | "bills" | "funds" | "finance" | "notifications" | "settings"
 >("overview");
 
 function applyTheme(theme: ThemePreference): void {
@@ -209,6 +211,14 @@ onMounted(() => {
             <button
               type="button"
               class="nav-btn"
+              :class="{ active: activePage === 'finance' }"
+              @click="activePage = 'finance'"
+            >
+              财务
+            </button>
+            <button
+              type="button"
+              class="nav-btn"
               :class="{ active: activePage === 'notifications' }"
               @click="activePage = 'notifications'"
             >
@@ -238,29 +248,10 @@ onMounted(() => {
         当前实例处于只读维护模式：除诊断、认证与维护切换外，系统设置及后续业务写入均已暂停。
       </div>
 
-      <section v-if="activePage === 'overview'" class="card stack">
-        <div class="card-header">
-          <h2 class="card-title">S01.2 基础与安全就绪状态</h2>
-          <span class="badge badge-ok">已认证</span>
-        </div>
-        <dl v-if="health" class="grid">
-          <div class="item">
-            <dt>应用版本 / 环境</dt>
-            <dd>{{ health.appVersion }} · {{ health.environment }}</dd>
-          </div>
-          <div class="item">
-            <dt>Schema 版本</dt>
-            <dd>v{{ health.checks.schemaVersion }} / v{{ health.checks.expectedSchemaVersion }}</dd>
-          </div>
-          <div class="item">
-            <dt>会话过期时间 (UTC)</dt>
-            <dd>{{ session.session?.expiresAt ?? "-" }}</dd>
-          </div>
-        </dl>
-        <p class="notice">
-          当前已完成单所有者安全认证、默认系统设置、预置基础资料与参考汇率管理；订阅、合租、账单、资金与 Telegram 模块将在后续阶段逐步交付。
-        </p>
-      </section>
+      <OverviewView
+        v-if="activePage === 'overview'"
+        @navigate="(tab) => (activePage = tab)"
+      />
 
       <SubscriptionsView
         v-else-if="activePage === 'subscriptions'"
@@ -281,6 +272,8 @@ onMounted(() => {
         v-else-if="activePage === 'funds'"
         :maintenance-mode="session.maintenanceMode"
       />
+
+      <FinanceView v-else-if="activePage === 'finance'" />
 
       <NotificationsView
         v-else-if="activePage === 'notifications'"

@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref } from "vue";
 import { LOCAL_ICON_KEYS } from "../../domain/system/referenceSeed";
 import type {
+  AuditEventItem,
+  CsvImportPreviewResult,
   LocalIconKey,
   OpsStatusData,
   ReferenceDataBundle,
@@ -30,6 +32,13 @@ import {
   updateRegionItem,
   upsertExchangeRateItem,
 } from "../api/client";
+import {
+  commitSubscriptionsCsvApi,
+  getSanitizedDiagnosticsSummaryApi,
+  listAuditEventsApi,
+  previewSubscriptionsCsvApi,
+  runShortTermCleanupApi,
+} from "../api/s05";
 import LocalIcon from "../components/LocalIcon.vue";
 
 const props = defineProps<{
@@ -299,6 +308,71 @@ async function handleToggleMaintenance(): Promise<void> {
     emit("maintenanceChanged", res.maintenanceMode);
     opsStatus.value = await getOpsStatus();
   }, props.maintenanceMode ? "已退出只读维护模式。" : "已开启只读维护模式。");
+}
+
+const csvImportText = ref("");
+const csvFileName = ref("import.csv");
+const csvPreview = ref<CsvImportPreviewResult | null>(null);
+const auditEvents = ref<AuditEventItem[]>([]);
+const auditActionFilter = ref("");
+
+async function handleCsvFileSelect(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  csvFileName.value = file.name;
+  csvImportText.value = await file.text();
+  csvPreview.value = null;
+}
+
+async function handlePreviewCsv(): Promise<void> {
+  await runAction(async () => {
+    csvPreview.value = await previewSubscriptionsCsvApi(csvImportText.value);
+  }, "已完成 CSV 行级校验与重复检查。");
+}
+
+async function handleCommitCsv(): Promise<void> {
+  await runAction(async () => {
+    const res = await commitSubscriptionsCsvApi({
+      csvText: csvImportText.value,
+      fileName: csvFileName.value,
+      idempotencyKey: `csv_${crypto.randomUUID()}`,
+    });
+    csvPreview.value = null;
+    csvImportText.value = "";
+    notice.value = `导入完成：新增 ${res.createdCount}，重复跳过 ${res.skippedCount}，错误 ${res.errorCount}。`;
+  }, "订阅 CSV 已导入。");
+}
+
+async function handleDownloadDiagnostics(): Promise<void> {
+  await runAction(async () => {
+    const summary = await getSanitizedDiagnosticsSummaryApi();
+    const blob = new Blob([JSON.stringify(summary, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "nexsub-diagnostics-sanitized.json";
+    a.click();
+    URL.revokeObjectURL(url);
+  }, "已导出脱敏诊断摘要。");
+}
+
+async function handleShortTermCleanup(): Promise<void> {
+  await runAction(async () => {
+    const res = await runShortTermCleanupApi();
+    notice.value = `清理完成：过期会话 ${res.deletedSessions} 条，30 天前已完结任务记录 ${res.deletedJobRuns} 条。`;
+  }, "短期日志清理完成（长期审计与防重记录已保留）。");
+}
+
+async function loadAuditEvents(): Promise<void> {
+  await runAction(async () => {
+    auditEvents.value = await listAuditEventsApi({
+      action: auditActionFilter.value.trim() || undefined,
+      limit: 50,
+    });
+  }, "审计日志已刷新。");
 }
 
 onMounted(() => {
@@ -862,6 +936,113 @@ onMounted(() => {
           >
             清除全部会话并下线
           </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- S05: CSV 导入导出、脱敏诊断导出、审计查询与短期清理 -->
+    <section class="card stack">
+      <div class="card-header">
+        <h2 class="card-title">数据导入导出与运维审计</h2>
+        <div class="row-gap">
+          <a class="button button-small button-ghost" href="/api/v1/imports/subscriptions/template">
+            下载订阅 CSV 模板
+          </a>
+          <button
+            class="button button-small button-ghost"
+            type="button"
+            :disabled="saving"
+            @click="handleDownloadDiagnostics"
+          >
+            导出脱敏诊断摘要
+          </button>
+          <button
+            class="button button-small button-warn"
+            type="button"
+            :disabled="saving || props.maintenanceMode"
+            @click="handleShortTermCleanup"
+          >
+            清理 30 天短期日志
+          </button>
+        </div>
+      </div>
+
+      <div class="stack">
+        <strong>按数据集导出 CSV（UTF-8 BOM，防公式注入）</strong>
+        <div class="row-gap">
+          <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=subscriptions">导出订阅</a>
+          <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=memberships">导出合租关系</a>
+          <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=bills">导出账单</a>
+          <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=settlements">导出收付款</a>
+          <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=ledger">导出账户流水</a>
+          <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=finance_summary">导出财务汇总</a>
+        </div>
+      </div>
+
+      <div class="stack">
+        <strong>基础订阅 CSV 导入（仅建订阅计划，不补历史账单）</strong>
+        <input type="file" accept=".csv,text/csv" @change="handleCsvFileSelect" />
+        <textarea
+          v-model="csvImportText"
+          rows="4"
+          placeholder="粘贴或选择 CSV 内容..."
+        />
+        <div class="row-gap">
+          <button
+            class="button button-small button-ghost"
+            type="button"
+            :disabled="saving || !csvImportText.trim()"
+            @click="handlePreviewCsv"
+          >
+            校验并预览
+          </button>
+          <button
+            v-if="csvPreview && csvPreview.validCount > 0"
+            class="button button-small"
+            type="button"
+            :disabled="saving || props.maintenanceMode"
+            @click="handleCommitCsv"
+          >
+            确认导入 ({{ csvPreview.validCount }} 条有效)
+          </button>
+        </div>
+        <div v-if="csvPreview" class="notice">
+          总计 {{ csvPreview.totalRows }} 行：有效 {{ csvPreview.validCount }} · 重复跳过 {{ csvPreview.duplicateCount }} · 错误 {{ csvPreview.errorCount }}
+          <div v-for="r in csvPreview.rows.filter((x) => x.status !== 'valid').slice(0, 10)" :key="r.rowNumber" class="muted">
+            第 {{ r.rowNumber }} 行 ({{ r.status }}): {{ r.message }}
+          </div>
+        </div>
+      </div>
+
+      <div class="stack">
+        <div class="row-between">
+          <strong>关键业务审计检索</strong>
+          <div class="row-gap">
+            <input v-model="auditActionFilter" placeholder="按 action 过滤..." style="width: 180px" />
+            <button class="button button-small button-ghost" type="button" @click="loadAuditEvents">
+              查询审计
+            </button>
+          </div>
+        </div>
+        <div v-if="auditEvents.length > 0" class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>时间 (UTC)</th>
+                <th>操作者</th>
+                <th>Action</th>
+                <th>摘要</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="ev in auditEvents" :key="ev.id">
+                <td><code>{{ ev.createdAt }}</code></td>
+                <td>{{ ev.actor }}</td>
+                <td><code>{{ ev.action }}</code></td>
+                <td>{{ ev.summary }}</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </section>

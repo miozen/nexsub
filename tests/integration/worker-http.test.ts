@@ -132,6 +132,6 @@ describe("Worker HTTP and scheduled runtime loop", () => {
     ).all<{ name: string }>();
     const names = tables.results.map((r) => r.name);
     expect(names).not.toContain("backup_records");
-    expect(names).not.toContain("import_batches");
+    expect(names).not.toContain("restore_jobs");
   });
 });

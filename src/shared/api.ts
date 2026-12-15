@@ -667,5 +667,214 @@ export interface RenderedBatchPreview {
   buttonsRemoved: boolean;
 }
 
+export type FinanceBasis = "cash" | "accrual";
+export type FinanceGranularity = "month" | "quarter" | "year";
+
+export interface SourceStratifiedMinor {
+  verifiedMinor: number;
+  selfReportedMinor: number;
+  inferredMinor: number;
+  totalMinor: number;
+}
+
+export interface CurrencyAmountSummary {
+  currencyCode: string;
+  minorUnits: number;
+  cost: SourceStratifiedMinor;
+  netIncome: SourceStratifiedMinor;
+  selfCostMinor: number;
+  rechargeMinor: number;
+}
+
+export interface FinanceBucketItem {
+  bucketKey: string;
+  label: string;
+  startDate: string;
+  endDate: string;
+  baseCurrency: string;
+  costBase: SourceStratifiedMinor;
+  netIncomeBase: SourceStratifiedMinor;
+  selfCostBaseMinor: number | null;
+  coverageRatioPercent: number | null;
+  unconvertedCurrencies: CurrencyAmountSummary[];
+  rechargeBaseMinor: number;
+  incompleteConversion: boolean;
+}
+
+export interface FinanceDimensionRow {
+  dimensionId: string;
+  dimensionName: string;
+  baseCostMinor: number | null;
+  baseIncomeMinor: number | null;
+  unconvertedSummary: string[];
+}
+
+export interface FinanceForecastMonthItem {
+  monthKey: string;
+  startDate: string;
+  endDate: string;
+  baseCurrency: string;
+  projectedCostBaseMinor: number | null;
+  projectedIncomeBaseMinor: number | null;
+  unconvertedCostByCurrency: Record<string, number>;
+  unconvertedIncomeByCurrency: Record<string, number>;
+  incompleteConversion: boolean;
+}
+
+export interface FinancialReportData {
+  basis: FinanceBasis;
+  granularity: FinanceGranularity;
+  startDate: string;
+  endDate: string;
+  baseCurrency: string;
+  baseMinorUnits: number;
+  summary: {
+    costBase: SourceStratifiedMinor;
+    netIncomeBase: SourceStratifiedMinor;
+    selfCostBaseMinor: number | null;
+    coverageRatioPercent: number | null;
+    rechargeBaseMinor: number;
+    incompleteConversion: boolean;
+    byNativeCurrency: CurrencyAmountSummary[];
+  };
+  buckets: FinanceBucketItem[];
+  byPlatform: FinanceDimensionRow[];
+  byCategory: FinanceDimensionRow[];
+  byBusinessType: FinanceDimensionRow[];
+  byAccount: FinanceDimensionRow[];
+  forecast: FinanceForecastMonthItem[];
+}
+
+export type DerivedTodoKind =
+  | "payable_due"
+  | "claim_pending"
+  | "low_balance"
+  | "receivable_overdue"
+  | "platform_removal"
+  | "system_anomaly";
+
+export interface DerivedTodoItem {
+  id: string;
+  kind: DerivedTodoKind;
+  urgency: "high" | "medium" | "low";
+  dueDate: string | null;
+  title: string;
+  detail: string;
+  targetTab: "subscriptions" | "cars" | "bills" | "funds" | "notifications" | "settings";
+}
+
+export type AgendaKindFilter = "all" | "renewal" | "receivable" | "member_change";
+
+export interface AgendaTimelineItem {
+  id: string;
+  date: string;
+  kind: Exclude<AgendaKindFilter, "all">;
+  title: string;
+  amountLabel: string | null;
+  statusLabel: string;
+  targetTab: "subscriptions" | "cars" | "bills";
+}
+
+export interface DashboardAccountSnapshot {
+  accountId: string;
+  name: string;
+  currencyCode: string;
+  balanceEnabled: boolean;
+  currentBalanceMinor: number | null;
+  projectedOutflowMinor: number;
+  suggestedTopUpMinor: number;
+  firstShortfallDate: string | null;
+}
+
+export interface DashboardOverviewData {
+  generatedAt: string;
+  windowDays: 7 | 15 | 30;
+  subscriptionCounts: {
+    personal: number;
+    sharedHost: number;
+    sharedParticipant: number;
+  };
+  monthFinance: {
+    baseCurrency: string;
+    costBase: SourceStratifiedMinor;
+    netIncomeBase: SourceStratifiedMinor;
+    selfCostBaseMinor: number | null;
+    coverageRatioPercent: number | null;
+    incompleteConversion: boolean;
+  };
+  carSummary: {
+    activeCars: number;
+    availableExternalSeats: number;
+    pendingClaimsCount: number;
+    pendingReceivableByCurrency: Array<{ currencyCode: string; minor: number }>;
+    overdueReceivableByCurrency: Array<{ currencyCode: string; minor: number }>;
+  };
+  accountsOverview: DashboardAccountSnapshot[];
+  todosTotal: number;
+  todos: DerivedTodoItem[];
+  agenda: AgendaTimelineItem[];
+}
+
+export interface CsvImportPreviewRow {
+  rowNumber: number;
+  status: "valid" | "duplicate" | "error";
+  message: string;
+  name: string;
+  businessType: BusinessType;
+  billingMode: BillingMode;
+  amountMinor: number;
+  currencyCode: string;
+  cycleUnit: CycleUnit;
+  cycleInterval: number;
+  anchorDate: string;
+  platformName: string;
+  categoryName: string;
+}
+
+export interface CsvImportPreviewResult {
+  totalRows: number;
+  validCount: number;
+  duplicateCount: number;
+  errorCount: number;
+  rows: CsvImportPreviewRow[];
+}
+
+export interface CsvImportCommitResult {
+  batchId: string;
+  replayed: boolean;
+  createdCount: number;
+  skippedCount: number;
+  errorCount: number;
+}
+
+export interface AuditEventItem {
+  id: string;
+  actor: "owner" | "system";
+  action: string;
+  entityType: string;
+  entityId: string;
+  summary: string;
+  requestId: string;
+  createdAt: string;
+}
+
+export interface SanitizedDiagnosticsSummary {
+  exportedAt: string;
+  appVersion: string;
+  environment: string;
+  schemaVersion: number;
+  expectedSchemaVersion: number;
+  runtimeEpoch: number;
+  maintenanceMode: boolean;
+  automationPaused: boolean;
+  initialized: boolean;
+  telegramSecretsConfigured: boolean;
+  adminTelegramBound: boolean;
+  outboxCounts: Record<OutboxStatus, number>;
+  recentJobRuns: JobRunItem[];
+  recentAuditErrors: AuditEventItem[];
+}
+
+
 
 

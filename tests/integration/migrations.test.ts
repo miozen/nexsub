@@ -71,6 +71,7 @@ describe("D1 migrations and installation metadata", () => {
       "0003_s02_subscriptions_cars_cycles.sql",
       "0004_s03_billing_payments_accounts_outbox.sql",
       "0005_s04_telegram_notifications_scheduler.sql",
+      "0006_s05_csv_import_batches.sql",
     ]);
   });
 
