@@ -3,6 +3,7 @@
   "name": "nexsub",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-12-08",
+  "keep_vars": true,
   // Static Assets served alongside the single Worker.
   // API and Telegram Webhook routes hit the Worker before SPA fallback.
   "assets": {
@@ -11,14 +12,12 @@
     "run_worker_first": ["/api/*", "/telegram/*"]
   },
   // Single D1 database binding.
-  // NOTE: Replace database_id in Cloudflare deployment settings or a controlled
-  // release commit before production deployment; the zeroed UUID below is a
-  // non-production placeholder for local/test isolation only.
+  // Non-secret resource UUID; local `--local` commands and Vitest stay isolated.
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "nexsub-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "60cf9e6d-b511-441c-be04-dd409011d8c3",
       "migrations_dir": "migrations"
     }
   ],
@@ -31,7 +30,7 @@
   // TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, BACKUP_ENCRYPTION_KEY, etc.)
   // must ONLY be set via Cloudflare Secrets or local .dev.vars.
   "vars": {
-    "APP_ENV": "development",
+    "APP_ENV": "production",
     "APP_VERSION": "0.1.0",
     "EXPECTED_SCHEMA_VERSION": "7"
   }
