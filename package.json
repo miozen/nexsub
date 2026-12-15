@@ -1,0 +1,37 @@
+{
+  "name": "nexsub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.test.json --noEmit && vue-tsc -p tsconfig.web.json --noEmit",
+    "test": "vitest run",
+    "check": "npm run lint && npm run typecheck && npm run test",
+    "db:migrate:local": "wrangler d1 migrations apply nexsub-db --local",
+    "db:migrate:list:local": "wrangler d1 migrations list nexsub-db --local"
+  },
+  "dependencies": {
+    "grammy": "^1.48.0",
+    "hono": "^5.0.3",
+    "vue": "^3.5.47"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.72.2",
+    "@cloudflare/vitest-plugin": "^1.11.3",
+    "@cloudflare/workers-types": "^5.20261211.1",
+    "@eslint/js": "^10.0.1",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "eslint": "^10.17.0",
+    "eslint-plugin-vue": "^10.13.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.76.0",
+    "vite": "^8.4.3",
+    "vitest": "^5.1.2",
+    "vue-eslint-parser": "^10.5.1",
+    "vue-tsc": "^3.4.1",
+    "wrangler": "^4.173.1"
+  }
+}

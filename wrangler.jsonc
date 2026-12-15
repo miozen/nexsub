@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "nexsub",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-08",
+  // Static Assets served alongside the single Worker.
+  // API and Telegram Webhook routes hit the Worker before SPA fallback.
+  "assets": {
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/telegram/*"]
+  },
+  // Single D1 database binding.
+  // NOTE: Replace database_id in Cloudflare deployment settings or a controlled
+  // release commit before production deployment; the zeroed UUID below is a
+  // non-production placeholder for local/test isolation only.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "nexsub-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Single unified Cron trigger (hourly). S01.1 keeps it strictly side-effect free.
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
+  // Non-sensitive runtime defaults.
+  // Secrets (ADMIN_BOOTSTRAP_SECRET, TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET,
+  // BACKUP_ENCRYPTION_KEY, etc.) must ONLY be set via Cloudflare Secrets or local .dev.vars.
+  "vars": {
+    "APP_ENV": "development",
+    "APP_VERSION": "0.1.0",
+    "EXPECTED_SCHEMA_VERSION": "1"
+  }
+}

@@ -1,0 +1,50 @@
+# Dependencies
+node_modules/
+
+# Build & temporary artifacts
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Cloudflare / Wrangler local state & secrets
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Local databases, backups, exports & sensitive assets
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.bak
+*.dump
+*.sql.gz
+*.zip
+backups/
+exports/
+secrets/
+*.pem
+*.key
+
+# Test & coverage outputs
+coverage/
+test-results/
+
+# Logs & OS/Editor files
+logs/
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+*.swo

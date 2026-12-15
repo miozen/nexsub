@@ -1,0 +1,36 @@
+import {
+  CURRENT_SCHEMA_VERSION,
+  parseExpectedSchemaVersion,
+} from "../domain/system/schema";
+
+export interface WorkerBindings {
+  DB?: D1Database;
+  ASSETS?: Fetcher;
+  APP_ENV?: string;
+  APP_VERSION?: string;
+  EXPECTED_SCHEMA_VERSION?: string;
+}
+
+export interface RuntimeConfig {
+  environment: string;
+  appVersion: string;
+  expectedSchemaVersion: number;
+}
+
+/**
+ * Resolve non-sensitive Worker configuration with safe fallbacks when
+ * optional environment variables are absent.
+ */
+export function resolveRuntimeConfig(env: WorkerBindings | undefined): RuntimeConfig {
+  const rawEnv = env?.APP_ENV?.trim();
+  const rawVersion = env?.APP_VERSION?.trim();
+
+  return {
+    environment: rawEnv && rawEnv.length > 0 ? rawEnv : "unknown",
+    appVersion: rawVersion && rawVersion.length > 0 ? rawVersion : "0.1.0",
+    expectedSchemaVersion: parseExpectedSchemaVersion(
+      env?.EXPECTED_SCHEMA_VERSION,
+      CURRENT_SCHEMA_VERSION,
+    ),
+  };
+}

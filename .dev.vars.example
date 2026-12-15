@@ -1,0 +1,15 @@
+# Local development secrets example for Wrangler / Vite Cloudflare plugin.
+# Copy to .dev.vars for local use ONLY. NEVER commit .dev.vars or real secrets.
+#
+# In production, configure these via Cloudflare Dashboard / `wrangler secret put`
+# and keep APP_ENV="production" in production runtime vars.
+
+APP_ENV=development
+APP_VERSION=0.1.0
+EXPECTED_SCHEMA_VERSION=1
+
+# Future S01.2+ secrets (not active in S01.1; leave unset or synthetic in local dev):
+# ADMIN_BOOTSTRAP_SECRET=replace-with-local-random-bootstrap-secret
+# TELEGRAM_BOT_TOKEN=
+# TELEGRAM_WEBHOOK_SECRET=
+# BACKUP_ENCRYPTION_KEY=

@@ -7,11 +7,11 @@
 ## 文档
 | 文件 | 用途 |
 |---|---|
-| [DECISIONS.md](DECISIONS.md) | D01–D279 确认决策与审查整改（v1.2） |
-| [PRODUCT_REQUIREMENTS.md](PRODUCT_REQUIREMENTS.md) | 产品范围、菜单、工作流、默认值 |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | 技术架构、逻辑数据模型、API、事务、部署与安全 |
-| [ACCEPTANCE_CONTRACT.md](ACCEPTANCE_CONTRACT.md) | 核心26项整改及16模块验收、上线阻断 |
-| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | S01–S06 实施与阶段门禁 |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | D01–D279 确认决策与审查整改（v1.2） |
+| [docs/PRODUCT_REQUIREMENTS.md](docs/PRODUCT_REQUIREMENTS.md) | 产品范围、菜单、工作流、默认值 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 技术架构、逻辑数据模型、API、事务、部署与安全 |
+| [docs/ACCEPTANCE_CONTRACT.md](docs/ACCEPTANCE_CONTRACT.md) | 核心26项整改及16模块验收、上线阻断 |
+| [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) | S01–S06 实施与阶段门禁 |
 | [AGENTS.md](AGENTS.md) | 所有协作者必须遵守的工程约束 |
 
 ## 生产部署原则（待实现后补充实际命令）
