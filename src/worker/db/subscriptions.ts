@@ -39,6 +39,8 @@ interface SubscriptionRow {
   lead_days_override: number | null;
   due_offset_days_override: number | null;
   renewal_remind_days_override: number | null;
+  default_account_id: string | null;
+  default_channel_id: string | null;
   notes: string;
   version: number;
   created_at: string;
@@ -161,6 +163,8 @@ export async function listSubscriptions(
       leadDaysOverride: r.lead_days_override,
       dueOffsetDaysOverride: r.due_offset_days_override,
       renewalRemindDaysOverride: r.renewal_remind_days_override,
+      defaultAccountId: r.default_account_id,
+      defaultChannelId: r.default_channel_id,
       effectiveLeadDays,
       effectiveDueOffsetDays,
       notes: r.notes,
@@ -190,6 +194,8 @@ export async function createSubscription(params: {
   leadDaysOverride?: number | null;
   dueOffsetDaysOverride?: number | null;
   renewalRemindDaysOverride?: number | null;
+  defaultAccountId?: string | null;
+  defaultChannelId?: string | null;
   notes?: string;
   anchorDate?: string;
   cycleUnit?: string;
@@ -282,6 +288,9 @@ export async function createSubscription(params: {
   const scheduleId = `sched_${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
 
+  const defaultAccountId = params.defaultAccountId?.trim() || null;
+  const defaultChannelId = params.defaultChannelId?.trim() || null;
+
   const statements: D1PreparedStatement[] = [
     params.db
       .prepare(
@@ -289,9 +298,10 @@ export async function createSubscription(params: {
            id, name, platform_id, category_id, business_type, billing_mode,
            plan_name, region_code, account_identifier, amount_minor, currency_code,
            payment_method_note, auto_renew, status, lead_days_override,
-           due_offset_days_override, renewal_remind_days_override, notes,
+           due_offset_days_override, renewal_remind_days_override,
+           default_account_id, default_channel_id, notes,
            version, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 1, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       )
       .bind(
         subscriptionId,
@@ -310,6 +320,8 @@ export async function createSubscription(params: {
         params.leadDaysOverride ?? null,
         params.dueOffsetDaysOverride ?? null,
         params.renewalRemindDaysOverride ?? null,
+        defaultAccountId,
+        defaultChannelId,
         (params.notes ?? "").trim().slice(0, 500),
         nowIso,
         nowIso,
@@ -360,6 +372,8 @@ export async function updateSubscription(params: {
   leadDaysOverride?: number | null;
   dueOffsetDaysOverride?: number | null;
   renewalRemindDaysOverride?: number | null;
+  defaultAccountId?: string | null;
+  defaultChannelId?: string | null;
   notes?: string;
   requestId: string;
 }): Promise<
@@ -425,6 +439,7 @@ export async function updateSubscription(params: {
            SET name = ?, plan_name = ?, region_code = ?, account_identifier = ?,
                payment_method_note = ?, auto_renew = ?, lead_days_override = ?,
                due_offset_days_override = ?, renewal_remind_days_override = ?,
+               default_account_id = ?, default_channel_id = ?,
                notes = ?, version = version + 1, updated_at = ?
            WHERE id = ? AND version = ?`,
         )
@@ -450,6 +465,12 @@ export async function updateSubscription(params: {
           params.renewalRemindDaysOverride !== undefined
             ? params.renewalRemindDaysOverride
             : existing.renewal_remind_days_override,
+          params.defaultAccountId !== undefined
+            ? params.defaultAccountId?.trim() || null
+            : existing.default_account_id,
+          params.defaultChannelId !== undefined
+            ? params.defaultChannelId?.trim() || null
+            : existing.default_channel_id,
           params.notes !== undefined
             ? params.notes.trim().slice(0, 500)
             : existing.notes,

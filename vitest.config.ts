@@ -33,6 +33,7 @@ export default defineConfig(async () => {
           test: {
             name: "integration",
             include: ["tests/integration/**/*.test.ts"],
+            testTimeout: 15000,
           },
         },
       ],

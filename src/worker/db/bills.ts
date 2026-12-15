@@ -686,6 +686,7 @@ interface BillRow {
   subject_name_snapshot: string;
   currency_code: string;
   original_amount_minor: number;
+  adjustment_minor: number;
   final_amount_minor: number;
   net_settled_minor: number;
   remaining_minor: number;
@@ -696,12 +697,22 @@ interface BillRow {
   timezone_snapshot: string;
   status: "pending" | "settled" | "voided";
   leave_conflict: number;
+  void_reason: string | null;
+  has_pending_claim: number;
   version: number;
   created_at: string;
 }
 
-function mapBillRow(r: BillRow, nowInstant: Date = new Date()): BillItem {
+export function mapBillRow(r: BillRow, nowInstant: Date = new Date()): BillItem {
   const localToday = getLocalDateInTimezone(r.timezone_snapshot, nowInstant);
+  const displayStatus: BillItem["displayStatus"] =
+    r.status === "voided"
+      ? "voided"
+      : r.status === "settled"
+        ? "settled"
+        : r.net_settled_minor > 0
+          ? "partial"
+          : "pending";
   return {
     id: r.id,
     direction: r.direction,
@@ -714,6 +725,7 @@ function mapBillRow(r: BillRow, nowInstant: Date = new Date()): BillItem {
     subjectNameSnapshot: r.subject_name_snapshot,
     currencyCode: r.currency_code,
     originalAmountMinor: r.original_amount_minor,
+    adjustmentMinor: r.adjustment_minor ?? 0,
     finalAmountMinor: r.final_amount_minor,
     netSettledMinor: r.net_settled_minor,
     remainingMinor: r.remaining_minor,
@@ -723,8 +735,11 @@ function mapBillRow(r: BillRow, nowInstant: Date = new Date()): BillItem {
     dueDate: r.due_date,
     timezoneSnapshot: r.timezone_snapshot,
     status: r.status,
+    displayStatus,
+    hasPendingClaim: r.has_pending_claim === 1,
     isOverdue: isBillOverdue(r.due_date, r.status, localToday),
     leaveConflict: r.leave_conflict === 1,
+    voidReason: r.void_reason ?? null,
     version: r.version,
     createdAt: r.created_at,
   };
@@ -744,15 +759,15 @@ export async function listBills(
   const binds: unknown[] = [];
 
   if (filters.direction) {
-    clauses.push("direction = ?");
+    clauses.push("b.direction = ?");
     binds.push(filters.direction);
   }
   if (filters.carId) {
-    clauses.push("car_id = ?");
+    clauses.push("b.car_id = ?");
     binds.push(filters.carId);
   }
   if (filters.subjectId) {
-    clauses.push("subject_id = ?");
+    clauses.push("b.subject_id = ?");
     binds.push(filters.subjectId);
   }
 
@@ -762,7 +777,12 @@ export async function listBills(
 
   const rows = await db
     .prepare(
-      `SELECT * FROM bills ${whereSql} ORDER BY service_start_date DESC, created_at DESC LIMIT ?`,
+      `SELECT b.*,
+              EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
+       FROM bills b
+       ${whereSql}
+       ORDER BY b.service_start_date DESC, b.created_at DESC
+       LIMIT ?`,
     )
     .bind(...binds)
     .all<BillRow>();
@@ -816,9 +836,11 @@ export async function listBillBatches(
   return batchRows.results.map((b) => {
     const bills = billsByBatch.get(b.id) ?? [];
     let totalOriginalMinor = 0;
+    let totalFinalMinor = 0;
     let totalRemainingMinor = 0;
     for (const bill of bills) {
       totalOriginalMinor += bill.originalAmountMinor;
+      totalFinalMinor += bill.finalAmountMinor;
       totalRemainingMinor += bill.remainingMinor;
     }
 
@@ -836,6 +858,7 @@ export async function listBillBatches(
       compatibilityKey: b.compatibility_key,
       status: b.status,
       totalOriginalMinor,
+      totalFinalMinor,
       totalRemainingMinor,
       billCount: bills.length,
       bills,

@@ -80,6 +80,8 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
         body,
         "renewalRemindDaysOverride",
       ),
+      defaultAccountId: readOptionalNullableString(body, "defaultAccountId"),
+      defaultChannelId: readOptionalNullableString(body, "defaultChannelId"),
       notes: readOptionalString(body, "notes"),
       anchorDate: readOptionalString(body, "anchorDate"),
       cycleUnit: readOptionalString(body, "cycleUnit"),
@@ -131,6 +133,8 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
         body,
         "renewalRemindDaysOverride",
       ),
+      defaultAccountId: readOptionalNullableString(body, "defaultAccountId"),
+      defaultChannelId: readOptionalNullableString(body, "defaultChannelId"),
       notes: readOptionalString(body, "notes"),
       requestId: c.get("requestId"),
     });
