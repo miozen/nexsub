@@ -237,6 +237,18 @@ textarea {
   line-height: 1.35;
 }
 
+.field-static {
+  width: 100%;
+  border: 1px dashed var(--border);
+  border-radius: 0.4rem;
+  padding: 0.36rem 0.55rem;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.88rem;
+  line-height: 1.35;
+  font-weight: 600;
+}
+
 .form-section {
   border: 1px solid var(--border);
   border-radius: 0.5rem;

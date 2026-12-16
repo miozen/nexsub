@@ -59,7 +59,6 @@ const form = reactive({
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
-  advancePastPeriods: true,
   notes: "",
 });
 
@@ -77,7 +76,6 @@ const editForm = reactive({
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
-  advancePastPeriods: true,
   effectiveFrom: todayStr,
   revisionReason: "",
   notes: "",
@@ -126,7 +124,7 @@ const createNextBillPreview = computed(() => {
     unit: form.cycleUnit as CycleUnit,
     interval,
     referenceToday: todayStr,
-    advancePastPeriods: form.advancePastPeriods,
+    advancePastPeriods: true,
   }).nextStartDate;
 });
 
@@ -149,7 +147,7 @@ const editNextBillPreview = computed(() => {
     unit: editForm.cycleUnit as CycleUnit,
     interval,
     referenceToday: todayStr,
-    advancePastPeriods: editForm.advancePastPeriods,
+    advancePastPeriods: true,
   }).nextStartDate;
 });
 
@@ -267,7 +265,7 @@ async function handleCreate(): Promise<void> {
       anchorDate: form.anchorDate,
       cycleUnit: form.cycleUnit,
       cycleInterval: form.cycleInterval,
-      advancePastPeriods: form.billingMode === "recurring" ? form.advancePastPeriods : false,
+      advancePastPeriods: form.billingMode === "recurring",
       notes: form.notes,
     });
     form.name = "";
@@ -304,10 +302,6 @@ function openEdit(sub: SubscriptionItem): void {
   editForm.anchorDate = sub.schedule?.anchorDate ?? todayStr;
   editForm.cycleUnit = sub.schedule?.cycleUnit ?? "month";
   editForm.cycleInterval = sub.schedule?.cycleInterval ?? 1;
-  const isPastOrTodayAnchor = (sub.schedule?.anchorDate ?? todayStr) <= todayStr;
-  editForm.advancePastPeriods = isPastOrTodayAnchor
-    ? (sub.schedule?.nextIndex ?? 0) > 0
-    : true;
   editForm.effectiveFrom = sub.schedule?.nextStartDate ?? todayStr;
   editForm.revisionReason = "";
   editForm.notes = sub.notes || sub.paymentMethodNote || "";
@@ -354,8 +348,7 @@ async function handleSaveEdit(): Promise<void> {
         anchorDate: editForm.anchorDate,
         cycleUnit: editForm.cycleUnit,
         cycleInterval: editForm.cycleInterval,
-        advancePastPeriods:
-          editForm.billingMode === "recurring" ? editForm.advancePastPeriods : false,
+        advancePastPeriods: editForm.billingMode === "recurring",
         notes: editForm.notes,
         paymentMethodNote: "",
       });
@@ -658,23 +651,11 @@ onMounted(() => {
                 :disabled="props.maintenanceMode || form.billingMode !== 'recurring'"
               />
             </label>
-          </div>
-          <div class="row-between small">
-            <label
-              v-if="form.billingMode === 'recurring' && form.anchorDate <= todayStr"
-              class="checkbox-row"
-              style="padding-top: 0; font-size: 0.82rem"
-            >
-              <input
-                v-model="form.advancePastPeriods"
-                type="checkbox"
-                :disabled="props.maintenanceMode"
-              />
-              <span>本期已付，从下一次账单日开始出账</span>
-            </label>
-            <span class="muted">
-              预计下次账单日：<strong>{{ createNextBillPreview }}</strong>
-            </span>
+
+            <div class="field">
+              <span>预计下次账单日</span>
+              <div class="field-static">{{ createNextBillPreview }}</div>
+            </div>
           </div>
         </div>
 
@@ -943,23 +924,10 @@ onMounted(() => {
                     :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
                   />
                 </label>
-              </div>
-              <div class="row-between small">
-                <label
-                  v-if="sub.billCount === 0 && editForm.billingMode === 'recurring' && editForm.anchorDate <= todayStr"
-                  class="checkbox-row"
-                  style="padding-top: 0; font-size: 0.82rem"
-                >
-                  <input
-                    v-model="editForm.advancePastPeriods"
-                    type="checkbox"
-                    :disabled="props.maintenanceMode"
-                  />
-                  <span>本期已付，从下一次账单日开始出账</span>
-                </label>
-                <span class="muted">
-                  预计下次账单日：<strong>{{ editNextBillPreview }}</strong>
-                </span>
+                <div class="field">
+                  <span>预计下次账单日</span>
+                  <div class="field-static">{{ editNextBillPreview }}</div>
+                </div>
               </div>
             </div>
 
