@@ -76,7 +76,7 @@ onBeforeUnmount(() => {
         aria-label="关闭错误提示"
         @click="emit('clearError')"
       >
-        关闭 ✕
+        ✕
       </button>
     </div>
     <div v-if="props.notice" class="ok-box floating-toast">
@@ -87,7 +87,7 @@ onBeforeUnmount(() => {
         aria-label="关闭成功提示"
         @click="emit('clearNotice')"
       >
-        关闭 ✕
+        ✕
       </button>
     </div>
   </div>

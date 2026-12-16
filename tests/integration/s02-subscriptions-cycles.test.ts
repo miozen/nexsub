@@ -6,6 +6,11 @@ import type {
   SessionStatusData,
   SubscriptionItem,
 } from "../../src/shared/api";
+import {
+  addDays,
+  computeOccurrenceStart,
+  getLocalDateInTimezone,
+} from "../../src/domain/cycles/calendar";
 import { issueDueBills, listBills } from "../../src/worker/db/bills";
 import type { WorkerBindings } from "../../src/worker/env";
 import { createApp } from "../../src/worker/http/app";
@@ -478,5 +483,102 @@ describe("S02 Subscriptions, Billing Modes, Cycles, Pause/Resume, and Overdue (A
       client.env,
     );
     expect(blockedDelete.status).toBe(422);
+
+    // Basic name/notes PATCH on billed subscription must still succeed cleanly without 422
+    const safeBasicPatch = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${sub2Id}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 1,
+          name: "Spotify PH Updated",
+          notes: "Only notes updated",
+        }),
+      }),
+      client.env,
+    );
+    expect(safeBasicPatch.status).toBe(200);
+  });
+
+  it("advances past bill dates when advancePastPeriods is true and recomputes cleanly when cycle changes 2m -> 1m", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    const localToday = getLocalDateInTimezone("Asia/Shanghai");
+    const pastAnchor = addDays(localToday, -9);
+
+    const createResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Bi-Monthly Sub",
+          businessType: "personal",
+          billingMode: "recurring",
+          amountMinor: 27000,
+          currencyCode: "PHP",
+          anchorDate: pastAnchor,
+          cycleUnit: "month",
+          cycleInterval: 2,
+          advancePastPeriods: true,
+        }),
+      }),
+      client.env,
+    );
+    expect(createResp.status).toBe(201);
+    const subId = ((await createResp.json()) as ApiSuccess<{ subscriptionId: string }>).data
+      .subscriptionId;
+
+    const list1 = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const sub1 = ((await list1.json()) as ApiSuccess<SubscriptionItem[]>).data.find(
+      (s) => s.id === subId,
+    )!;
+    expect(sub1.schedule?.nextIndex).toBe(1);
+    expect(sub1.schedule?.nextStartDate).toBe(
+      computeOccurrenceStart(pastAnchor, "month", 2, 1),
+    );
+
+    // Now edit cycle from every 2 months -> every 1 month
+    const editResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${subId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: sub1.version,
+          cycleUnit: "month",
+          cycleInterval: 1,
+          advancePastPeriods: true,
+        }),
+      }),
+      client.env,
+    );
+    expect(editResp.status).toBe(200);
+
+    const list2 = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const sub2 = ((await list2.json()) as ApiSuccess<SubscriptionItem[]>).data.find(
+      (s) => s.id === subId,
+    )!;
+    expect(sub2.schedule?.cycleInterval).toBe(1);
+    expect(sub2.schedule?.nextIndex).toBe(1);
+    expect(sub2.schedule?.nextStartDate).toBe(
+      computeOccurrenceStart(pastAnchor, "month", 1, 1),
+    );
   });
 });

@@ -32,6 +32,7 @@ export function createSubscriptionApi(payload: {
   anchorDate?: string;
   cycleUnit?: string;
   cycleInterval?: number;
+  advancePastPeriods?: boolean;
   notes?: string;
 }): Promise<{ subscriptionId: string }> {
   return requestJson<{ subscriptionId: string }>("/api/v1/subscriptions", {
@@ -99,6 +100,7 @@ export function updateSubscriptionApi(
     anchorDate?: string;
     cycleUnit?: string;
     cycleInterval?: number;
+    advancePastPeriods?: boolean;
     notes?: string;
   },
 ): Promise<{ updated: boolean }> {

@@ -1,5 +1,7 @@
 import {
+  computeInitialScheduleIndex,
   computeOccurrenceStart,
+  getLocalDateInTimezone,
   isValidIsoDate,
   type CycleUnit,
 } from "../../domain/cycles/calendar";
@@ -203,6 +205,7 @@ export async function createSubscription(params: {
   anchorDate?: string;
   cycleUnit?: string;
   cycleInterval?: number;
+  advancePastPeriods?: boolean;
   requestId: string;
 }): Promise<
   | { ok: true; subscriptionId: string }
@@ -287,6 +290,16 @@ export async function createSubscription(params: {
     return { ok: false, code: "BAD_INPUT", message: "续费间隔须为 1–120 的正整数。" };
   }
 
+  const localToday = getLocalDateInTimezone(prefs.timezone);
+  const initialSchedule = computeInitialScheduleIndex({
+    anchorDate,
+    unit: cycleUnit,
+    interval: cycleInterval,
+    referenceToday: localToday,
+    advancePastPeriods:
+      params.billingMode === "recurring" && params.advancePastPeriods === true,
+  });
+
   const subscriptionId = `sub_${crypto.randomUUID().slice(0, 8)}`;
   const scheduleId = `sched_${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
@@ -335,7 +348,7 @@ export async function createSubscription(params: {
            id, subject_type, subject_id, anchor_date, cycle_unit, cycle_interval,
            next_index, last_issued_start_date, status, timezone_snapshot,
            version, created_at, updated_at
-         ) VALUES (?, 'subscription', ?, ?, ?, ?, 0, NULL, 'active', ?, 1, ?, ?)`,
+         ) VALUES (?, 'subscription', ?, ?, ?, ?, ?, NULL, 'active', ?, 1, ?, ?)`,
       )
       .bind(
         scheduleId,
@@ -343,6 +356,7 @@ export async function createSubscription(params: {
         anchorDate,
         cycleUnit,
         cycleInterval,
+        initialSchedule.nextIndex,
         prefs.timezone,
         nowIso,
         nowIso,
@@ -387,6 +401,7 @@ export async function updateSubscription(params: {
   anchorDate?: string;
   cycleUnit?: string;
   cycleInterval?: number;
+  advancePastPeriods?: boolean;
   requestId: string;
 }): Promise<
   | { ok: true }
@@ -452,7 +467,7 @@ export async function updateSubscription(params: {
 
   const sched = await params.db
     .prepare(
-      `SELECT id, anchor_date, cycle_unit, cycle_interval
+      `SELECT id, anchor_date, cycle_unit, cycle_interval, next_index, timezone_snapshot
        FROM cycle_schedules
        WHERE subject_type = 'subscription' AND subject_id = ?
        LIMIT 1`,
@@ -463,6 +478,8 @@ export async function updateSubscription(params: {
       anchor_date: string;
       cycle_unit: CycleUnit;
       cycle_interval: number;
+      next_index: number;
+      timezone_snapshot: string;
     }>();
 
   const nextBusinessType = params.businessType ?? existing.business_type;
@@ -524,15 +541,41 @@ export async function updateSubscription(params: {
     return { ok: false, code: "BAD_INPUT", message: "续费间隔须为 1–120 的正整数。" };
   }
 
+  const prefs = await readPreferences(params.db);
+  const schedulePatchRequested =
+    params.anchorDate !== undefined ||
+    params.cycleUnit !== undefined ||
+    params.cycleInterval !== undefined ||
+    params.advancePastPeriods !== undefined;
+
+  const shouldAdvancePast =
+    params.advancePastPeriods !== undefined
+      ? params.advancePastPeriods
+      : (sched?.next_index ?? 0) > 0;
+  const computedEditSchedule = schedulePatchRequested
+    ? computeInitialScheduleIndex({
+        anchorDate: nextAnchorDate,
+        unit: nextCycleUnit,
+        interval: nextCycleInterval,
+        referenceToday: getLocalDateInTimezone(sched?.timezone_snapshot ?? prefs.timezone),
+        advancePastPeriods: nextBillingMode === "recurring" && shouldAdvancePast,
+      })
+    : { nextIndex: sched?.next_index ?? 0, nextStartDate: nextAnchorDate };
+
+  const scheduleFieldsChanged =
+    schedulePatchRequested &&
+    sched !== null &&
+    (nextAnchorDate !== sched.anchor_date ||
+      nextCycleUnit !== sched.cycle_unit ||
+      nextCycleInterval !== sched.cycle_interval ||
+      computedEditSchedule.nextIndex !== sched.next_index);
+
   const financialOrCycleChanged =
     nextBusinessType !== existing.business_type ||
     nextBillingMode !== existing.billing_mode ||
     nextAmountMinor !== existing.amount_minor ||
     nextCurrencyCode !== existing.currency_code ||
-    (sched !== null &&
-      (nextAnchorDate !== sched.anchor_date ||
-        nextCycleUnit !== sched.cycle_unit ||
-        nextCycleInterval !== sched.cycle_interval));
+    scheduleFieldsChanged;
 
   if (financialOrCycleChanged) {
     const [billCountRow, carRow] = await Promise.all([
@@ -573,7 +616,6 @@ export async function updateSubscription(params: {
       ? params.dueOffsetDaysOverride
       : existing.due_offset_days_override;
 
-  const prefs = await readPreferences(params.db);
   const offsetCheck = resolveInheritedOffsets({
     overrides: [{ leadDays: leadDaysOverride, dueOffsetDays: dueOffsetDaysOverride }],
     systemLeadDays: prefs.defaultLeadDays,
@@ -647,20 +689,22 @@ export async function updateSubscription(params: {
       ),
   ];
 
-  if (
-    sched &&
-    (nextAnchorDate !== sched.anchor_date ||
-      nextCycleUnit !== sched.cycle_unit ||
-      nextCycleInterval !== sched.cycle_interval)
-  ) {
+  if (scheduleFieldsChanged && sched) {
     batchStatements.push(
       params.db
         .prepare(
           `UPDATE cycle_schedules
-           SET anchor_date = ?, cycle_unit = ?, cycle_interval = ?, version = version + 1, updated_at = ?
+           SET anchor_date = ?, cycle_unit = ?, cycle_interval = ?, next_index = ?, version = version + 1, updated_at = ?
            WHERE id = ?`,
         )
-        .bind(nextAnchorDate, nextCycleUnit, nextCycleInterval, nowIso, sched.id),
+        .bind(
+          nextAnchorDate,
+          nextCycleUnit,
+          nextCycleInterval,
+          computedEditSchedule.nextIndex,
+          nowIso,
+          sched.id,
+        ),
     );
   }
 

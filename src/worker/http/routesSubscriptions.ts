@@ -87,6 +87,7 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
       anchorDate: readOptionalString(body, "anchorDate"),
       cycleUnit: readOptionalString(body, "cycleUnit"),
       cycleInterval: readOptionalInt(body, "cycleInterval"),
+      advancePastPeriods: readOptionalBoolean(body, "advancePastPeriods"),
       requestId: c.get("requestId"),
     });
 
@@ -146,6 +147,7 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
       anchorDate: readOptionalString(body, "anchorDate"),
       cycleUnit: readOptionalString(body, "cycleUnit"),
       cycleInterval: readOptionalInt(body, "cycleInterval"),
+      advancePastPeriods: readOptionalBoolean(body, "advancePastPeriods"),
       requestId: c.get("requestId"),
     });
 

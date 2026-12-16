@@ -242,3 +242,47 @@ export function planDueRecurringPeriods(params: {
 
   return periods;
 }
+
+/**
+ * Resolve the starting occurrence index for a newly created or unbilled schedule.
+ * When `advancePastPeriods` is true (e.g. recording an already-paid past bill date),
+ * advances past occurrences <= referenceToday while preserving the original calendar day anchor.
+ */
+export function computeInitialScheduleIndex(params: {
+  anchorDate: string;
+  unit: CycleUnit;
+  interval: number;
+  referenceToday: string;
+  advancePastPeriods: boolean;
+  maxAdvance?: number;
+}): { nextIndex: number; nextStartDate: string } {
+  const normalizedAnchor = formatIsoDate(parseIsoDate(params.anchorDate));
+  if (!params.advancePastPeriods) {
+    return { nextIndex: 0, nextStartDate: normalizedAnchor };
+  }
+
+  const maxAdvance = params.maxAdvance ?? 50000;
+  let idx = 0;
+  while (idx < maxAdvance) {
+    const startDate = computeOccurrenceStart(
+      normalizedAnchor,
+      params.unit,
+      params.interval,
+      idx,
+    );
+    if (startDate > params.referenceToday) {
+      return { nextIndex: idx, nextStartDate: startDate };
+    }
+    idx += 1;
+  }
+
+  return {
+    nextIndex: idx,
+    nextStartDate: computeOccurrenceStart(
+      normalizedAnchor,
+      params.unit,
+      params.interval,
+      idx,
+    ),
+  };
+}

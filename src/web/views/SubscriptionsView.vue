@@ -1,5 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
+import {
+  computeInitialScheduleIndex,
+  isValidIsoDate,
+  type CycleUnit,
+} from "../../domain/cycles/calendar";
 import type {
   CurrencyItem,
   ReferenceDataBundle,
@@ -54,6 +59,7 @@ const form = reactive({
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
+  advancePastPeriods: true,
   notes: "",
 });
 
@@ -71,6 +77,7 @@ const editForm = reactive({
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
+  advancePastPeriods: true,
   effectiveFrom: todayStr,
   revisionReason: "",
   notes: "",
@@ -104,6 +111,47 @@ const visibleSubscriptions = computed(() =>
 const editingSub = computed(
   () => subscriptions.value.find((s) => s.id === editingSubId.value) ?? null,
 );
+
+const createNextBillPreview = computed(() => {
+  if (form.billingMode !== "recurring") {
+    return isValidIsoDate(form.anchorDate) ? form.anchorDate : "-";
+  }
+  if (!isValidIsoDate(form.anchorDate)) return "-";
+  const interval =
+    Number.isInteger(form.cycleInterval) && form.cycleInterval >= 1
+      ? Math.min(form.cycleInterval, 120)
+      : 1;
+  return computeInitialScheduleIndex({
+    anchorDate: form.anchorDate,
+    unit: form.cycleUnit as CycleUnit,
+    interval,
+    referenceToday: todayStr,
+    advancePastPeriods: form.advancePastPeriods,
+  }).nextStartDate;
+});
+
+const editNextBillPreview = computed(() => {
+  const sub = editingSub.value;
+  if (!sub) return "-";
+  if (sub.billCount > 0) {
+    return isValidIsoDate(editForm.effectiveFrom) ? editForm.effectiveFrom : "-";
+  }
+  if (!isValidIsoDate(editForm.anchorDate)) return "-";
+  if (editForm.billingMode !== "recurring") {
+    return editForm.anchorDate;
+  }
+  const interval =
+    Number.isInteger(editForm.cycleInterval) && editForm.cycleInterval >= 1
+      ? Math.min(editForm.cycleInterval, 120)
+      : 1;
+  return computeInitialScheduleIndex({
+    anchorDate: editForm.anchorDate,
+    unit: editForm.cycleUnit as CycleUnit,
+    interval,
+    referenceToday: todayStr,
+    advancePastPeriods: editForm.advancePastPeriods,
+  }).nextStartDate;
+});
 
 function getMinorUnits(currencyCode: string): number {
   const cur = (refData.value?.currencies ?? []).find(
@@ -219,6 +267,7 @@ async function handleCreate(): Promise<void> {
       anchorDate: form.anchorDate,
       cycleUnit: form.cycleUnit,
       cycleInterval: form.cycleInterval,
+      advancePastPeriods: form.billingMode === "recurring" ? form.advancePastPeriods : false,
       notes: form.notes,
     });
     form.name = "";
@@ -255,6 +304,10 @@ function openEdit(sub: SubscriptionItem): void {
   editForm.anchorDate = sub.schedule?.anchorDate ?? todayStr;
   editForm.cycleUnit = sub.schedule?.cycleUnit ?? "month";
   editForm.cycleInterval = sub.schedule?.cycleInterval ?? 1;
+  const isPastOrTodayAnchor = (sub.schedule?.anchorDate ?? todayStr) <= todayStr;
+  editForm.advancePastPeriods = isPastOrTodayAnchor
+    ? (sub.schedule?.nextIndex ?? 0) > 0
+    : true;
   editForm.effectiveFrom = sub.schedule?.nextStartDate ?? todayStr;
   editForm.revisionReason = "";
   editForm.notes = sub.notes || sub.paymentMethodNote || "";
@@ -301,6 +354,8 @@ async function handleSaveEdit(): Promise<void> {
         anchorDate: editForm.anchorDate,
         cycleUnit: editForm.cycleUnit,
         cycleInterval: editForm.cycleInterval,
+        advancePastPeriods:
+          editForm.billingMode === "recurring" ? editForm.advancePastPeriods : false,
         notes: editForm.notes,
         paymentMethodNote: "",
       });
@@ -604,6 +659,23 @@ onMounted(() => {
               />
             </label>
           </div>
+          <div class="row-between small">
+            <label
+              v-if="form.billingMode === 'recurring' && form.anchorDate <= todayStr"
+              class="checkbox-row"
+              style="padding-top: 0; font-size: 0.82rem"
+            >
+              <input
+                v-model="form.advancePastPeriods"
+                type="checkbox"
+                :disabled="props.maintenanceMode"
+              />
+              <span>本期已付，从下一次账单日开始出账</span>
+            </label>
+            <span class="muted">
+              预计下次账单日：<strong>{{ createNextBillPreview }}</strong>
+            </span>
+          </div>
         </div>
 
         <!-- 3. 备注信息 -->
@@ -871,6 +943,23 @@ onMounted(() => {
                     :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
                   />
                 </label>
+              </div>
+              <div class="row-between small">
+                <label
+                  v-if="sub.billCount === 0 && editForm.billingMode === 'recurring' && editForm.anchorDate <= todayStr"
+                  class="checkbox-row"
+                  style="padding-top: 0; font-size: 0.82rem"
+                >
+                  <input
+                    v-model="editForm.advancePastPeriods"
+                    type="checkbox"
+                    :disabled="props.maintenanceMode"
+                  />
+                  <span>本期已付，从下一次账单日开始出账</span>
+                </label>
+                <span class="muted">
+                  预计下次账单日：<strong>{{ editNextBillPreview }}</strong>
+                </span>
               </div>
             </div>
 

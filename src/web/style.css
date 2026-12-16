@@ -468,16 +468,16 @@ textarea {
 }
 
 .floating-toast-close {
-  border: 1px solid currentColor;
+  border: none;
   background: transparent;
   color: inherit;
-  border-radius: 0.35rem;
-  padding: 0.16rem 0.45rem;
-  font-size: 0.75rem;
+  padding: 0.1rem 0.25rem;
+  font-size: 0.95rem;
+  line-height: 1;
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
-  opacity: 0.85;
+  opacity: 0.72;
 }
 
 .floating-toast-close:hover {

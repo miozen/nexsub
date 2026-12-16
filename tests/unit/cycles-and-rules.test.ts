@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   computeCyclePeriod,
+  computeInitialScheduleIndex,
   computeOccurrenceStart,
   getLocalDateInTimezone,
   isBillOverdue,
@@ -56,6 +57,58 @@ describe("calendar anchor arithmetic (AC-H05 / AC-M07)", () => {
     );
     expect(nextDayShanghai).toBe("2026-12-23");
     expect(isBillOverdue(period.dueDate, "pending", nextDayShanghai)).toBe(true);
+  });
+
+  it("advances past paid bill dates to next upcoming occurrence while preserving anchor day", () => {
+    expect(
+      computeInitialScheduleIndex({
+        anchorDate: "2026-12-07",
+        unit: "month",
+        interval: 2,
+        referenceToday: "2026-12-16",
+        advancePastPeriods: true,
+      }),
+    ).toEqual({ nextIndex: 1, nextStartDate: "2027-02-07" });
+
+    expect(
+      computeInitialScheduleIndex({
+        anchorDate: "2026-12-07",
+        unit: "month",
+        interval: 1,
+        referenceToday: "2026-12-16",
+        advancePastPeriods: true,
+      }),
+    ).toEqual({ nextIndex: 1, nextStartDate: "2027-01-07" });
+
+    expect(
+      computeInitialScheduleIndex({
+        anchorDate: "2026-09-07",
+        unit: "month",
+        interval: 2,
+        referenceToday: "2026-12-16",
+        advancePastPeriods: true,
+      }),
+    ).toEqual({ nextIndex: 2, nextStartDate: "2027-01-07" });
+
+    expect(
+      computeInitialScheduleIndex({
+        anchorDate: "2026-12-25",
+        unit: "month",
+        interval: 2,
+        referenceToday: "2026-12-16",
+        advancePastPeriods: true,
+      }),
+    ).toEqual({ nextIndex: 0, nextStartDate: "2026-12-25" });
+
+    expect(
+      computeInitialScheduleIndex({
+        anchorDate: "2026-12-07",
+        unit: "month",
+        interval: 2,
+        referenceToday: "2026-12-16",
+        advancePastPeriods: false,
+      }),
+    ).toEqual({ nextIndex: 0, nextStartDate: "2026-12-07" });
   });
 
   it("plans missed periods up to localToday without crossing stopBeforeDate", () => {
