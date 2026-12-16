@@ -1,15 +1,27 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
-import type { ReferenceDataBundle, SubscriptionItem } from "../../shared/api";
+import { computed, onMounted, reactive, ref } from "vue";
+import type {
+  CurrencyItem,
+  ReferenceDataBundle,
+  SubscriptionItem,
+} from "../../shared/api";
+import {
+  formatMinorToInputString,
+  parseDisplayAmountToMinor,
+  REGION_DEFAULT_CURRENCY_MAP,
+} from "../../shared/money";
 import { ApiClientError, getReferenceData } from "../api/client";
 import {
   archiveSubscriptionApi,
   createSubscriptionApi,
+  deleteSubscriptionApi,
   formatMinorMoney,
   listSubscriptionsApi,
   manualAdvanceIssueApi,
   pauseSubscriptionApi,
   resumeSubscriptionApi,
+  reviseSubscriptionScheduleApi,
+  updateSubscriptionApi,
 } from "../api/s02";
 import LocalIcon from "../components/LocalIcon.vue";
 
@@ -23,6 +35,8 @@ const errorMessage = ref<string | null>(null);
 const notice = ref<string | null>(null);
 const subscriptions = ref<SubscriptionItem[]>([]);
 const refData = ref<ReferenceDataBundle | null>(null);
+const showArchived = ref(false);
+const currencyManuallyPicked = ref(false);
 
 const todayStr = new Date().toISOString().slice(0, 10);
 const resumeDates = reactive<Record<string, string>>({});
@@ -36,15 +50,130 @@ const form = reactive({
   planName: "",
   regionCode: "",
   accountIdentifier: "",
-  amountMinor: 0,
+  amountInput: "",
   currencyCode: "CNY",
-  paymentMethodNote: "",
   autoRenew: true,
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
   notes: "",
 });
+
+const editingSubId = ref<string | null>(null);
+const editForm = reactive({
+  version: 1,
+  name: "",
+  platformId: "",
+  businessType: "personal",
+  billingMode: "recurring",
+  planName: "",
+  regionCode: "",
+  accountIdentifier: "",
+  amountInput: "",
+  currencyCode: "CNY",
+  autoRenew: true,
+  anchorDate: todayStr,
+  cycleUnit: "month",
+  cycleInterval: 1,
+  effectiveFrom: todayStr,
+  revisionReason: "",
+  notes: "",
+});
+
+const activeCurrencies = computed<CurrencyItem[]>(() =>
+  (refData.value?.currencies ?? []).filter((x) => x.isActive),
+);
+
+const editCurrencyOptions = computed<CurrencyItem[]>(() => {
+  const active = activeCurrencies.value;
+  if (active.some((c) => c.code === editForm.currencyCode)) {
+    return active;
+  }
+  const matched = (refData.value?.currencies ?? []).find(
+    (c) => c.code === editForm.currencyCode,
+  );
+  return matched ? [...active, matched] : active;
+});
+
+const archivedCount = computed(
+  () => subscriptions.value.filter((s) => s.status === "archived").length,
+);
+
+const visibleSubscriptions = computed(() =>
+  showArchived.value
+    ? subscriptions.value
+    : subscriptions.value.filter((s) => s.status !== "archived"),
+);
+
+const editingSub = computed(
+  () => subscriptions.value.find((s) => s.id === editingSubId.value) ?? null,
+);
+
+function getMinorUnits(currencyCode: string): number {
+  const cur = (refData.value?.currencies ?? []).find(
+    (c) => c.code === currencyCode,
+  );
+  return cur?.minorUnits ?? 2;
+}
+
+function handleCreateRegionChange(): void {
+  if (currencyManuallyPicked.value || !form.regionCode) {
+    return;
+  }
+  const suggested = REGION_DEFAULT_CURRENCY_MAP[form.regionCode];
+  if (suggested && activeCurrencies.value.some((c) => c.code === suggested)) {
+    form.currencyCode = suggested;
+  }
+}
+
+function formatCycleUnit(unit: string): string {
+  if (unit === "day") return "天";
+  if (unit === "week") return "周";
+  if (unit === "month") return "月";
+  if (unit === "quarter") return "季";
+  if (unit === "year") return "年";
+  return unit;
+}
+
+function formatBusinessType(t: string): string {
+  if (t === "personal") return "个人订阅";
+  if (t === "shared_host") return "自建合租";
+  if (t === "shared_participant") return "参与合租";
+  return t;
+}
+
+function formatBillingMode(m: string): string {
+  if (m === "recurring") return "周期续费";
+  if (m === "free") return "免费";
+  if (m === "one_time") return "一次性购买";
+  if (m === "lifetime") return "永久授权";
+  return m;
+}
+
+function formatStatusLabel(status: string): string {
+  if (status === "active") return "正常";
+  if (status === "paused") return "已暂停";
+  if (status === "archived") return "已归档";
+  return status;
+}
+
+function statusBadgeClass(status: string): string {
+  if (status === "active") return "badge badge-ok";
+  if (status === "paused") return "badge badge-degraded";
+  return "badge badge-muted";
+}
+
+function formatAmountDisplay(sub: SubscriptionItem): string {
+  if (sub.billingMode === "free") {
+    return "免费";
+  }
+  return formatMinorMoney(
+    sub.amountMinor,
+    sub.currencyCode,
+    refData.value?.currencies ?? [],
+    { showCode: true },
+  );
+}
 
 async function loadAll(): Promise<void> {
   loading.value = true;
@@ -69,9 +198,23 @@ async function loadAll(): Promise<void> {
 }
 
 async function handleCreate(): Promise<void> {
-  saving.value = true;
   errorMessage.value = null;
   notice.value = null;
+
+  let amountMinor = 0;
+  if (form.billingMode !== "free") {
+    const parsed = parseDisplayAmountToMinor(
+      form.amountInput,
+      getMinorUnits(form.currencyCode),
+    );
+    if (!parsed.ok) {
+      errorMessage.value = parsed.message;
+      return;
+    }
+    amountMinor = parsed.minor;
+  }
+
+  saving.value = true;
   try {
     await createSubscriptionApi({
       name: form.name,
@@ -82,10 +225,9 @@ async function handleCreate(): Promise<void> {
       planName: form.planName,
       regionCode: form.regionCode || null,
       accountIdentifier: form.accountIdentifier,
-      amountMinor: form.billingMode === "free" ? 0 : form.amountMinor,
+      amountMinor,
       currencyCode: form.currencyCode,
-      paymentMethodNote: form.paymentMethodNote,
-      autoRenew: form.autoRenew,
+      autoRenew: form.billingMode === "recurring" ? form.autoRenew : false,
       anchorDate: form.anchorDate,
       cycleUnit: form.cycleUnit,
       cycleInterval: form.cycleInterval,
@@ -94,11 +236,171 @@ async function handleCreate(): Promise<void> {
     form.name = "";
     form.planName = "";
     form.accountIdentifier = "";
+    form.amountInput = "";
     form.notes = "";
-    notice.value = "订阅实例已创建。";
+    currencyManuallyPicked.value = false;
+    notice.value = "订阅已创建。";
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "创建订阅失败。";
+  } finally {
+    saving.value = false;
+  }
+}
+
+function openEdit(sub: SubscriptionItem): void {
+  errorMessage.value = null;
+  notice.value = null;
+  editingSubId.value = sub.id;
+  editForm.version = sub.version;
+  editForm.name = sub.name;
+  editForm.platformId = sub.platformId ?? "";
+  editForm.businessType = sub.businessType;
+  editForm.billingMode = sub.billingMode;
+  editForm.planName = sub.planName;
+  editForm.regionCode = sub.regionCode ?? "";
+  editForm.accountIdentifier = sub.accountIdentifier;
+  editForm.currencyCode = sub.currencyCode;
+  editForm.amountInput =
+    sub.billingMode === "free"
+      ? "0"
+      : formatMinorToInputString(sub.amountMinor, getMinorUnits(sub.currencyCode));
+  editForm.autoRenew = sub.autoRenew;
+  editForm.anchorDate = sub.schedule?.anchorDate ?? todayStr;
+  editForm.cycleUnit = sub.schedule?.cycleUnit ?? "month";
+  editForm.cycleInterval = sub.schedule?.cycleInterval ?? 1;
+  editForm.effectiveFrom = sub.schedule?.nextStartDate ?? todayStr;
+  editForm.revisionReason = "";
+  editForm.notes = sub.notes || sub.paymentMethodNote || "";
+}
+
+function closeEdit(): void {
+  editingSubId.value = null;
+}
+
+async function handleSaveEdit(): Promise<void> {
+  const sub = editingSub.value;
+  if (!sub) return;
+  errorMessage.value = null;
+  notice.value = null;
+
+  let nextAmountMinor = 0;
+  if (editForm.billingMode !== "free") {
+    const parsed = parseDisplayAmountToMinor(
+      editForm.amountInput,
+      getMinorUnits(editForm.currencyCode),
+    );
+    if (!parsed.ok) {
+      errorMessage.value = parsed.message;
+      return;
+    }
+    nextAmountMinor = parsed.minor;
+  }
+
+  saving.value = true;
+  try {
+    const hasBills = sub.billCount > 0;
+    const canEditAllDirectly = !hasBills;
+
+    if (canEditAllDirectly) {
+      await updateSubscriptionApi(sub.id, {
+        expectedVersion: editForm.version,
+        name: editForm.name,
+        platformId: editForm.platformId || null,
+        businessType: sub.carId ? undefined : editForm.businessType,
+        billingMode: editForm.billingMode,
+        planName: editForm.planName,
+        regionCode: editForm.regionCode || null,
+        accountIdentifier: editForm.accountIdentifier,
+        amountMinor: nextAmountMinor,
+        currencyCode: editForm.currencyCode,
+        autoRenew: editForm.billingMode === "recurring" ? editForm.autoRenew : false,
+        anchorDate: editForm.anchorDate,
+        cycleUnit: editForm.cycleUnit,
+        cycleInterval: editForm.cycleInterval,
+        notes: editForm.notes,
+        paymentMethodNote: "",
+      });
+    } else {
+      const priceOrCycleChanged =
+        nextAmountMinor !== sub.amountMinor ||
+        editForm.currencyCode !== sub.currencyCode ||
+        (sub.schedule !== null &&
+          (editForm.cycleUnit !== sub.schedule.cycleUnit ||
+            editForm.cycleInterval !== sub.schedule.cycleInterval));
+
+      const cycleChanged =
+        sub.schedule !== null &&
+        (editForm.cycleUnit !== sub.schedule.cycleUnit ||
+          editForm.cycleInterval !== sub.schedule.cycleInterval);
+
+      if (
+        hasBills &&
+        cycleChanged &&
+        !window.confirm(
+          `您变更了周期（每 ${editForm.cycleInterval} ${formatCycleUnit(editForm.cycleUnit)}），请确认新周期的每期金额（${editForm.amountInput} ${editForm.currencyCode}）准确无误。`,
+        )
+      ) {
+        saving.value = false;
+        return;
+      }
+
+      await updateSubscriptionApi(sub.id, {
+        expectedVersion: editForm.version,
+        name: editForm.name,
+        platformId: editForm.platformId || null,
+        planName: editForm.planName,
+        regionCode: editForm.regionCode || null,
+        accountIdentifier: editForm.accountIdentifier,
+        autoRenew: editForm.billingMode === "recurring" ? editForm.autoRenew : false,
+        notes: editForm.notes,
+        paymentMethodNote: "",
+      });
+
+      if (hasBills && priceOrCycleChanged) {
+        await reviseSubscriptionScheduleApi(sub.id, {
+          expectedVersion: editForm.version + 1,
+          effectiveFrom: editForm.effectiveFrom,
+          cycleUnit: editForm.cycleUnit,
+          cycleInterval: editForm.cycleInterval,
+          amountMinor: nextAmountMinor,
+          currencyCode: editForm.currencyCode,
+          priceConfirmed: cycleChanged,
+          reason: editForm.revisionReason || "界面编辑调价改期",
+        });
+      }
+    }
+
+    notice.value = `已保存订阅「${editForm.name}」的更新。`;
+    editingSubId.value = null;
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "保存修改失败。";
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function handleDelete(sub: SubscriptionItem): Promise<void> {
+  if (
+    !window.confirm(
+      `确定彻底删除订阅「${sub.name}」吗？\n删除后不可恢复；若已有历史账单或合租车请改用「归档」。`,
+    )
+  ) {
+    return;
+  }
+  saving.value = true;
+  errorMessage.value = null;
+  notice.value = null;
+  try {
+    await deleteSubscriptionApi(sub.id, sub.version);
+    if (editingSubId.value === sub.id) {
+      editingSubId.value = null;
+    }
+    notice.value = `已删除订阅「${sub.name}」。`;
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "删除订阅失败。";
   } finally {
     saving.value = false;
   }
@@ -110,7 +412,7 @@ async function handlePause(sub: SubscriptionItem): Promise<void> {
   notice.value = null;
   try {
     await pauseSubscriptionApi(sub.id, sub.version);
-    notice.value = `已暂停 ${sub.name}（暂停期间不自动补账）。`;
+    notice.value = `已暂停「${sub.name}」（暂停期间不自动生成账单）。`;
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "暂停失败。";
@@ -124,9 +426,9 @@ async function handleResume(sub: SubscriptionItem): Promise<void> {
   errorMessage.value = null;
   notice.value = null;
   try {
-    const anchor = resumeDates[sub.id] || todayStr;
-    await resumeSubscriptionApi(sub.id, anchor, sub.version);
-    notice.value = `已恢复 ${sub.name}，新账期锚点为 ${anchor}。`;
+    const resumeDate = resumeDates[sub.id] || todayStr;
+    await resumeSubscriptionApi(sub.id, resumeDate, sub.version);
+    notice.value = `已恢复「${sub.name}」，恢复后账单日期为 ${resumeDate}。`;
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "恢复失败。";
@@ -136,12 +438,18 @@ async function handleResume(sub: SubscriptionItem): Promise<void> {
 }
 
 async function handleArchive(sub: SubscriptionItem): Promise<void> {
+  if (!window.confirm(`确定归档订阅「${sub.name}」吗？归档后将停止后续出账并保留历史账单。`)) {
+    return;
+  }
   saving.value = true;
   errorMessage.value = null;
   notice.value = null;
   try {
     await archiveSubscriptionApi(sub.id, sub.version);
-    notice.value = `已归档 ${sub.name}（保留全部账单历史）。`;
+    if (editingSubId.value === sub.id) {
+      editingSubId.value = null;
+    }
+    notice.value = `已归档「${sub.name}」。`;
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "归档失败。";
@@ -151,33 +459,21 @@ async function handleArchive(sub: SubscriptionItem): Promise<void> {
 }
 
 async function handleAdvanceIssue(sub: SubscriptionItem): Promise<void> {
+  if (!window.confirm(`确定为「${sub.name}」立即生成下一期账单吗？`)) {
+    return;
+  }
   saving.value = true;
   errorMessage.value = null;
   notice.value = null;
   try {
     const res = await manualAdvanceIssueApi(sub.id);
-    notice.value = `已提前生成 ${sub.name} 账单（起始日 ${res.issuedStartDate}）。`;
+    notice.value = `已生成「${sub.name}」新一期账单（账单日期 ${res.issuedStartDate}）。`;
     await loadAll();
   } catch (err) {
-    errorMessage.value = err instanceof ApiClientError ? err.message : "提前出账失败。";
+    errorMessage.value = err instanceof ApiClientError ? err.message : "立即出账失败。";
   } finally {
     saving.value = false;
   }
-}
-
-function formatBusinessType(t: string): string {
-  if (t === "personal") return "个人订阅";
-  if (t === "shared_host") return "自建合租";
-  if (t === "shared_participant") return "参与合租";
-  return t;
-}
-
-function formatBillingMode(m: string): string {
-  if (m === "recurring") return "周期续费";
-  if (m === "free") return "免费";
-  if (m === "one_time") return "一次性购买";
-  if (m === "lifetime") return "永久授权";
-  return m;
 }
 
 onMounted(() => {
@@ -192,124 +488,188 @@ onMounted(() => {
 
     <section class="card stack">
       <div class="card-header">
-        <h2 class="card-title">新增订阅实例</h2>
-        <span class="muted small">不保存平台密码或银行卡密钥</span>
+        <h2 class="card-title">新增订阅</h2>
       </div>
 
-      <form class="form-grid" @submit.prevent="handleCreate">
-        <label class="field">
-          <span>订阅名称</span>
-          <input v-model="form.name" required placeholder="例如 YouTube Family HK" :disabled="props.maintenanceMode" />
-        </label>
+      <form class="stack" @submit.prevent="handleCreate">
+        <!-- 1. 基本信息 -->
+        <div class="form-section">
+          <h3 class="form-section-title">基本信息</h3>
+          <div class="form-grid">
+            <label class="field">
+              <span>订阅名称</span>
+              <input
+                v-model="form.name"
+                required
+                placeholder="例如 YouTube Family 菲律宾区"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
 
-        <label class="field">
-          <span>所属平台</span>
-          <select v-model="form.platformId" :disabled="props.maintenanceMode">
-            <option value="">自定义 / 不关联预置平台</option>
-            <option
-              v-for="p in (refData?.platforms ?? []).filter((x) => x.isActive)"
-              :key="p.id"
-              :value="p.id"
-            >
-              {{ p.name }}
-            </option>
-          </select>
-        </label>
+            <label class="field">
+              <span>所属平台</span>
+              <select v-model="form.platformId" :disabled="props.maintenanceMode">
+                <option value="">自定义 / 不关联平台</option>
+                <option
+                  v-for="p in (refData?.platforms ?? []).filter((x) => x.isActive)"
+                  :key="p.id"
+                  :value="p.id"
+                >
+                  {{ p.name }}
+                </option>
+              </select>
+            </label>
 
-        <label class="field">
-          <span>业务类型</span>
-          <select v-model="form.businessType" :disabled="props.maintenanceMode">
-            <option value="personal">个人订阅</option>
-            <option value="shared_host">自建合租（可建车）</option>
-            <option value="shared_participant">参与合租</option>
-          </select>
-        </label>
+            <label class="field">
+              <span>订阅地区</span>
+              <select
+                v-model="form.regionCode"
+                :disabled="props.maintenanceMode"
+                @change="handleCreateRegionChange"
+              >
+                <option value="">未指定</option>
+                <option
+                  v-for="r in (refData?.regions ?? []).filter((x) => x.isActive)"
+                  :key="r.id"
+                  :value="r.code"
+                >
+                  {{ r.code }} · {{ r.name }}
+                </option>
+              </select>
+            </label>
 
-        <label class="field">
-          <span>计费方式</span>
-          <select v-model="form.billingMode" :disabled="props.maintenanceMode">
-            <option value="recurring">周期计费</option>
-            <option value="free">免费</option>
-            <option value="one_time">一次性购买</option>
-            <option value="lifetime">永久授权</option>
-          </select>
-        </label>
+            <label class="field">
+              <span>业务类型</span>
+              <select v-model="form.businessType" :disabled="props.maintenanceMode">
+                <option value="personal">个人订阅</option>
+                <option value="shared_host">自建合租</option>
+                <option value="shared_participant">参与合租</option>
+              </select>
+            </label>
 
-        <label class="field">
-          <span>套餐 / 账号标识（非密码）</span>
-          <input v-model="form.accountIdentifier" placeholder="例如 family@example.com" :disabled="props.maintenanceMode" />
-        </label>
+            <label class="field">
+              <span>套餐名称</span>
+              <input
+                v-model="form.planName"
+                placeholder="例如 Family / Pro（选填）"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
 
-        <label class="field">
-          <span>订阅地区</span>
-          <select v-model="form.regionCode" :disabled="props.maintenanceMode">
-            <option value="">未指定</option>
-            <option
-              v-for="r in (refData?.regions ?? []).filter((x) => x.isActive)"
-              :key="r.id"
-              :value="r.code"
-            >
-              {{ r.code }} · {{ r.name }}
-            </option>
-          </select>
-        </label>
+            <label class="field">
+              <span>关联账号</span>
+              <input
+                v-model="form.accountIdentifier"
+                placeholder="例如 family@example.com（选填）"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+          </div>
+        </div>
 
-        <label class="field">
-          <span>金额（最小货币单位整数，如分/元）</span>
-          <input
-            v-model.number="form.amountMinor"
-            type="number"
-            min="0"
-            :disabled="props.maintenanceMode || form.billingMode === 'free'"
-          />
-        </label>
+        <!-- 2. 费用信息 -->
+        <div class="form-section">
+          <h3 class="form-section-title">费用信息</h3>
+          <div class="form-grid">
+            <label class="field">
+              <span>计费方式</span>
+              <select v-model="form.billingMode" :disabled="props.maintenanceMode">
+                <option value="recurring">周期续费</option>
+                <option value="free">免费</option>
+                <option value="one_time">一次性购买</option>
+                <option value="lifetime">永久授权</option>
+              </select>
+            </label>
 
-        <label class="field">
-          <span>币种</span>
-          <select v-model="form.currencyCode" :disabled="props.maintenanceMode">
-            <option
-              v-for="c in (refData?.currencies ?? []).filter((x) => x.isActive)"
-              :key="c.code"
-              :value="c.code"
-            >
-              {{ c.code }} · {{ c.name }}
-            </option>
-          </select>
-        </label>
+            <label class="field">
+              <span>金额</span>
+              <input
+                v-model="form.amountInput"
+                type="text"
+                inputmode="decimal"
+                :placeholder="form.billingMode === 'free' ? '0' : '例如 270 或 19.99'"
+                :required="form.billingMode !== 'free'"
+                :disabled="props.maintenanceMode || form.billingMode === 'free'"
+              />
+            </label>
 
-        <label class="field">
-          <span>账期锚点日期</span>
-          <input v-model="form.anchorDate" type="date" required :disabled="props.maintenanceMode" />
-        </label>
+            <label class="field">
+              <span>币种</span>
+              <select
+                v-model="form.currencyCode"
+                :disabled="props.maintenanceMode"
+                @change="currencyManuallyPicked = true"
+              >
+                <option
+                  v-for="c in activeCurrencies"
+                  :key="c.code"
+                  :value="c.code"
+                >
+                  {{ c.symbol }} {{ c.code }} · {{ c.name }}
+                </option>
+              </select>
+            </label>
 
-        <label class="field">
-          <span>周期单位</span>
-          <select v-model="form.cycleUnit" :disabled="props.maintenanceMode || form.billingMode !== 'recurring'">
-            <option value="day">天</option>
-            <option value="week">周</option>
-            <option value="month">自然月</option>
-            <option value="quarter">自然季</option>
-            <option value="year">自然年</option>
-          </select>
-        </label>
+            <label class="field">
+              <span>账单日期</span>
+              <input
+                v-model="form.anchorDate"
+                type="date"
+                required
+                :disabled="props.maintenanceMode"
+              />
+            </label>
 
-        <label class="field">
-          <span>周期步长</span>
-          <input
-            v-model.number="form.cycleInterval"
-            type="number"
-            min="1"
-            max="120"
-            :disabled="props.maintenanceMode || form.billingMode !== 'recurring'"
-          />
-        </label>
+            <label class="field">
+              <span>周期单位</span>
+              <select
+                v-model="form.cycleUnit"
+                :disabled="props.maintenanceMode || form.billingMode !== 'recurring'"
+              >
+                <option value="day">天</option>
+                <option value="week">周</option>
+                <option value="month">月</option>
+                <option value="quarter">季</option>
+                <option value="year">年</option>
+              </select>
+            </label>
 
-        <label class="field">
-          <span>支付方式备注</span>
-          <input v-model="form.paymentMethodNote" placeholder="例如 Visa 尾号 1234" :disabled="props.maintenanceMode" />
-        </label>
+            <label class="field">
+              <span>续费间隔（每 {{ form.cycleInterval }} {{ formatCycleUnit(form.cycleUnit) }}）</span>
+              <input
+                v-model.number="form.cycleInterval"
+                type="number"
+                min="1"
+                max="120"
+                :disabled="props.maintenanceMode || form.billingMode !== 'recurring'"
+              />
+            </label>
 
-        <div class="actions-row full-span">
+            <label class="checkbox-row">
+              <input
+                v-model="form.autoRenew"
+                type="checkbox"
+                :disabled="props.maintenanceMode || form.billingMode !== 'recurring'"
+              />
+              <span>开启自动续费</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 3. 备注信息 -->
+        <div class="form-section">
+          <h3 class="form-section-title">备注信息</h3>
+          <label class="field">
+            <span>备注</span>
+            <input
+              v-model="form.notes"
+              placeholder="例如 绑定卡号尾号、付款渠道说明等（选填）"
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+        </div>
+
+        <div class="actions-row">
           <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
             {{ saving ? "提交中..." : "创建订阅" }}
           </button>
@@ -319,83 +679,301 @@ onMounted(() => {
 
     <section class="card stack">
       <div class="card-header">
-        <h2 class="card-title">订阅列表 ({{ subscriptions.length }})</h2>
-        <button class="button button-small button-ghost" type="button" @click="loadAll">
-          刷新
-        </button>
+        <h2 class="card-title">订阅列表 ({{ visibleSubscriptions.length }})</h2>
+        <div class="row-gap">
+          <button
+            v-if="archivedCount > 0"
+            class="button button-small button-ghost"
+            type="button"
+            @click="showArchived = !showArchived"
+          >
+            {{ showArchived ? `隐藏已归档 (${archivedCount})` : `显示已归档 (${archivedCount})` }}
+          </button>
+          <button class="button button-small button-ghost" type="button" @click="loadAll">
+            刷新
+          </button>
+        </div>
       </div>
 
       <div v-if="loading" class="muted">加载中...</div>
-      <div v-else-if="subscriptions.length === 0" class="muted">暂无订阅记录。</div>
+      <div v-else-if="visibleSubscriptions.length === 0" class="muted">暂无订阅记录。</div>
       <div v-else class="stack">
-        <article
-          v-for="sub in subscriptions"
-          :key="sub.id"
-          class="list-item"
-          :class="{ inactive: sub.status === 'archived' }"
-        >
-          <div class="stack" style="gap: 0.35rem; flex: 1">
-            <div class="row-gap">
-              <LocalIcon :name="sub.effectiveIconKey" />
-              <strong>{{ sub.name }}</strong>
-              <span class="badge badge-ok">{{ formatBusinessType(sub.businessType) }}</span>
-              <span class="badge badge-degraded">{{ formatBillingMode(sub.billingMode) }}</span>
-              <span class="muted small">状态：{{ sub.status }}</span>
+        <template v-for="sub in visibleSubscriptions" :key="sub.id">
+          <article
+            class="list-item"
+            :class="{ inactive: sub.status === 'archived' }"
+          >
+            <div class="stack" style="gap: 0.35rem; flex: 1">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <LocalIcon :name="sub.effectiveIconKey" />
+                <strong>{{ sub.name }}</strong>
+                <span v-if="sub.planName" class="badge badge-muted">{{ sub.planName }}</span>
+                <span class="badge badge-ok">{{ formatBusinessType(sub.businessType) }}</span>
+                <span class="badge badge-degraded">{{ formatBillingMode(sub.billingMode) }}</span>
+                <span :class="statusBadgeClass(sub.status)">{{ formatStatusLabel(sub.status) }}</span>
+              </div>
+              <div class="muted small">
+                金额：{{ formatAmountDisplay(sub) }}
+                <template v-if="sub.billingMode === 'recurring' && sub.schedule">
+                  · 周期：每 {{ sub.schedule.cycleInterval }} {{ formatCycleUnit(sub.schedule.cycleUnit) }}
+                  · 下次账单日：{{ sub.schedule.nextStartDate ?? "-" }}
+                </template>
+                <template v-else-if="sub.schedule">
+                  · 账单日期：{{ sub.schedule.anchorDate }}
+                </template>
+                <template v-if="sub.accountIdentifier">
+                  · 账号：{{ sub.accountIdentifier }}
+                </template>
+                <template v-if="sub.notes || sub.paymentMethodNote">
+                  · 备注：{{ sub.notes || sub.paymentMethodNote }}
+                </template>
+              </div>
             </div>
-            <div class="muted small">
-              金额：{{ formatMinorMoney(sub.amountMinor, sub.currencyCode, refData?.currencies ?? []) }}
-              · 账号：{{ sub.accountIdentifier || "-" }}
-              · 下期起始：{{ sub.schedule?.nextStartDate ?? "-" }}
-              · 提前出账/截止：{{ sub.effectiveLeadDays }}/{{ sub.effectiveDueOffsetDays }} 天
-            </div>
-          </div>
 
-          <div class="actions-row">
-            <button
-              v-if="sub.status === 'active' && sub.billingMode === 'recurring'"
-              class="button button-small button-ghost"
-              type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handleAdvanceIssue(sub)"
-            >
-              手动提前出账
-            </button>
-            <button
-              v-if="sub.status === 'active'"
-              class="button button-small button-warn"
-              type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handlePause(sub)"
-            >
-              暂停
-            </button>
-            <template v-if="sub.status === 'paused'">
-              <input
-                v-model="resumeDates[sub.id]"
-                type="date"
-                style="width: auto"
-                :disabled="props.maintenanceMode"
-              />
+            <div class="actions-row">
               <button
-                class="button button-small"
+                v-if="sub.status !== 'archived'"
+                class="button button-small button-ghost"
                 type="button"
                 :disabled="saving || props.maintenanceMode"
-                @click="handleResume(sub)"
+                @click="editingSubId === sub.id ? closeEdit() : openEdit(sub)"
               >
-                恢复
+                {{ editingSubId === sub.id ? "收起编辑" : "编辑" }}
               </button>
-            </template>
-            <button
-              v-if="sub.status !== 'archived'"
-              class="button button-small button-ghost"
-              type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handleArchive(sub)"
-            >
-              归档
-            </button>
-          </div>
-        </article>
+              <button
+                v-if="sub.status === 'active' && sub.billingMode === 'recurring'"
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleAdvanceIssue(sub)"
+              >
+                立即出账
+              </button>
+              <button
+                v-if="sub.status === 'active'"
+                class="button button-small button-warn"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handlePause(sub)"
+              >
+                暂停
+              </button>
+              <template v-if="sub.status === 'paused'">
+                <input
+                  v-model="resumeDates[sub.id]"
+                  type="date"
+                  title="恢复后账单日期"
+                  style="width: auto"
+                  :disabled="props.maintenanceMode"
+                />
+                <button
+                  class="button button-small"
+                  type="button"
+                  :disabled="saving || props.maintenanceMode"
+                  @click="handleResume(sub)"
+                >
+                  恢复
+                </button>
+              </template>
+              <button
+                v-if="sub.status !== 'archived'"
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleArchive(sub)"
+              >
+                归档
+              </button>
+              <button
+                class="button button-small button-danger"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleDelete(sub)"
+              >
+                删除
+              </button>
+            </div>
+          </article>
+
+          <!-- 内联编辑面板 -->
+          <form
+            v-if="editingSubId === sub.id"
+            class="edit-panel"
+            @submit.prevent="handleSaveEdit"
+          >
+            <div class="row-between">
+              <strong>编辑订阅：{{ sub.name }}</strong>
+              <span v-if="sub.billCount > 0" class="muted small">
+                已有 {{ sub.billCount }} 笔历史账单，费用/周期调整将从生效日期起对未来生效
+              </span>
+            </div>
+
+            <div class="form-section">
+              <h4 class="form-section-title">基本信息</h4>
+              <div class="form-grid">
+                <label class="field">
+                  <span>订阅名称</span>
+                  <input v-model="editForm.name" required :disabled="props.maintenanceMode" />
+                </label>
+                <label class="field">
+                  <span>所属平台</span>
+                  <select v-model="editForm.platformId" :disabled="props.maintenanceMode">
+                    <option value="">自定义 / 不关联平台</option>
+                    <option
+                      v-for="p in (refData?.platforms ?? []).filter((x) => x.isActive)"
+                      :key="p.id"
+                      :value="p.id"
+                    >
+                      {{ p.name }}
+                    </option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>订阅地区</span>
+                  <select v-model="editForm.regionCode" :disabled="props.maintenanceMode">
+                    <option value="">未指定</option>
+                    <option
+                      v-for="r in (refData?.regions ?? []).filter((x) => x.isActive)"
+                      :key="r.id"
+                      :value="r.code"
+                    >
+                      {{ r.code }} · {{ r.name }}
+                    </option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>业务类型</span>
+                  <select
+                    v-model="editForm.businessType"
+                    :disabled="props.maintenanceMode || sub.billCount > 0 || Boolean(sub.carId)"
+                  >
+                    <option value="personal">个人订阅</option>
+                    <option value="shared_host">自建合租</option>
+                    <option value="shared_participant">参与合租</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>套餐名称</span>
+                  <input v-model="editForm.planName" :disabled="props.maintenanceMode" />
+                </label>
+                <label class="field">
+                  <span>关联账号</span>
+                  <input v-model="editForm.accountIdentifier" :disabled="props.maintenanceMode" />
+                </label>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <h4 class="form-section-title">费用信息</h4>
+              <div class="form-grid">
+                <label class="field">
+                  <span>计费方式</span>
+                  <select
+                    v-model="editForm.billingMode"
+                    :disabled="props.maintenanceMode || sub.billCount > 0"
+                  >
+                    <option value="recurring">周期续费</option>
+                    <option value="free">免费</option>
+                    <option value="one_time">一次性购买</option>
+                    <option value="lifetime">永久授权</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>金额</span>
+                  <input
+                    v-model="editForm.amountInput"
+                    type="text"
+                    inputmode="decimal"
+                    :required="editForm.billingMode !== 'free'"
+                    :disabled="props.maintenanceMode || editForm.billingMode === 'free'"
+                  />
+                </label>
+                <label class="field">
+                  <span>币种</span>
+                  <select v-model="editForm.currencyCode" :disabled="props.maintenanceMode">
+                    <option
+                      v-for="c in editCurrencyOptions"
+                      :key="c.code"
+                      :value="c.code"
+                    >
+                      {{ c.symbol }} {{ c.code }} · {{ c.name }}
+                    </option>
+                  </select>
+                </label>
+                <label v-if="sub.billCount === 0" class="field">
+                  <span>账单日期</span>
+                  <input
+                    v-model="editForm.anchorDate"
+                    type="date"
+                    required
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label v-else class="field">
+                  <span>调价改期生效日期</span>
+                  <input
+                    v-model="editForm.effectiveFrom"
+                    type="date"
+                    required
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>周期单位</span>
+                  <select
+                    v-model="editForm.cycleUnit"
+                    :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
+                  >
+                    <option value="day">天</option>
+                    <option value="week">周</option>
+                    <option value="month">月</option>
+                    <option value="quarter">季</option>
+                    <option value="year">年</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>续费间隔（每 {{ editForm.cycleInterval }} {{ formatCycleUnit(editForm.cycleUnit) }}）</span>
+                  <input
+                    v-model.number="editForm.cycleInterval"
+                    type="number"
+                    min="1"
+                    max="120"
+                    :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
+                  />
+                </label>
+                <label class="checkbox-row">
+                  <input
+                    v-model="editForm.autoRenew"
+                    type="checkbox"
+                    :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
+                  />
+                  <span>开启自动续费</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <h4 class="form-section-title">备注信息</h4>
+              <label class="field">
+                <span>备注</span>
+                <input v-model="editForm.notes" :disabled="props.maintenanceMode" />
+              </label>
+            </div>
+
+            <div class="actions-row">
+              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+                {{ saving ? "保存中..." : "保存修改" }}
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="closeEdit"
+              >
+                取消
+              </button>
+            </div>
+          </form>
+        </template>
       </div>
     </section>
   </div>

@@ -217,7 +217,15 @@ body {
 }
 
 input,
-select {
+select,
+textarea,
+button {
+  font-family: inherit;
+}
+
+input,
+select,
+textarea {
   width: 100%;
   border: 1px solid var(--border);
   border-radius: 0.45rem;
@@ -225,6 +233,37 @@ select {
   background: var(--bg);
   color: var(--text);
   font-size: 0.92rem;
+}
+
+.form-section {
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  padding: 0.85rem 0.95rem;
+  background: color-mix(in srgb, var(--bg) 55%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.form-section-title {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding-top: 1.35rem;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.checkbox-row input[type="checkbox"] {
+  width: auto;
+  margin: 0;
 }
 
 .form-grid {
@@ -307,6 +346,27 @@ select {
   background: var(--warn-bg);
   color: var(--warn-text);
   border-color: var(--border);
+}
+
+.button-danger {
+  background: var(--err-bg);
+  color: var(--err-text);
+  border-color: var(--border);
+}
+
+.badge-muted {
+  background: var(--ghost-bg);
+  color: var(--muted);
+}
+
+.edit-panel {
+  border: 1px solid var(--accent);
+  border-radius: 0.65rem;
+  padding: 1rem;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
 }
 
 .badge {

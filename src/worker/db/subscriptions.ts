@@ -45,6 +45,7 @@ interface SubscriptionRow {
   version: number;
   created_at: string;
   updated_at: string;
+  bill_count?: number;
   plat_icon_key: string | null;
   plat_cat_icon_key: string | null;
   cat_icon_key: string | null;
@@ -104,6 +105,7 @@ export async function listSubscriptions(
   const rows = await db
     .prepare(
       `SELECT s.*,
+              (SELECT COUNT(*) FROM bills b WHERE b.subject_type = 'subscription' AND b.subject_id = s.id) AS bill_count,
               p.icon_key AS plat_icon_key,
               pc.icon_key AS plat_cat_icon_key,
               c.icon_key AS cat_icon_key,
@@ -171,6 +173,7 @@ export async function listSubscriptions(
       version: r.version,
       schedule: mapSchedule(r),
       carId: r.car_id,
+      billCount: Number(r.bill_count ?? 0),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     };
@@ -272,7 +275,7 @@ export async function createSubscription(params: {
 
   const anchorDate = params.anchorDate?.trim() || new Date().toISOString().slice(0, 10);
   if (!isValidIsoDate(anchorDate)) {
-    return { ok: false, code: "BAD_INPUT", message: "账期锚点日期必须为 yyyy-MM-dd。" };
+    return { ok: false, code: "BAD_INPUT", message: "账单日期必须为 yyyy-MM-dd。" };
   }
 
   const cycleUnit = params.cycleUnit ?? "month";
@@ -281,7 +284,7 @@ export async function createSubscription(params: {
   }
   const cycleInterval = params.cycleInterval ?? 1;
   if (!Number.isInteger(cycleInterval) || cycleInterval < 1 || cycleInterval > 120) {
-    return { ok: false, code: "BAD_INPUT", message: "周期步长须为 1–120 的正整数。" };
+    return { ok: false, code: "BAD_INPUT", message: "续费间隔须为 1–120 的正整数。" };
   }
 
   const subscriptionId = `sub_${crypto.randomUUID().slice(0, 8)}`;
@@ -364,9 +367,15 @@ export async function updateSubscription(params: {
   id: string;
   expectedVersion: number;
   name?: string;
+  platformId?: string | null;
+  categoryId?: string | null;
+  businessType?: string;
+  billingMode?: string;
   planName?: string;
   regionCode?: string | null;
   accountIdentifier?: string;
+  amountMinor?: number;
+  currencyCode?: string;
   paymentMethodNote?: string;
   autoRenew?: boolean;
   leadDaysOverride?: number | null;
@@ -375,6 +384,9 @@ export async function updateSubscription(params: {
   defaultAccountId?: string | null;
   defaultChannelId?: string | null;
   notes?: string;
+  anchorDate?: string;
+  cycleUnit?: string;
+  cycleInterval?: number;
   requestId: string;
 }): Promise<
   | { ok: true }
@@ -404,6 +416,154 @@ export async function updateSubscription(params: {
     return { ok: false, code: "BAD_INPUT", message: "订阅名称长度须为 1–80 个字符。" };
   }
 
+  let nextPlatformId = existing.platform_id;
+  let nextCategoryId = existing.category_id;
+  if (params.platformId !== undefined) {
+    const trimmedPlat = params.platformId?.trim() || null;
+    if (trimmedPlat) {
+      const plat = await params.db
+        .prepare(`SELECT id, category_id FROM reference_platforms WHERE id = ? LIMIT 1`)
+        .bind(trimmedPlat)
+        .first<{ id: string; category_id: string | null }>();
+      if (!plat) {
+        return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "所选平台不存在。" };
+      }
+      nextPlatformId = plat.id;
+      if (params.categoryId === undefined) {
+        nextCategoryId = plat.category_id;
+      }
+    } else {
+      nextPlatformId = null;
+    }
+  }
+  if (params.categoryId !== undefined) {
+    const trimmedCat = params.categoryId?.trim() || null;
+    if (trimmedCat) {
+      const cat = await params.db
+        .prepare(`SELECT id FROM reference_categories WHERE id = ? LIMIT 1`)
+        .bind(trimmedCat)
+        .first<{ id: string }>();
+      if (!cat) {
+        return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "所选分类不存在。" };
+      }
+    }
+    nextCategoryId = trimmedCat;
+  }
+
+  const sched = await params.db
+    .prepare(
+      `SELECT id, anchor_date, cycle_unit, cycle_interval
+       FROM cycle_schedules
+       WHERE subject_type = 'subscription' AND subject_id = ?
+       LIMIT 1`,
+    )
+    .bind(params.id)
+    .first<{
+      id: string;
+      anchor_date: string;
+      cycle_unit: CycleUnit;
+      cycle_interval: number;
+    }>();
+
+  const nextBusinessType = params.businessType ?? existing.business_type;
+  if (!isValidBusinessType(nextBusinessType)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的业务类型。" };
+  }
+  const nextBillingMode = params.billingMode ?? existing.billing_mode;
+  if (!isValidBillingMode(nextBillingMode)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的计费方式。" };
+  }
+  const nextCurrencyCode =
+    params.currencyCode !== undefined
+      ? params.currencyCode.trim().toUpperCase()
+      : existing.currency_code;
+  const rawNextAmount =
+    params.amountMinor !== undefined ? params.amountMinor : existing.amount_minor;
+  const nextAmountMinor = nextBillingMode === "free" ? 0 : rawNextAmount;
+  if (!validateMinorAmount(nextAmountMinor)) {
+    return { ok: false, code: "BAD_INPUT", message: "订阅金额不合法。" };
+  }
+
+  if (nextCurrencyCode !== existing.currency_code) {
+    const currencyRow = await params.db
+      .prepare(`SELECT code FROM reference_currencies WHERE code = ? LIMIT 1`)
+      .bind(nextCurrencyCode)
+      .first<{ code: string }>();
+    if (!currencyRow) {
+      return {
+        ok: false,
+        code: "UNPROCESSABLE_ENTITY",
+        message: `币种 ${nextCurrencyCode} 不存在。`,
+      };
+    }
+  }
+
+  const nextAnchorDate =
+    params.anchorDate !== undefined
+      ? params.anchorDate.trim()
+      : (sched?.anchor_date ?? new Date().toISOString().slice(0, 10));
+  if (!isValidIsoDate(nextAnchorDate)) {
+    return { ok: false, code: "BAD_INPUT", message: "账单日期必须为 yyyy-MM-dd。" };
+  }
+  const nextCycleUnit =
+    params.cycleUnit !== undefined
+      ? params.cycleUnit
+      : (sched?.cycle_unit ?? "month");
+  if (!isValidCycleUnit(nextCycleUnit)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的周期单位。" };
+  }
+  const nextCycleInterval =
+    params.cycleInterval !== undefined
+      ? params.cycleInterval
+      : (sched?.cycle_interval ?? 1);
+  if (
+    !Number.isInteger(nextCycleInterval) ||
+    nextCycleInterval < 1 ||
+    nextCycleInterval > 120
+  ) {
+    return { ok: false, code: "BAD_INPUT", message: "续费间隔须为 1–120 的正整数。" };
+  }
+
+  const financialOrCycleChanged =
+    nextBusinessType !== existing.business_type ||
+    nextBillingMode !== existing.billing_mode ||
+    nextAmountMinor !== existing.amount_minor ||
+    nextCurrencyCode !== existing.currency_code ||
+    (sched !== null &&
+      (nextAnchorDate !== sched.anchor_date ||
+        nextCycleUnit !== sched.cycle_unit ||
+        nextCycleInterval !== sched.cycle_interval));
+
+  if (financialOrCycleChanged) {
+    const [billCountRow, carRow] = await Promise.all([
+      params.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM bills WHERE subject_type = 'subscription' AND subject_id = ?`,
+        )
+        .bind(params.id)
+        .first<{ cnt: number }>(),
+      params.db
+        .prepare(`SELECT id FROM cars WHERE subscription_id = ? LIMIT 1`)
+        .bind(params.id)
+        .first<{ id: string }>(),
+    ]);
+    if (carRow && nextBusinessType !== existing.business_type) {
+      return {
+        ok: false,
+        code: "UNPROCESSABLE_ENTITY",
+        message: "该订阅已关联合租车，不能变更业务类型。",
+      };
+    }
+    if ((billCountRow?.cnt ?? 0) > 0) {
+      return {
+        ok: false,
+        code: "UNPROCESSABLE_ENTITY",
+        message:
+          "该订阅已有历史账单，金额/币种/周期变更请通过「调价改期」仅对未来生效，不可静默覆盖旧账单。",
+      };
+    }
+  }
+
   const leadDaysOverride =
     params.leadDaysOverride !== undefined
       ? params.leadDaysOverride
@@ -425,70 +585,100 @@ export async function updateSubscription(params: {
 
   const nowIso = new Date().toISOString();
   const guardId = crypto.randomUUID();
+  const batchStatements: D1PreparedStatement[] = [
+    params.db
+      .prepare(
+        `INSERT INTO _d1_guards (id, must_be_one)
+         SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+      )
+      .bind(guardId, params.id, params.expectedVersion),
+    params.db
+      .prepare(
+        `UPDATE subscriptions
+         SET name = ?, platform_id = ?, category_id = ?, business_type = ?, billing_mode = ?,
+             plan_name = ?, region_code = ?, account_identifier = ?,
+             amount_minor = ?, currency_code = ?,
+             payment_method_note = ?, auto_renew = ?, lead_days_override = ?,
+             due_offset_days_override = ?, renewal_remind_days_override = ?,
+             default_account_id = ?, default_channel_id = ?,
+             notes = ?, version = version + 1, updated_at = ?
+         WHERE id = ? AND version = ?`,
+      )
+      .bind(
+        name,
+        nextPlatformId,
+        nextCategoryId,
+        nextBusinessType,
+        nextBillingMode,
+        params.planName !== undefined
+          ? params.planName.trim().slice(0, 60)
+          : existing.plan_name,
+        params.regionCode !== undefined ? params.regionCode : existing.region_code,
+        params.accountIdentifier !== undefined
+          ? params.accountIdentifier.trim().slice(0, 120)
+          : existing.account_identifier,
+        nextAmountMinor,
+        nextCurrencyCode,
+        params.paymentMethodNote !== undefined
+          ? params.paymentMethodNote.trim().slice(0, 80)
+          : existing.payment_method_note,
+        params.autoRenew !== undefined
+          ? params.autoRenew
+            ? 1
+            : 0
+          : existing.auto_renew,
+        leadDaysOverride,
+        dueOffsetDaysOverride,
+        params.renewalRemindDaysOverride !== undefined
+          ? params.renewalRemindDaysOverride
+          : existing.renewal_remind_days_override,
+        params.defaultAccountId !== undefined
+          ? params.defaultAccountId?.trim() || null
+          : existing.default_account_id,
+        params.defaultChannelId !== undefined
+          ? params.defaultChannelId?.trim() || null
+          : existing.default_channel_id,
+        params.notes !== undefined
+          ? params.notes.trim().slice(0, 500)
+          : existing.notes,
+        nowIso,
+        params.id,
+        params.expectedVersion,
+      ),
+  ];
+
+  if (
+    sched &&
+    (nextAnchorDate !== sched.anchor_date ||
+      nextCycleUnit !== sched.cycle_unit ||
+      nextCycleInterval !== sched.cycle_interval)
+  ) {
+    batchStatements.push(
+      params.db
+        .prepare(
+          `UPDATE cycle_schedules
+           SET anchor_date = ?, cycle_unit = ?, cycle_interval = ?, version = version + 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(nextAnchorDate, nextCycleUnit, nextCycleInterval, nowIso, sched.id),
+    );
+  }
+
+  batchStatements.push(
+    params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "subscription.update",
+      entityType: "subscription",
+      entityId: params.id,
+      summary: `更新订阅资料：${name}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  );
+
   try {
-    await params.db.batch([
-      params.db
-        .prepare(
-          `INSERT INTO _d1_guards (id, must_be_one)
-           SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
-        )
-        .bind(guardId, params.id, params.expectedVersion),
-      params.db
-        .prepare(
-          `UPDATE subscriptions
-           SET name = ?, plan_name = ?, region_code = ?, account_identifier = ?,
-               payment_method_note = ?, auto_renew = ?, lead_days_override = ?,
-               due_offset_days_override = ?, renewal_remind_days_override = ?,
-               default_account_id = ?, default_channel_id = ?,
-               notes = ?, version = version + 1, updated_at = ?
-           WHERE id = ? AND version = ?`,
-        )
-        .bind(
-          name,
-          params.planName !== undefined
-            ? params.planName.trim().slice(0, 60)
-            : existing.plan_name,
-          params.regionCode !== undefined ? params.regionCode : existing.region_code,
-          params.accountIdentifier !== undefined
-            ? params.accountIdentifier.trim().slice(0, 120)
-            : existing.account_identifier,
-          params.paymentMethodNote !== undefined
-            ? params.paymentMethodNote.trim().slice(0, 80)
-            : existing.payment_method_note,
-          params.autoRenew !== undefined
-            ? params.autoRenew
-              ? 1
-              : 0
-            : existing.auto_renew,
-          leadDaysOverride,
-          dueOffsetDaysOverride,
-          params.renewalRemindDaysOverride !== undefined
-            ? params.renewalRemindDaysOverride
-            : existing.renewal_remind_days_override,
-          params.defaultAccountId !== undefined
-            ? params.defaultAccountId?.trim() || null
-            : existing.default_account_id,
-          params.defaultChannelId !== undefined
-            ? params.defaultChannelId?.trim() || null
-            : existing.default_channel_id,
-          params.notes !== undefined
-            ? params.notes.trim().slice(0, 500)
-            : existing.notes,
-          nowIso,
-          params.id,
-          params.expectedVersion,
-        ),
-      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
-      prepareAuditStatement(params.db, {
-        actor: "owner",
-        action: "subscription.update",
-        entityType: "subscription",
-        entityId: params.id,
-        summary: `更新订阅资料：${name}`,
-        requestId: params.requestId,
-        createdAt: nowIso,
-      }),
-    ]);
+    await params.db.batch(batchStatements);
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : "";
     if (msg.includes("check") || msg.includes("constraint")) {
@@ -742,7 +932,7 @@ export async function resumeSubscription(params: {
     }
 > {
   if (!isValidIsoDate(params.resumeAnchorDate)) {
-    return { ok: false, code: "BAD_INPUT", message: "恢复锚点日期必须为 yyyy-MM-dd。" };
+    return { ok: false, code: "BAD_INPUT", message: "恢复后账单日期必须为 yyyy-MM-dd。" };
   }
 
   const sub = await params.db
@@ -785,7 +975,7 @@ export async function resumeSubscription(params: {
       action: "subscription.resume",
       entityType: "subscription",
       entityId: params.id,
-      summary: `恢复订阅 ${sub.name}，新账期锚点 ${params.resumeAnchorDate}`,
+      summary: `恢复订阅 ${sub.name}，新账单日期 ${params.resumeAnchorDate}`,
       requestId: params.requestId,
       createdAt: nowIso,
     }),
@@ -846,5 +1036,102 @@ export async function archiveSubscription(params: {
       createdAt: nowIso,
     }),
   ]);
+  return { ok: true };
+}
+
+/**
+ * Permanently delete a subscription only when it has no linked car or bills.
+ */
+export async function deleteSubscription(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; code: "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const sub = await params.db
+    .prepare(`SELECT id, status, version, name FROM subscriptions WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; status: SubscriptionStatus; version: number; name: string }>();
+
+  if (!sub) return { ok: false, code: "NOT_FOUND", message: "订阅不存在。" };
+  if (sub.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+  }
+
+  const [carRow, billCountRow] = await Promise.all([
+    params.db
+      .prepare(`SELECT id FROM cars WHERE subscription_id = ? LIMIT 1`)
+      .bind(params.id)
+      .first<{ id: string }>(),
+    params.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM bills WHERE subject_type = 'subscription' AND subject_id = ?`,
+      )
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+  ]);
+
+  if (carRow) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "该订阅已关联合租车，无法直接删除；请先处理合租车，或改用「归档」。",
+    };
+  }
+  const billCount = billCountRow?.cnt ?? 0;
+  if (billCount > 0) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: `该订阅已有 ${billCount} 笔历史账单，为保护账务记录不可直接删除，请改用「归档」。`,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  try {
+    await params.db.batch([
+      params.db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+        )
+        .bind(guardId, params.id, params.expectedVersion),
+      params.db
+        .prepare(
+          `DELETE FROM cycle_revisions
+           WHERE schedule_id IN (
+             SELECT id FROM cycle_schedules WHERE subject_type = 'subscription' AND subject_id = ?
+           )`,
+        )
+        .bind(params.id),
+      params.db
+        .prepare(`DELETE FROM cycle_schedules WHERE subject_type = 'subscription' AND subject_id = ?`)
+        .bind(params.id),
+      params.db
+        .prepare(`DELETE FROM subscriptions WHERE id = ? AND version = ?`)
+        .bind(params.id, params.expectedVersion),
+      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "subscription.delete",
+        entityType: "subscription",
+        entityId: params.id,
+        summary: `删除订阅：${sub.name}`,
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("check") || msg.includes("constraint")) {
+      return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+    }
+    throw err;
+  }
+
   return { ok: true };
 }

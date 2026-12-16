@@ -2,32 +2,15 @@ import type {
   BillBatchItem,
   BillItem,
   CarItem,
-  CurrencyItem,
   MemberItem,
   MembershipItem,
   SubscriptionItem,
   TgIdentityItem,
 } from "../../shared/api";
+import { formatMinorMoney } from "../../shared/money";
 import { requestJson } from "./client";
 
-export function formatMinorMoney(
-  amountMinor: number,
-  currencyCode: string,
-  currencies: readonly CurrencyItem[],
-): string {
-  const cur = currencies.find((c) => c.code === currencyCode);
-  const minorUnits = cur?.minorUnits ?? 2;
-  const symbol = cur?.symbol ?? currencyCode;
-  if (minorUnits === 0) {
-    return `${symbol}${amountMinor}`;
-  }
-  const divisor = 10 ** minorUnits;
-  const sign = amountMinor < 0 ? "-" : "";
-  const abs = Math.abs(amountMinor);
-  const whole = Math.floor(abs / divisor);
-  const frac = String(abs % divisor).padStart(minorUnits, "0");
-  return `${sign}${symbol}${whole}.${frac}`;
-}
+export { formatMinorMoney };
 
 export function listSubscriptionsApi(): Promise<SubscriptionItem[]> {
   return requestJson<SubscriptionItem[]>("/api/v1/subscriptions");
@@ -94,6 +77,63 @@ export function manualAdvanceIssueApi(
   return requestJson<{ issuedStartDate: string }>(
     `/api/v1/subscriptions/${encodeURIComponent(id)}/issue`,
     { method: "POST" },
+  );
+}
+
+export function updateSubscriptionApi(
+  id: string,
+  payload: {
+    expectedVersion: number;
+    name?: string;
+    platformId?: string | null;
+    categoryId?: string | null;
+    businessType?: string;
+    billingMode?: string;
+    planName?: string;
+    regionCode?: string | null;
+    accountIdentifier?: string;
+    amountMinor?: number;
+    currencyCode?: string;
+    paymentMethodNote?: string;
+    autoRenew?: boolean;
+    anchorDate?: string;
+    cycleUnit?: string;
+    cycleInterval?: number;
+    notes?: string;
+  },
+): Promise<{ updated: boolean }> {
+  return requestJson<{ updated: boolean }>(
+    `/api/v1/subscriptions/${encodeURIComponent(id)}`,
+    { method: "PATCH", body: payload },
+  );
+}
+
+export function reviseSubscriptionScheduleApi(
+  id: string,
+  payload: {
+    expectedVersion: number;
+    effectiveFrom: string;
+    cycleUnit: string;
+    cycleInterval: number;
+    amountMinor: number;
+    currencyCode: string;
+    priceConfirmed: boolean;
+    reason?: string;
+  },
+): Promise<{ revised: boolean }> {
+  return requestJson<{ revised: boolean }>(
+    `/api/v1/subscriptions/${encodeURIComponent(id)}/revise-schedule`,
+    { method: "POST", body: payload },
+  );
+}
+
+export function deleteSubscriptionApi(
+  id: string,
+  expectedVersion: number,
+): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>(
+    `/api/v1/subscriptions/${encodeURIComponent(id)}`,
+    { method: "DELETE", body: { expectedVersion } },
   );
 }
 

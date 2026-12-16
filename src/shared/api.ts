@@ -226,6 +226,7 @@ export interface SubscriptionItem {
   version: number;
   schedule: CycleScheduleItem | null;
   carId: string | null;
+  billCount: number;
   createdAt: string;
   updatedAt: string;
 }

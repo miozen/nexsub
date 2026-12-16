@@ -336,4 +336,147 @@ describe("S02 Subscriptions, Billing Modes, Cycles, Pause/Resume, and Overdue (A
     const billsAfterRev = await listBills(testEnv.DB, { subjectId: subId });
     expect(billsAfterRev.every((b) => b.originalAmountMinor === 1800)).toBe(true);
   });
+
+  it("supports full unbilled edit, hard delete without bills/cars, and blocks hard delete once bills exist", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    const createResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "YouTube PH Mistyped",
+          businessType: "personal",
+          billingMode: "recurring",
+          amountMinor: 270,
+          currencyCode: "TRY",
+          anchorDate: "2026-12-10",
+          cycleUnit: "month",
+          cycleInterval: 1,
+        }),
+      }),
+      client.env,
+    );
+    expect(createResp.status).toBe(201);
+    const subId = ((await createResp.json()) as ApiSuccess<{ subscriptionId: string }>).data
+      .subscriptionId;
+
+    // Unbilled subscription can edit currency, amount, platform, anchorDate, planName, notes
+    const patchResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${subId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 1,
+          name: "YouTube PH",
+          platformId: "plat_youtube",
+          regionCode: "PH",
+          planName: "Family",
+          currencyCode: "PHP",
+          amountMinor: 27000,
+          anchorDate: "2026-12-15",
+          cycleUnit: "month",
+          cycleInterval: 1,
+          notes: "GCash 自动扣款",
+        }),
+      }),
+      client.env,
+    );
+    expect(patchResp.status).toBe(200);
+
+    const list1 = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const item1 = ((await list1.json()) as ApiSuccess<SubscriptionItem[]>).data.find(
+      (s) => s.id === subId,
+    )!;
+    expect(item1.currencyCode).toBe("PHP");
+    expect(item1.amountMinor).toBe(27000);
+    expect(item1.planName).toBe("Family");
+    expect(item1.billCount).toBe(0);
+    expect(item1.schedule?.anchorDate).toBe("2026-12-15");
+
+    // Delete works cleanly before any bills or cars exist
+    const delUnbilled = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${subId}`, {
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ expectedVersion: item1.version }),
+      }),
+      client.env,
+    );
+    expect(delUnbilled.status).toBe(200);
+
+    const list2 = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    expect(((await list2.json()) as ApiSuccess<SubscriptionItem[]>).data).toHaveLength(0);
+
+    // Create another subscription, issue a bill, then verify PATCH amount and DELETE are blocked (422)
+    const create2 = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Spotify PH",
+          businessType: "personal",
+          billingMode: "recurring",
+          amountMinor: 14900,
+          currencyCode: "PHP",
+          anchorDate: "2026-12-16",
+          cycleUnit: "month",
+          cycleInterval: 1,
+        }),
+      }),
+      client.env,
+    );
+    const sub2Id = ((await create2.json()) as ApiSuccess<{ subscriptionId: string }>).data
+      .subscriptionId;
+
+    const advResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${sub2Id}/issue`, {
+        method: "POST",
+        headers,
+      }),
+      client.env,
+    );
+    expect(advResp.status).toBe(200);
+
+    const blockedPatch = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${sub2Id}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 1,
+          amountMinor: 19900,
+        }),
+      }),
+      client.env,
+    );
+    expect(blockedPatch.status).toBe(422);
+
+    const blockedDelete = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${sub2Id}`, {
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ expectedVersion: 1 }),
+      }),
+      client.env,
+    );
+    expect(blockedDelete.status).toBe(422);
+  });
 });

@@ -7,6 +7,7 @@ import {
 import {
   archiveSubscription,
   createSubscription,
+  deleteSubscription,
   listSubscriptions,
   pauseSubscription,
   resumeSubscription,
@@ -119,9 +120,15 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
       id: c.req.param("id"),
       expectedVersion,
       name: readOptionalString(body, "name"),
+      platformId: readOptionalNullableString(body, "platformId"),
+      categoryId: readOptionalNullableString(body, "categoryId"),
+      businessType: readOptionalString(body, "businessType"),
+      billingMode: readOptionalString(body, "billingMode"),
       planName: readOptionalString(body, "planName"),
       regionCode: readOptionalNullableString(body, "regionCode"),
       accountIdentifier: readOptionalString(body, "accountIdentifier"),
+      amountMinor: readOptionalInt(body, "amountMinor"),
+      currencyCode: readOptionalString(body, "currencyCode"),
       paymentMethodNote: readOptionalString(body, "paymentMethodNote"),
       autoRenew: readOptionalBoolean(body, "autoRenew"),
       leadDaysOverride: readOptionalNullableInt(body, "leadDaysOverride"),
@@ -136,6 +143,9 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
       defaultAccountId: readOptionalNullableString(body, "defaultAccountId"),
       defaultChannelId: readOptionalNullableString(body, "defaultChannelId"),
       notes: readOptionalString(body, "notes"),
+      anchorDate: readOptionalString(body, "anchorDate"),
+      cycleUnit: readOptionalString(body, "cycleUnit"),
+      cycleInterval: readOptionalInt(body, "cycleInterval"),
       requestId: c.get("requestId"),
     });
 
@@ -266,6 +276,42 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
       );
     }
     return c.json(successEnvelope({ archived: true }, c.get("requestId")), 200);
+  });
+
+  app.delete("/api/v1/subscriptions/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    let expectedVersion: number | undefined;
+    try {
+      const body = await parseJsonObject(c);
+      expectedVersion = readOptionalInt(body, "expectedVersion");
+    } catch {
+      expectedVersion = undefined;
+    }
+    if (expectedVersion === undefined) {
+      const q = c.req.query("expectedVersion");
+      if (q && /^\d+$/.test(q)) {
+        expectedVersion = Number.parseInt(q, 10);
+      }
+    }
+    if (expectedVersion === undefined) {
+      throw new AppHttpError(400, "BAD_INPUT", "缺少版本号 expectedVersion。");
+    }
+
+    const result = await deleteSubscription({
+      db,
+      id: c.req.param("id"),
+      expectedVersion,
+      requestId: c.get("requestId"),
+    });
+    if (!result.ok) {
+      throw new AppHttpError(
+        mapFailureCodeToStatus(result.code),
+        result.code,
+        result.message,
+      );
+    }
+    return c.json(successEnvelope({ deleted: true }, c.get("requestId")), 200);
   });
 
   app.post("/api/v1/subscriptions/:id/issue", async (c) => {
