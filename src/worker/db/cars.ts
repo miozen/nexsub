@@ -327,11 +327,11 @@ export async function createCar(params: {
   if (!sub) {
     return { ok: false, code: "NOT_FOUND", message: "关联订阅不存在。" };
   }
-  if (sub.business_type !== "shared_host") {
+  if (sub.status === "archived") {
     return {
       ok: false,
       code: "UNPROCESSABLE_ENTITY",
-      message: "仅“自建合租 (shared_host)”订阅可创建合租车。",
+      message: "已归档订阅不可创建合租车。",
     };
   }
   if (!validateMinorAmount(params.defaultAmountMinor)) {
@@ -387,45 +387,60 @@ export async function createCar(params: {
   const carId = `car_${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
 
-  try {
-    await params.db.batch([
+  const batchStatements: D1PreparedStatement[] = [
+    params.db
+      .prepare(
+        `INSERT INTO cars (
+           id, subscription_id, title, total_capacity, reserved_owner_seats,
+           reserved_pending_seats, disabled_seats, default_amount_minor, currency_code,
+           trust_mode_override, lead_days_override, due_offset_days_override,
+           notify_time_override, notes, version, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .bind(
+        carId,
+        params.subscriptionId,
+        title,
+        params.totalCapacity,
+        params.reservedOwnerSeats,
+        params.reservedPendingSeats,
+        params.disabledSeats,
+        params.defaultAmountMinor,
+        currencyCode,
+        params.trustModeOverride ?? null,
+        params.leadDaysOverride ?? null,
+        params.dueOffsetDaysOverride ?? null,
+        notifyTime,
+        (params.notes ?? "").trim().slice(0, 400),
+        nowIso,
+        nowIso,
+      ),
+  ];
+  if (sub.business_type !== "shared_host") {
+    batchStatements.push(
       params.db
         .prepare(
-          `INSERT INTO cars (
-             id, subscription_id, title, total_capacity, reserved_owner_seats,
-             reserved_pending_seats, disabled_seats, default_amount_minor, currency_code,
-             trust_mode_override, lead_days_override, due_offset_days_override,
-             notify_time_override, notes, version, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          `UPDATE subscriptions
+           SET business_type = 'shared_host', version = version + 1, updated_at = ?
+           WHERE id = ?`,
         )
-        .bind(
-          carId,
-          params.subscriptionId,
-          title,
-          params.totalCapacity,
-          params.reservedOwnerSeats,
-          params.reservedPendingSeats,
-          params.disabledSeats,
-          params.defaultAmountMinor,
-          currencyCode,
-          params.trustModeOverride ?? null,
-          params.leadDaysOverride ?? null,
-          params.dueOffsetDaysOverride ?? null,
-          notifyTime,
-          (params.notes ?? "").trim().slice(0, 400),
-          nowIso,
-          nowIso,
-        ),
-      prepareAuditStatement(params.db, {
-        actor: "owner",
-        action: "car.create",
-        entityType: "car",
-        entityId: carId,
-        summary: `创建合租车：${title}（总席位 ${params.totalCapacity}）`,
-        requestId: params.requestId,
-        createdAt: nowIso,
-      }),
-    ]);
+        .bind(nowIso, params.subscriptionId),
+    );
+  }
+  batchStatements.push(
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "car.create",
+      entityType: "car",
+      entityId: carId,
+      summary: `创建合租车：${title}（总席位 ${params.totalCapacity}）`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  );
+
+  try {
+    await params.db.batch(batchStatements);
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : "";
     if (msg.includes("unique")) {

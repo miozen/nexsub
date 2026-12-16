@@ -17,12 +17,12 @@ import {
   deleteSubscriptionApi,
   formatMinorMoney,
   listSubscriptionsApi,
-  manualAdvanceIssueApi,
   pauseSubscriptionApi,
   resumeSubscriptionApi,
   reviseSubscriptionScheduleApi,
   updateSubscriptionApi,
 } from "../api/s02";
+import FloatingNotice from "../components/FloatingNotice.vue";
 import LocalIcon from "../components/LocalIcon.vue";
 
 const props = defineProps<{
@@ -45,14 +45,12 @@ const form = reactive({
   name: "",
   platformId: "",
   categoryId: "",
-  businessType: "personal",
   billingMode: "recurring",
   planName: "",
   regionCode: "",
   accountIdentifier: "",
   amountInput: "",
   currencyCode: "CNY",
-  autoRenew: true,
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
@@ -64,14 +62,12 @@ const editForm = reactive({
   version: 1,
   name: "",
   platformId: "",
-  businessType: "personal",
   billingMode: "recurring",
   planName: "",
   regionCode: "",
   accountIdentifier: "",
   amountInput: "",
   currencyCode: "CNY",
-  autoRenew: true,
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
@@ -135,13 +131,6 @@ function formatCycleUnit(unit: string): string {
   return unit;
 }
 
-function formatBusinessType(t: string): string {
-  if (t === "personal") return "个人订阅";
-  if (t === "shared_host") return "自建合租";
-  if (t === "shared_participant") return "参与合租";
-  return t;
-}
-
 function formatBillingMode(m: string): string {
   if (m === "recurring") return "周期续费";
   if (m === "free") return "免费";
@@ -177,7 +166,6 @@ function formatAmountDisplay(sub: SubscriptionItem): string {
 
 async function loadAll(): Promise<void> {
   loading.value = true;
-  errorMessage.value = null;
   try {
     const [subs, refs] = await Promise.all([
       listSubscriptionsApi(),
@@ -220,14 +208,14 @@ async function handleCreate(): Promise<void> {
       name: form.name,
       platformId: form.platformId || null,
       categoryId: form.categoryId || null,
-      businessType: form.businessType,
+      businessType: "personal",
       billingMode: form.billingMode,
       planName: form.planName,
       regionCode: form.regionCode || null,
       accountIdentifier: form.accountIdentifier,
       amountMinor,
       currencyCode: form.currencyCode,
-      autoRenew: form.billingMode === "recurring" ? form.autoRenew : false,
+      autoRenew: form.billingMode === "recurring",
       anchorDate: form.anchorDate,
       cycleUnit: form.cycleUnit,
       cycleInterval: form.cycleInterval,
@@ -255,7 +243,6 @@ function openEdit(sub: SubscriptionItem): void {
   editForm.version = sub.version;
   editForm.name = sub.name;
   editForm.platformId = sub.platformId ?? "";
-  editForm.businessType = sub.businessType;
   editForm.billingMode = sub.billingMode;
   editForm.planName = sub.planName;
   editForm.regionCode = sub.regionCode ?? "";
@@ -265,7 +252,6 @@ function openEdit(sub: SubscriptionItem): void {
     sub.billingMode === "free"
       ? "0"
       : formatMinorToInputString(sub.amountMinor, getMinorUnits(sub.currencyCode));
-  editForm.autoRenew = sub.autoRenew;
   editForm.anchorDate = sub.schedule?.anchorDate ?? todayStr;
   editForm.cycleUnit = sub.schedule?.cycleUnit ?? "month";
   editForm.cycleInterval = sub.schedule?.cycleInterval ?? 1;
@@ -300,21 +286,18 @@ async function handleSaveEdit(): Promise<void> {
   saving.value = true;
   try {
     const hasBills = sub.billCount > 0;
-    const canEditAllDirectly = !hasBills;
 
-    if (canEditAllDirectly) {
+    if (!hasBills) {
       await updateSubscriptionApi(sub.id, {
         expectedVersion: editForm.version,
         name: editForm.name,
         platformId: editForm.platformId || null,
-        businessType: sub.carId ? undefined : editForm.businessType,
         billingMode: editForm.billingMode,
         planName: editForm.planName,
         regionCode: editForm.regionCode || null,
         accountIdentifier: editForm.accountIdentifier,
         amountMinor: nextAmountMinor,
         currencyCode: editForm.currencyCode,
-        autoRenew: editForm.billingMode === "recurring" ? editForm.autoRenew : false,
         anchorDate: editForm.anchorDate,
         cycleUnit: editForm.cycleUnit,
         cycleInterval: editForm.cycleInterval,
@@ -335,7 +318,6 @@ async function handleSaveEdit(): Promise<void> {
           editForm.cycleInterval !== sub.schedule.cycleInterval);
 
       if (
-        hasBills &&
         cycleChanged &&
         !window.confirm(
           `您变更了周期（每 ${editForm.cycleInterval} ${formatCycleUnit(editForm.cycleUnit)}），请确认新周期的每期金额（${editForm.amountInput} ${editForm.currencyCode}）准确无误。`,
@@ -352,12 +334,11 @@ async function handleSaveEdit(): Promise<void> {
         planName: editForm.planName,
         regionCode: editForm.regionCode || null,
         accountIdentifier: editForm.accountIdentifier,
-        autoRenew: editForm.billingMode === "recurring" ? editForm.autoRenew : false,
         notes: editForm.notes,
         paymentMethodNote: "",
       });
 
-      if (hasBills && priceOrCycleChanged) {
+      if (priceOrCycleChanged) {
         await reviseSubscriptionScheduleApi(sub.id, {
           expectedVersion: editForm.version + 1,
           effectiveFrom: editForm.effectiveFrom,
@@ -458,24 +439,6 @@ async function handleArchive(sub: SubscriptionItem): Promise<void> {
   }
 }
 
-async function handleAdvanceIssue(sub: SubscriptionItem): Promise<void> {
-  if (!window.confirm(`确定为「${sub.name}」立即生成下一期账单吗？`)) {
-    return;
-  }
-  saving.value = true;
-  errorMessage.value = null;
-  notice.value = null;
-  try {
-    const res = await manualAdvanceIssueApi(sub.id);
-    notice.value = `已生成「${sub.name}」新一期账单（账单日期 ${res.issuedStartDate}）。`;
-    await loadAll();
-  } catch (err) {
-    errorMessage.value = err instanceof ApiClientError ? err.message : "立即出账失败。";
-  } finally {
-    saving.value = false;
-  }
-}
-
 onMounted(() => {
   void loadAll();
 });
@@ -483,8 +446,13 @@ onMounted(() => {
 
 <template>
   <div class="stack">
-    <div v-if="errorMessage" class="error-box">{{ errorMessage }}</div>
-    <div v-if="notice" class="ok-box">{{ notice }}</div>
+    <FloatingNotice
+      :error="errorMessage"
+      :notice="notice"
+      :duration-ms="10000"
+      @clear-error="errorMessage = null"
+      @clear-notice="notice = null"
+    />
 
     <section class="card stack">
       <div class="card-header">
@@ -509,7 +477,7 @@ onMounted(() => {
             <label class="field">
               <span>所属平台</span>
               <select v-model="form.platformId" :disabled="props.maintenanceMode">
-                <option value="">自定义 / 不关联平台</option>
+                <option value="">自定义</option>
                 <option
                   v-for="p in (refData?.platforms ?? []).filter((x) => x.isActive)"
                   :key="p.id"
@@ -535,15 +503,6 @@ onMounted(() => {
                 >
                   {{ r.code }} · {{ r.name }}
                 </option>
-              </select>
-            </label>
-
-            <label class="field">
-              <span>业务类型</span>
-              <select v-model="form.businessType" :disabled="props.maintenanceMode">
-                <option value="personal">个人订阅</option>
-                <option value="shared_host">自建合租</option>
-                <option value="shared_participant">参与合租</option>
               </select>
             </label>
 
@@ -644,15 +603,6 @@ onMounted(() => {
                 :disabled="props.maintenanceMode || form.billingMode !== 'recurring'"
               />
             </label>
-
-            <label class="checkbox-row">
-              <input
-                v-model="form.autoRenew"
-                type="checkbox"
-                :disabled="props.maintenanceMode || form.billingMode !== 'recurring'"
-              />
-              <span>开启自动续费</span>
-            </label>
           </div>
         </div>
 
@@ -703,12 +653,12 @@ onMounted(() => {
             class="list-item"
             :class="{ inactive: sub.status === 'archived' }"
           >
-            <div class="stack" style="gap: 0.35rem; flex: 1">
+            <div class="stack" style="gap: 0.25rem; flex: 1">
               <div class="row-gap" style="flex-wrap: wrap">
                 <LocalIcon :name="sub.effectiveIconKey" />
                 <strong>{{ sub.name }}</strong>
                 <span v-if="sub.planName" class="badge badge-muted">{{ sub.planName }}</span>
-                <span class="badge badge-ok">{{ formatBusinessType(sub.businessType) }}</span>
+                <span v-if="sub.carId" class="badge badge-ok">已建合租车</span>
                 <span class="badge badge-degraded">{{ formatBillingMode(sub.billingMode) }}</span>
                 <span :class="statusBadgeClass(sub.status)">{{ formatStatusLabel(sub.status) }}</span>
               </div>
@@ -739,15 +689,6 @@ onMounted(() => {
                 @click="editingSubId === sub.id ? closeEdit() : openEdit(sub)"
               >
                 {{ editingSubId === sub.id ? "收起编辑" : "编辑" }}
-              </button>
-              <button
-                v-if="sub.status === 'active' && sub.billingMode === 'recurring'"
-                class="button button-small button-ghost"
-                type="button"
-                :disabled="saving || props.maintenanceMode"
-                @click="handleAdvanceIssue(sub)"
-              >
-                立即出账
               </button>
               <button
                 v-if="sub.status === 'active'"
@@ -818,7 +759,7 @@ onMounted(() => {
                 <label class="field">
                   <span>所属平台</span>
                   <select v-model="editForm.platformId" :disabled="props.maintenanceMode">
-                    <option value="">自定义 / 不关联平台</option>
+                    <option value="">自定义</option>
                     <option
                       v-for="p in (refData?.platforms ?? []).filter((x) => x.isActive)"
                       :key="p.id"
@@ -839,17 +780,6 @@ onMounted(() => {
                     >
                       {{ r.code }} · {{ r.name }}
                     </option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>业务类型</span>
-                  <select
-                    v-model="editForm.businessType"
-                    :disabled="props.maintenanceMode || sub.billCount > 0 || Boolean(sub.carId)"
-                  >
-                    <option value="personal">个人订阅</option>
-                    <option value="shared_host">自建合租</option>
-                    <option value="shared_participant">参与合租</option>
                   </select>
                 </label>
                 <label class="field">
@@ -940,14 +870,6 @@ onMounted(() => {
                     max="120"
                     :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
                   />
-                </label>
-                <label class="checkbox-row">
-                  <input
-                    v-model="editForm.autoRenew"
-                    type="checkbox"
-                    :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
-                  />
-                  <span>开启自动续费</span>
                 </label>
               </div>
             </div>

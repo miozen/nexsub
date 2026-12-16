@@ -444,4 +444,65 @@ describe("S02 Cars, Concurrent Seats, Join/Leave, Batches, and Global Members (A
     expect(members.find((m) => m.id === m1.id)?.tgIdentity?.tgUserId).toBe(longId1);
     expect(members.find((m) => m.id === m2.id)?.tgIdentity?.tgUserId).toBe(longId2);
   });
+
+  it("allows creating a car from any non-archived subscription without pre-coupling businessType", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    const subResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "YouTube PH Plain",
+          businessType: "personal",
+          billingMode: "recurring",
+          amountMinor: 27000,
+          currencyCode: "PHP",
+          anchorDate: "2026-12-15",
+        }),
+      }),
+      client.env,
+    );
+    expect(subResp.status).toBe(201);
+    const subId = ((await subResp.json()) as ApiSuccess<{ subscriptionId: string }>).data
+      .subscriptionId;
+
+    const carResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/cars", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          subscriptionId: subId,
+          title: "YouTube PH 车",
+          totalCapacity: 6,
+          reservedOwnerSeats: 1,
+          reservedPendingSeats: 0,
+          disabledSeats: 0,
+          defaultAmountMinor: 5000,
+          currencyCode: "PHP",
+        }),
+      }),
+      client.env,
+    );
+    expect(carResp.status).toBe(201);
+
+    const subsList = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const subs = ((await subsList.json()) as ApiSuccess<{ id: string; businessType: string; carId: string | null }[]>).data;
+    const updated = subs.find((s) => s.id === subId);
+    expect(updated?.businessType).toBe("shared_host");
+    expect(updated?.carId).toBeTruthy();
+  });
 });

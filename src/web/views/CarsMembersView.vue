@@ -74,7 +74,7 @@ const joinForm = reactive({
 
 const hostSubscriptionsWithoutCar = computed(() =>
   subscriptions.value.filter(
-    (s) => s.businessType === "shared_host" && !s.carId && s.status !== "archived",
+    (s) => !s.carId && s.status !== "archived",
   ),
 );
 
@@ -308,7 +308,7 @@ onMounted(() => {
       </div>
       <form v-else class="form-grid" @submit.prevent="handleCreateCar">
         <label class="field">
-          <span>关联自建合租订阅</span>
+          <span>关联订阅</span>
           <select v-model="carForm.subscriptionId" required :disabled="props.maintenanceMode">
             <option value="">请选择订阅</option>
             <option v-for="s in hostSubscriptionsWithoutCar" :key="s.id" :value="s.id">
