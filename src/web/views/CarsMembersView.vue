@@ -78,6 +78,7 @@ const memberships = ref<MembershipItem[]>([]);
 const refData = ref<ReferenceDataBundle | null>(null);
 
 const showEndedMemberships = ref(false);
+const showPendingRemovals = ref(false);
 const showDirectory = ref(false);
 const showArchivedMembers = ref(false);
 const showArchivedJoined = ref(false);
@@ -743,14 +744,15 @@ async function handleLeave(mship: MembershipItem): Promise<void> {
   errorMessage.value = null;
   notice.value = null;
   try {
+    const effective = leaveDates[mship.id] || todayStr;
     const res = await leaveCarMemberApi(
       mship.id,
-      leaveDates[mship.id] || todayStr,
+      effective,
       mship.version,
     );
     notice.value = res.immediate
-      ? "已立即下车并释放席位，请在平台移除其账号后确认待办。"
-      : "已设置计划下车日期，并生成平台账号移除待办。";
+      ? "已立即下车并释放席位；请在目标平台移除该账号后，点击「待平台移除」确认。"
+      : `已设置计划下车日期（${effective}）；请在平台移除该账号后，点击「待平台移除」确认。`;
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "下车操作失败。";
@@ -767,6 +769,9 @@ async function handleConfirmRemoval(mshipId: string): Promise<void> {
     await confirmPlatformRemovalApi(mshipId, "已人工移除平台账号");
     notice.value = "已确认平台账号移除完成。";
     await loadAll();
+    if (pendingPlatformRemovals.value.length === 0) {
+      showPendingRemovals.value = false;
+    }
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "确认失败。";
   } finally {
@@ -1184,28 +1189,7 @@ onMounted(() => {
 
     <!-- ================= 页签 1：我开的车（车主发车 + 一步上车） ================= -->
     <template v-if="activeTab === 'host'">
-      <section v-if="pendingPlatformRemovals.length > 0" class="card warn-box stack">
-        <strong>下车平台移除待办 ({{ pendingPlatformRemovals.length }})</strong>
-        <div
-          v-for="item in pendingPlatformRemovals"
-          :key="item.id"
-          class="row-between"
-        >
-          <span>
-            {{ item.carTitle }} · {{ item.memberDisplayName }}（平台账号：{{ item.platformAccount || "未登记" }}，生效日：{{ item.leaveEffectiveDate }}）
-          </span>
-          <button
-            class="button button-small"
-            type="button"
-            :disabled="saving || props.maintenanceMode"
-            @click="handleConfirmRemoval(item.id)"
-          >
-            确认已从平台移除
-          </button>
-        </div>
-      </section>
-
-      <!-- 一步开合租车（含首批上车成员） -->
+      <!-- 一步开合租车（含合组成员） -->
       <section class="card stack">
         <div class="card-header">
           <h2 class="card-title">新建合租车</h2>
@@ -1454,6 +1438,18 @@ onMounted(() => {
           <h2 class="card-title">我开的车 ({{ cars.length }})</h2>
           <div class="row-gap">
             <button
+              v-if="pendingPlatformRemovals.length > 0"
+              class="button button-small button-warn"
+              type="button"
+              @click="showPendingRemovals = !showPendingRemovals"
+            >
+              {{
+                showPendingRemovals
+                  ? `收起待平台移除 (${pendingPlatformRemovals.length})`
+                  : `待平台移除 (${pendingPlatformRemovals.length})`
+              }}
+            </button>
+            <button
               v-if="memberships.some((m) => m.status === 'ended')"
               class="button button-small button-ghost"
               type="button"
@@ -1463,6 +1459,28 @@ onMounted(() => {
             </button>
             <button class="button button-small button-ghost" type="button" @click="loadAll">
               刷新
+            </button>
+          </div>
+        </div>
+        <div
+          v-if="showPendingRemovals && pendingPlatformRemovals.length > 0"
+          class="nested-list"
+        >
+          <div
+            v-for="item in pendingPlatformRemovals"
+            :key="item.id"
+            class="list-item"
+          >
+            <span class="small">
+              {{ item.carTitle }} · <strong>{{ item.memberDisplayName }}</strong>（平台账号：{{ item.platformAccount || "未登记" }}，下车生效日：{{ item.leaveEffectiveDate }}）
+            </span>
+            <button
+              class="button button-small"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleConfirmRemoval(item.id)"
+            >
+              确认已从平台移除
             </button>
           </div>
         </div>
@@ -1533,6 +1551,7 @@ onMounted(() => {
                   <div class="row-gap" style="flex-wrap: wrap">
                     <strong>{{ ms.memberDisplayName }}</strong>
                     <span :class="statusBadgeClass(ms.status)">{{ formatStatusLabel(ms.status) }}</span>
+                    <span v-if="ms.platformRemovalPending" class="badge badge-degraded">待平台移除</span>
                   </div>
                   <div class="muted small">
                     每期应付：{{
@@ -1547,31 +1566,43 @@ onMounted(() => {
                       · 周期：每 {{ ms.schedule.cycleInterval }} {{ formatCycleUnit(ms.schedule.cycleUnit) }}
                       · 下次账单日：{{ ms.schedule.nextStartDate ?? "-" }}
                     </template>
+                    <template v-if="ms.leaveEffectiveDate"> · 下车日：{{ ms.leaveEffectiveDate }}</template>
                     <template v-if="ms.platformAccount"> · 账号：{{ ms.platformAccount }}</template>
                     <template v-if="ms.privateNote"> · 备注：{{ ms.privateNote }}</template>
                   </div>
                 </div>
-                <div v-if="ms.status !== 'ended'" class="row-gap">
-                  <input
-                    v-model="leaveDates[ms.id]"
-                    type="date"
-                    title="下车生效日期"
-                    style="width: auto"
-                    :disabled="props.maintenanceMode"
-                  />
+                <div v-if="ms.status !== 'ended' || ms.platformRemovalPending" class="row-gap">
                   <button
-                    class="button button-small button-warn"
+                    v-if="ms.platformRemovalPending"
+                    class="button button-small button-ghost"
                     type="button"
                     :disabled="saving || props.maintenanceMode"
-                    @click="handleLeave(ms)"
+                    @click="handleConfirmRemoval(ms.id)"
                   >
-                    下车
+                    确认已从平台移除
                   </button>
+                  <template v-if="ms.status !== 'ended'">
+                    <input
+                      v-model="leaveDates[ms.id]"
+                      type="date"
+                      title="下车生效日期"
+                      style="width: auto"
+                      :disabled="props.maintenanceMode"
+                    />
+                    <button
+                      class="button button-small button-warn"
+                      type="button"
+                      :disabled="saving || props.maintenanceMode"
+                      @click="handleLeave(ms)"
+                    >
+                      下车
+                    </button>
+                  </template>
                 </div>
               </div>
             </div>
             <div v-else class="muted small">
-              {{ endedCountForCar(car.id) > 0 ? "当前无在车成员（可点击上方“显示已下车”查看历史）。" : "暂无上车成员，点击右侧「+ 成员上车」添加。" }}
+              {{ endedCountForCar(car.id) > 0 ? "当前无在车成员（可点击上方“显示已下车”查看历史）。" : "暂无合组成员，点击右侧「+ 成员上车」添加。" }}
             </div>
 
             <!-- 车内联 "+ 成员上车" 表单 -->
