@@ -20,7 +20,7 @@ describe("S06 Backup Container, WebCrypto Encryption & Manifest Validation (AC-H
     const manifest = {
       format: BACKUP_FORMAT_ID,
       formatVersion: BACKUP_FORMAT_VERSION,
-      schemaVersion: 7,
+      schemaVersion: 8,
       runtimeEpoch: 1,
       snapshotAt: "2026-12-15T00:00:00Z",
       counts: { bills: 0, cars: 0, qr_assets: 0 },
@@ -42,9 +42,9 @@ describe("S06 Backup Container, WebCrypto Encryption & Manifest Validation (AC-H
     const files = unpackStoreZip(decryptedZip);
     const validated = await validateUnpackedBackup({
       files,
-      maxSupportedSchemaVersion: 7,
+      maxSupportedSchemaVersion: 8,
     });
-    expect(validated.manifest.schemaVersion).toBe(7);
+    expect(validated.manifest.schemaVersion).toBe(8);
 
     // Wrong key rejected
     await expect(
@@ -92,13 +92,13 @@ describe("S06 Backup Container, WebCrypto Encryption & Manifest Validation (AC-H
     await expect(
       validateUnpackedBackup({
         files: unpackStoreZip(zipFuture),
-        maxSupportedSchemaVersion: 7,
+        maxSupportedSchemaVersion: 8,
       }),
     ).rejects.toThrow("99");
 
     const manifestForbidden = {
       ...manifestFuture,
-      schemaVersion: 7,
+      schemaVersion: 8,
     };
     const zipForbidden = packStoreZip([
       { name: "manifest.json", bytes: encoder.encode(JSON.stringify(manifestForbidden)) },
@@ -108,7 +108,7 @@ describe("S06 Backup Container, WebCrypto Encryption & Manifest Validation (AC-H
     await expect(
       validateUnpackedBackup({
         files: unpackStoreZip(zipForbidden),
-        maxSupportedSchemaVersion: 7,
+        maxSupportedSchemaVersion: 8,
       }),
     ).rejects.toThrow("owner_auth");
   });

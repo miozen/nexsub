@@ -237,6 +237,8 @@ export function registerCarsAndMembersRoutes(app: NexSubHonoApp): void {
       disabledSeats: readOptionalInt(body, "disabledSeats") ?? 0,
       defaultAmountMinor,
       currencyCode: readRequiredString(body, "currencyCode", "currencyCode"),
+      defaultCycleUnit: readOptionalString(body, "defaultCycleUnit"),
+      defaultCycleInterval: readOptionalInt(body, "defaultCycleInterval"),
       trustModeOverride: readOptionalNullableString(
         body,
         "trustModeOverride",
@@ -285,6 +287,8 @@ export function registerCarsAndMembersRoutes(app: NexSubHonoApp): void {
       disabledSeats: readOptionalInt(body, "disabledSeats"),
       defaultAmountMinor: readOptionalInt(body, "defaultAmountMinor"),
       currencyCode: readOptionalString(body, "currencyCode"),
+      defaultCycleUnit: readOptionalString(body, "defaultCycleUnit"),
+      defaultCycleInterval: readOptionalInt(body, "defaultCycleInterval"),
       trustModeOverride: readOptionalNullableString(
         body,
         "trustModeOverride",

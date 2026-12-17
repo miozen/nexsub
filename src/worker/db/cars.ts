@@ -39,6 +39,8 @@ interface CarRow {
   disabled_seats: number;
   default_amount_minor: number;
   currency_code: string;
+  default_cycle_unit: CycleUnit;
+  default_cycle_interval: number;
   trust_mode_override: TrustModePreference | null;
   lead_days_override: number | null;
   due_offset_days_override: number | null;
@@ -148,6 +150,8 @@ export async function listCars(db: D1Database): Promise<CarItem[]> {
           },
       defaultAmountMinor: r.default_amount_minor,
       currencyCode: r.currency_code,
+      defaultCycleUnit: r.default_cycle_unit ?? "month",
+      defaultCycleInterval: Number(r.default_cycle_interval ?? 1),
       trustModeOverride: r.trust_mode_override,
       effectiveTrustMode: r.trust_mode_override ?? prefs.defaultTrustMode,
       leadDaysOverride: r.lead_days_override,
@@ -291,6 +295,8 @@ export async function createCar(params: {
   disabledSeats: number;
   defaultAmountMinor: number;
   currencyCode: string;
+  defaultCycleUnit?: string;
+  defaultCycleInterval?: number;
   trustModeOverride?: TrustModePreference | null;
   leadDaysOverride?: number | null;
   dueOffsetDaysOverride?: number | null;
@@ -336,6 +342,15 @@ export async function createCar(params: {
   }
   if (!validateMinorAmount(params.defaultAmountMinor)) {
     return { ok: false, code: "BAD_INPUT", message: "车级默认金额不合法。" };
+  }
+
+  const defaultCycleUnit = params.defaultCycleUnit ?? "month";
+  if (!isValidCycleUnit(defaultCycleUnit)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的周期单位。" };
+  }
+  const defaultCycleInterval = params.defaultCycleInterval ?? 1;
+  if (!Number.isInteger(defaultCycleInterval) || defaultCycleInterval < 1 || defaultCycleInterval > 120) {
+    return { ok: false, code: "BAD_INPUT", message: "续费间隔须为 1–120 的正整数。" };
   }
 
   const capCheck = validateCarCapacity(
@@ -393,9 +408,10 @@ export async function createCar(params: {
         `INSERT INTO cars (
            id, subscription_id, title, total_capacity, reserved_owner_seats,
            reserved_pending_seats, disabled_seats, default_amount_minor, currency_code,
+           default_cycle_unit, default_cycle_interval,
            trust_mode_override, lead_days_override, due_offset_days_override,
            notify_time_override, notes, version, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       )
       .bind(
         carId,
@@ -407,6 +423,8 @@ export async function createCar(params: {
         params.disabledSeats,
         params.defaultAmountMinor,
         currencyCode,
+        defaultCycleUnit,
+        defaultCycleInterval,
         params.trustModeOverride ?? null,
         params.leadDaysOverride ?? null,
         params.dueOffsetDaysOverride ?? null,
@@ -463,6 +481,8 @@ export async function updateCar(params: {
   disabledSeats?: number;
   defaultAmountMinor?: number;
   currencyCode?: string;
+  defaultCycleUnit?: string;
+  defaultCycleInterval?: number;
   trustModeOverride?: TrustModePreference | null;
   leadDaysOverride?: number | null;
   dueOffsetDaysOverride?: number | null;
@@ -518,6 +538,20 @@ export async function updateCar(params: {
     return { ok: false, code: "BAD_INPUT", message: "车级默认金额不合法。" };
   }
 
+  const defaultCycleUnit = params.defaultCycleUnit ?? existing.default_cycle_unit ?? "month";
+  if (!isValidCycleUnit(defaultCycleUnit)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的周期单位。" };
+  }
+  const defaultCycleInterval =
+    params.defaultCycleInterval ?? existing.default_cycle_interval ?? 1;
+  if (
+    !Number.isInteger(defaultCycleInterval) ||
+    defaultCycleInterval < 1 ||
+    defaultCycleInterval > 120
+  ) {
+    return { ok: false, code: "BAD_INPUT", message: "续费间隔须为 1–120 的正整数。" };
+  }
+
   const leadDaysOverride =
     params.leadDaysOverride !== undefined
       ? params.leadDaysOverride
@@ -569,7 +603,8 @@ export async function updateCar(params: {
           `UPDATE cars
            SET title = ?, total_capacity = ?, reserved_owner_seats = ?,
                reserved_pending_seats = ?, disabled_seats = ?, default_amount_minor = ?,
-               currency_code = ?, trust_mode_override = ?, lead_days_override = ?,
+               currency_code = ?, default_cycle_unit = ?, default_cycle_interval = ?,
+               trust_mode_override = ?, lead_days_override = ?,
                due_offset_days_override = ?, notify_time_override = ?, notes = ?,
                version = version + 1, updated_at = ?
            WHERE id = ? AND version = ?`,
@@ -582,6 +617,8 @@ export async function updateCar(params: {
           disabledSeats,
           defaultAmountMinor,
           params.currencyCode?.trim().toUpperCase() ?? existing.currency_code,
+          defaultCycleUnit,
+          defaultCycleInterval,
           params.trustModeOverride !== undefined
             ? params.trustModeOverride
             : existing.trust_mode_override,
@@ -754,23 +791,6 @@ export async function joinCarMember(params: {
     return { ok: false, code: "BAD_INPUT", message: "无效的上车计费模式。" };
   }
 
-  const cycleUnit = params.cycleUnit ?? "month";
-  if (!isValidCycleUnit(cycleUnit)) {
-    return { ok: false, code: "BAD_INPUT", message: "无效的周期单位。" };
-  }
-  const cycleInterval = params.cycleInterval ?? 1;
-  if (!Number.isInteger(cycleInterval) || cycleInterval < 1 || cycleInterval > 120) {
-    return { ok: false, code: "BAD_INPUT", message: "周期步长须为 1–120 的正整数。" };
-  }
-
-  if (params.cycleUnit !== undefined && params.priceConfirmed === false) {
-    return {
-      ok: false,
-      code: "UNPROCESSABLE_ENTITY",
-      message: "独立覆盖成员周期须确认每期价格 (priceConfirmed)。",
-    };
-  }
-
   if (
     params.priceMinorOverride !== undefined &&
     params.priceMinorOverride !== null &&
@@ -822,6 +842,25 @@ export async function joinCarMember(params: {
   if (!member) return { ok: false, code: "NOT_FOUND", message: "成员不存在。" };
   if (member.is_archived === 1) {
     return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "已归档成员不可直接上车。" };
+  }
+
+  const cycleUnit = params.cycleUnit ?? car.default_cycle_unit ?? "month";
+  if (!isValidCycleUnit(cycleUnit)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的周期单位。" };
+  }
+  const cycleInterval = params.cycleInterval ?? car.default_cycle_interval ?? 1;
+  if (!Number.isInteger(cycleInterval) || cycleInterval < 1 || cycleInterval > 120) {
+    return { ok: false, code: "BAD_INPUT", message: "续费间隔须为 1–120 的正整数。" };
+  }
+  const cycleOverridesCar =
+    cycleUnit !== (car.default_cycle_unit ?? "month") ||
+    cycleInterval !== Number(car.default_cycle_interval ?? 1);
+  if (cycleOverridesCar && params.priceConfirmed === false) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "独立覆盖成员周期须确认每期价格 (priceConfirmed)。",
+    };
   }
 
   if (

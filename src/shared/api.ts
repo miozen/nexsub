@@ -271,6 +271,8 @@ export interface CarItem {
   seats: SeatSummary;
   defaultAmountMinor: number;
   currencyCode: string;
+  defaultCycleUnit: CycleUnit;
+  defaultCycleInterval: number;
   trustModeOverride: TrustModePreference | null;
   effectiveTrustMode: TrustModePreference;
   leadDaysOverride: number | null;

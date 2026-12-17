@@ -73,6 +73,7 @@ describe("D1 migrations and installation metadata", () => {
       "0005_s04_telegram_notifications_scheduler.sql",
       "0006_s05_csv_import_batches.sql",
       "0007_s06_backup_restore.sql",
+      "0008_s07_car_default_cycle.sql",
     ]);
   });
 

@@ -551,4 +551,97 @@ describe("S02 Cars, Concurrent Seats, Join/Leave, Batches, and Global Members (A
     );
     expect(delMemResp.status).toBe(200);
   });
+
+  it("supports car-level default cycle independent of subscription cycle (monthly sub -> quarterly car)", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    const subResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Apple One Monthly",
+          businessType: "personal",
+          billingMode: "recurring",
+          amountMinor: 1995,
+          currencyCode: "USD",
+          anchorDate: "2026-12-01",
+          cycleUnit: "month",
+          cycleInterval: 1,
+        }),
+      }),
+      client.env,
+    );
+    expect(subResp.status).toBe(201);
+    const subId = ((await subResp.json()) as ApiSuccess<{ subscriptionId: string }>).data
+      .subscriptionId;
+
+    const carResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/cars", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          subscriptionId: subId,
+          title: "Apple One 季度车",
+          totalCapacity: 5,
+          reservedOwnerSeats: 0,
+          reservedPendingSeats: 0,
+          disabledSeats: 0,
+          defaultAmountMinor: 4500,
+          currencyCode: "CNY",
+          defaultCycleUnit: "quarter",
+          defaultCycleInterval: 1,
+        }),
+      }),
+      client.env,
+    );
+    expect(carResp.status).toBe(201);
+    const carId = ((await carResp.json()) as ApiSuccess<{ carId: string }>).data.carId;
+
+    const memResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/members", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ displayName: "Quarter Member", note: "" }),
+      }),
+      client.env,
+    );
+    const memberId = ((await memResp.json()) as ApiSuccess<MemberItem>).data.id;
+
+    // Joining without explicit cycleUnit/cycleInterval inherits the car's quarterly cycle
+    const joinResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          memberId,
+          startDate: "2026-12-07",
+          joinChargeMode: "next_cycle",
+          expectedCarVersion: 1,
+        }),
+      }),
+      client.env,
+    );
+    expect(joinResp.status).toBe(201);
+
+    const mshipResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/memberships?carId=${carId}`, {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const mships = ((await mshipResp.json()) as ApiSuccess<{ schedule: { cycleUnit: string; cycleInterval: number; nextStartDate: string | null } | null }[]>).data;
+    expect(mships).toHaveLength(1);
+    expect(mships[0]?.schedule?.cycleUnit).toBe("quarter");
+    expect(mships[0]?.schedule?.cycleInterval).toBe(1);
+    expect(mships[0]?.schedule?.nextStartDate).toBe("2027-03-07");
+  });
 });

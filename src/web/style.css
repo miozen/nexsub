@@ -384,6 +384,24 @@ textarea {
   gap: 0.65rem;
 }
 
+.car-card {
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  padding: 0.65rem 0.75rem;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.nested-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding-left: 0.65rem;
+  border-left: 2px solid var(--border);
+}
+
 .badge {
   display: inline-block;
   padding: 0.14rem 0.5rem;
