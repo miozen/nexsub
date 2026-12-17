@@ -17,7 +17,6 @@ import type {
 import {
   formatMinorToInputString,
   parseDisplayAmountToMinor,
-  REGION_DEFAULT_CURRENCY_MAP,
 } from "../../shared/money";
 import { ApiClientError, getReferenceData } from "../api/client";
 import {
@@ -92,6 +91,7 @@ const joinedResumeDates = reactive<Record<string, string>>({});
 const carForm = reactive({
   subscriptionId: "",
   title: "",
+  totalCapacity: 6,
   memberCapacity: 5,
   defaultAmountInput: "15",
   currencyCode: "CNY",
@@ -100,6 +100,12 @@ const carForm = reactive({
   notes: "",
 });
 const initialMembers = ref<InitialMemberDraft[]>([]);
+
+function handleCreateTotalCapacityChange(): void {
+  if (Number.isInteger(carForm.totalCapacity) && carForm.totalCapacity >= 1 && carForm.memberCapacity > carForm.totalCapacity) {
+    carForm.memberCapacity = carForm.totalCapacity;
+  }
+}
 
 function createInitialMemberDraft(): InitialMemberDraft {
   const hasExisting = members.value.some((m) => !m.isArchived);
@@ -118,7 +124,7 @@ function createInitialMemberDraft(): InitialMemberDraft {
 
 function addInitialMemberRow(): void {
   if (initialMembers.value.length >= carForm.memberCapacity) {
-    errorMessage.value = `车友席位数为 ${carForm.memberCapacity}，不能再添加更多上车成员。`;
+    errorMessage.value = `车友席位为 ${carForm.memberCapacity}，不能超过可用车友席位。`;
     return;
   }
   initialMembers.value.push(createInitialMemberDraft());
@@ -133,6 +139,7 @@ const editingCarId = ref<string | null>(null);
 const editCarForm = reactive({
   version: 1,
   title: "",
+  totalCapacity: 6,
   memberCapacity: 5,
   defaultAmountInput: "0",
   currencyCode: "CNY",
@@ -141,6 +148,16 @@ const editCarForm = reactive({
   trustModeOverride: "" as "" | "trust" | "review",
   notes: "",
 });
+
+function handleEditTotalCapacityChange(): void {
+  if (
+    Number.isInteger(editCarForm.totalCapacity) &&
+    editCarForm.totalCapacity >= 1 &&
+    editCarForm.memberCapacity > editCarForm.totalCapacity
+  ) {
+    editCarForm.memberCapacity = editCarForm.totalCapacity;
+  }
+}
 
 // 车卡内联 "+ 成员上车"
 const addingMemberCarId = ref<string | null>(null);
@@ -170,7 +187,6 @@ const editMemberForm = reactive({
 });
 
 // --- 2. 我上的车（上别人的车，复用 shared_participant，不含套餐名称）---
-const joinedCurrencyManuallyPicked = ref(false);
 const joinedForm = reactive({
   name: "",
   platformId: "",
@@ -365,19 +381,8 @@ function formatTrustModeLabel(mode: "trust" | "review"): string {
 
 function handleHostSubChange(): void {
   const matched = subscriptions.value.find((s) => s.id === carForm.subscriptionId);
-  if (matched) {
-    carForm.currencyCode = matched.currencyCode;
-    if (!carForm.title.trim()) {
-      carForm.title = `${matched.name} 合租车`;
-    }
-  }
-}
-
-function handleJoinedRegionChange(): void {
-  if (joinedCurrencyManuallyPicked.value || !joinedForm.regionCode) return;
-  const suggested = REGION_DEFAULT_CURRENCY_MAP[joinedForm.regionCode];
-  if (suggested && activeCurrencies.value.some((c) => c.code === suggested)) {
-    joinedForm.currencyCode = suggested;
+  if (matched && !carForm.title.trim()) {
+    carForm.title = `${matched.name} 合租车`;
   }
 }
 
@@ -432,17 +437,25 @@ async function resolveMemberId(
   return created.id;
 }
 
-// --- 1. 一步新建合租车 + 首批上车 ---
+// --- 1. 一步新建合租车 + 合组成员 ---
 async function handleCreateCar(): Promise<void> {
   errorMessage.value = null;
   notice.value = null;
 
-  if (!Number.isInteger(carForm.memberCapacity) || carForm.memberCapacity < 1) {
-    errorMessage.value = "车友席位数须为正整数。";
+  if (!Number.isInteger(carForm.totalCapacity) || carForm.totalCapacity < 1 || carForm.totalCapacity > 500) {
+    errorMessage.value = "总车位须为 1–500 的整数。";
+    return;
+  }
+  if (
+    !Number.isInteger(carForm.memberCapacity) ||
+    carForm.memberCapacity < 1 ||
+    carForm.memberCapacity > carForm.totalCapacity
+  ) {
+    errorMessage.value = `车友席位须为 1 至总车位（${carForm.totalCapacity}）之间的整数。`;
     return;
   }
   if (initialMembers.value.length > carForm.memberCapacity) {
-    errorMessage.value = `上车成员人数 (${initialMembers.value.length}) 不能超过车友席位数 (${carForm.memberCapacity})。`;
+    errorMessage.value = `合组成员人数 (${initialMembers.value.length}) 不能超过车友席位 (${carForm.memberCapacity})。`;
     return;
   }
 
@@ -464,12 +477,12 @@ async function handleCreateCar(): Promise<void> {
         ? row.memberId
         : row.newMemberName.trim().toLowerCase();
     if (!label) {
-      errorMessage.value = "请为每位待上车成员选择已有成员或填写新成员名称。";
+      errorMessage.value = "请为每位合组成员选择已有成员或填写新成员名称。";
       return;
     }
     const dedupKey = `${row.memberMode}:${label}`;
     if (seenKeys.has(dedupKey)) {
-      errorMessage.value = "同一批上车列表中存在重复成员，请检查。";
+      errorMessage.value = "合组成员列表中存在重复成员，请检查。";
       return;
     }
     seenKeys.add(dedupKey);
@@ -491,8 +504,8 @@ async function handleCreateCar(): Promise<void> {
     const createdCar = await createCarApi({
       subscriptionId: carForm.subscriptionId,
       title: carForm.title,
-      totalCapacity: carForm.memberCapacity,
-      reservedOwnerSeats: 0,
+      totalCapacity: carForm.totalCapacity,
+      reservedOwnerSeats: carForm.totalCapacity - carForm.memberCapacity,
       reservedPendingSeats: 0,
       disabledSeats: 0,
       defaultAmountMinor: parsedPrice.minor,
@@ -530,11 +543,16 @@ async function handleCreateCar(): Promise<void> {
 
     carForm.title = "";
     carForm.subscriptionId = "";
+    carForm.totalCapacity = 6;
+    carForm.memberCapacity = 5;
+    carForm.currencyCode = "CNY";
+    carForm.defaultCycleUnit = "month";
+    carForm.defaultCycleInterval = 1;
     carForm.notes = "";
     initialMembers.value = [];
     notice.value =
       joinedCount > 0
-        ? `合租车已创建，并成功安排 ${joinedCount} 位成员上车。`
+        ? `合租车已创建，并完成 ${joinedCount} 位合组成员登记。`
         : "合租车已创建。";
     await loadAll();
   } catch (err) {
@@ -552,9 +570,10 @@ function openEditCar(car: CarItem): void {
   editingCarId.value = car.id;
   editCarForm.version = car.version;
   editCarForm.title = car.title;
-  editCarForm.memberCapacity = Math.max(
-    1,
-    car.seats.occupiedSeats + car.seats.availableSeats,
+  editCarForm.totalCapacity = Math.max(1, car.seats.totalCapacity);
+  editCarForm.memberCapacity = Math.min(
+    editCarForm.totalCapacity,
+    Math.max(1, car.seats.externalTotalCapacity),
   );
   editCarForm.currencyCode = car.currencyCode;
   editCarForm.defaultAmountInput = formatMinorToInputString(
@@ -572,8 +591,20 @@ async function handleSaveCarEdit(): Promise<void> {
   if (!id) return;
   errorMessage.value = null;
   notice.value = null;
-  if (!Number.isInteger(editCarForm.memberCapacity) || editCarForm.memberCapacity < 1) {
-    errorMessage.value = "车友席位数须为正整数。";
+  if (
+    !Number.isInteger(editCarForm.totalCapacity) ||
+    editCarForm.totalCapacity < 1 ||
+    editCarForm.totalCapacity > 500
+  ) {
+    errorMessage.value = "总车位须为 1–500 的整数。";
+    return;
+  }
+  if (
+    !Number.isInteger(editCarForm.memberCapacity) ||
+    editCarForm.memberCapacity < 1 ||
+    editCarForm.memberCapacity > editCarForm.totalCapacity
+  ) {
+    errorMessage.value = `车友席位须为 1 至总车位（${editCarForm.totalCapacity}）之间的整数。`;
     return;
   }
   const parsedPrice = parseDisplayAmountToMinor(
@@ -590,8 +621,8 @@ async function handleSaveCarEdit(): Promise<void> {
     await updateCarApi(id, {
       expectedVersion: editCarForm.version,
       title: editCarForm.title,
-      totalCapacity: editCarForm.memberCapacity,
-      reservedOwnerSeats: 0,
+      totalCapacity: editCarForm.totalCapacity,
+      reservedOwnerSeats: editCarForm.totalCapacity - editCarForm.memberCapacity,
       reservedPendingSeats: 0,
       disabledSeats: 0,
       defaultAmountMinor: parsedPrice.minor,
@@ -902,8 +933,8 @@ async function handleCreateJoinedShare(): Promise<void> {
     joinedForm.name = "";
     joinedForm.accountIdentifier = "";
     joinedForm.amountInput = "";
+    joinedForm.currencyCode = "CNY";
     joinedForm.notes = "";
-    joinedCurrencyManuallyPicked.value = false;
     notice.value = "已登记我上的车。";
     await loadAll();
   } catch (err) {
@@ -1213,15 +1244,29 @@ onMounted(() => {
           </div>
 
           <div class="form-section">
-            <h3 class="form-section-title">席位与车友收款规则</h3>
+            <h3 class="form-section-title">席位与收款规则</h3>
             <div class="form-grid">
               <label class="field">
-                <span>车友席位数</span>
+                <span>总车位</span>
+                <input
+                  v-model.number="carForm.totalCapacity"
+                  type="number"
+                  min="1"
+                  max="500"
+                  required
+                  :disabled="props.maintenanceMode"
+                  @input="handleCreateTotalCapacityChange"
+                />
+              </label>
+              <label class="field">
+                <span>
+                  车友席位（自留 {{ Math.max(0, carForm.totalCapacity - carForm.memberCapacity) }} 位）
+                </span>
                 <input
                   v-model.number="carForm.memberCapacity"
                   type="number"
                   min="1"
-                  max="500"
+                  :max="carForm.totalCapacity"
                   required
                   :disabled="props.maintenanceMode"
                 />
@@ -1274,7 +1319,7 @@ onMounted(() => {
 
           <div class="form-section">
             <div class="row-between">
-              <h3 class="form-section-title">首批上车成员（可选，共 {{ initialMembers.length }} 位）</h3>
+              <h3 class="form-section-title">合组成员（可选，共 {{ initialMembers.length }} 位）</h3>
               <button
                 class="button button-small button-ghost"
                 type="button"
@@ -1285,7 +1330,7 @@ onMounted(() => {
               </button>
             </div>
             <div v-if="initialMembers.length === 0" class="muted small">
-              可在此直接添加首批上车成员，也可建车后再从车卡内随时添加。
+              可在建车时一并登记合组成员，也可创建后在车卡内随时添加。
             </div>
             <div
               v-for="(row, idx) in initialMembers"
@@ -1293,7 +1338,7 @@ onMounted(() => {
               class="car-card"
             >
               <div class="row-between">
-                <strong class="small">车友 #{{ idx + 1 }}</strong>
+                <strong class="small">成员 #{{ idx + 1 }}</strong>
                 <button
                   class="floating-toast-close"
                   type="button"
@@ -1395,7 +1440,7 @@ onMounted(() => {
                 saving
                   ? "创建中..."
                   : initialMembers.length > 0
-                    ? `创建合租车并上车 (${initialMembers.length})`
+                    ? `创建合租车并登记成员 (${initialMembers.length})`
                     : "创建合租车"
               }}
             </button>
@@ -1443,7 +1488,8 @@ onMounted(() => {
                     )
                   }}
                   · 收款周期：每 {{ car.defaultCycleInterval }} {{ formatCycleUnit(car.defaultCycleUnit) }}
-                  · 席位：已上车 {{ car.seats.occupiedSeats }} / {{ car.seats.occupiedSeats + car.seats.availableSeats }}（空闲 {{ car.seats.availableSeats }}）
+                  · 总车位：{{ car.seats.totalCapacity }}
+                  · 车友席位：{{ car.seats.occupiedSeats }} / {{ car.seats.externalTotalCapacity }}（空闲 {{ car.seats.availableSeats }}）
                   <template v-if="car.notes"> · 备注：{{ car.notes }}</template>
                 </div>
               </div>
@@ -1677,15 +1723,29 @@ onMounted(() => {
                 </div>
               </div>
               <div class="form-section">
-                <h4 class="form-section-title">席位与车友收款规则</h4>
+                <h4 class="form-section-title">席位与收款规则</h4>
                 <div class="form-grid">
                   <label class="field">
-                    <span>车友席位数</span>
+                    <span>总车位</span>
+                    <input
+                      v-model.number="editCarForm.totalCapacity"
+                      type="number"
+                      min="1"
+                      max="500"
+                      required
+                      :disabled="props.maintenanceMode"
+                      @input="handleEditTotalCapacityChange"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>
+                      车友席位（自留 {{ Math.max(0, editCarForm.totalCapacity - editCarForm.memberCapacity) }} 位）
+                    </span>
                     <input
                       v-model.number="editCarForm.memberCapacity"
                       type="number"
                       min="1"
-                      max="500"
+                      :max="editCarForm.totalCapacity"
                       required
                       :disabled="props.maintenanceMode"
                     />
@@ -1954,7 +2014,6 @@ onMounted(() => {
                 <select
                   v-model="joinedForm.regionCode"
                   :disabled="props.maintenanceMode"
-                  @change="handleJoinedRegionChange"
                 >
                   <option value="">未指定</option>
                   <option
@@ -2005,7 +2064,6 @@ onMounted(() => {
                 <select
                   v-model="joinedForm.currencyCode"
                   :disabled="props.maintenanceMode"
-                  @change="joinedCurrencyManuallyPicked = true"
                 >
                   <option
                     v-for="c in activeCurrencies"
