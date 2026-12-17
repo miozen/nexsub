@@ -504,5 +504,51 @@ describe("S02 Cars, Concurrent Seats, Join/Leave, Batches, and Global Members (A
     const updated = subs.find((s) => s.id === subId);
     expect(updated?.businessType).toBe("shared_host");
     expect(updated?.carId).toBeTruthy();
+
+    // Deleting unused car restores linked subscription businessType back to personal
+    const carId = ((await carResp.json()) as ApiSuccess<{ carId: string }>).data.carId;
+    const delCarResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${carId}`, {
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ expectedVersion: 1 }),
+      }),
+      client.env,
+    );
+    expect(delCarResp.status).toBe(200);
+
+    const subsAfterDel = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const subRestored = ((await subsAfterDel.json()) as ApiSuccess<{ id: string; businessType: string; carId: string | null }[]>).data.find(
+      (s) => s.id === subId,
+    );
+    expect(subRestored?.businessType).toBe("personal");
+    expect(subRestored?.carId).toBeNull();
+
+    // Empty member can be deleted cleanly
+    const memResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/members", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ displayName: "Temp Member", note: "test" }),
+      }),
+      client.env,
+    );
+    expect(memResp.status).toBe(201);
+    const mem = ((await memResp.json()) as ApiSuccess<MemberItem>).data;
+
+    const delMemResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/members/${mem.id}`, {
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ expectedVersion: mem.version }),
+      }),
+      client.env,
+    );
+    expect(delMemResp.status).toBe(200);
   });
 });

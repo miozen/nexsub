@@ -618,6 +618,103 @@ export async function updateCar(params: {
 }
 
 /**
+ * Permanently delete a car only when it has no memberships, bill batches, or bills.
+ */
+export async function deleteCar(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; code: "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const car = await params.db
+    .prepare(`SELECT id, subscription_id, title, version FROM cars WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; subscription_id: string; title: string; version: number }>();
+
+  if (!car) return { ok: false, code: "NOT_FOUND", message: "合租车不存在。" };
+  if (car.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "合租车版本冲突，请刷新重试。" };
+  }
+
+  const [mshipCount, batchCount, billCount] = await Promise.all([
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM memberships WHERE car_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM bill_batches WHERE car_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM bills WHERE car_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+  ]);
+
+  if ((mshipCount?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "该合租车已有成员上下车记录，不可直接删除。",
+    };
+  }
+  if ((batchCount?.cnt ?? 0) > 0 || (billCount?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "该合租车已有历史账单记录，不可直接删除。",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  try {
+    await params.db.batch([
+      params.db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE WHEN (SELECT version FROM cars WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+        )
+        .bind(guardId, params.id, params.expectedVersion),
+      params.db
+        .prepare(`DELETE FROM car_notification_configs WHERE car_id = ?`)
+        .bind(params.id),
+      params.db
+        .prepare(`DELETE FROM cars WHERE id = ? AND version = ?`)
+        .bind(params.id, params.expectedVersion),
+      params.db
+        .prepare(
+          `UPDATE subscriptions
+           SET business_type = 'personal', version = version + 1, updated_at = ?
+           WHERE id = ? AND business_type = 'shared_host'`,
+        )
+        .bind(nowIso, car.subscription_id),
+      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "car.delete",
+        entityType: "car",
+        entityId: params.id,
+        summary: `删除合租车：${car.title}`,
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("check") || msg.includes("constraint")) {
+      return { ok: false, code: "CONFLICT", message: "合租车版本冲突，请刷新重试。" };
+    }
+    throw err;
+  }
+
+  return { ok: true };
+}
+
+/**
  * Join a member onto a car with atomic D1 seat capacity guard (_d1_guards),
  * real platform account note, inheritance/override, and join charge modes (AC-M02 / D35 / D265).
  */

@@ -178,6 +178,30 @@ export function toggleArchiveMemberApi(
   );
 }
 
+export function updateMemberApi(
+  id: string,
+  payload: {
+    expectedVersion: number;
+    displayName?: string;
+    note?: string;
+  },
+): Promise<{ updated: boolean }> {
+  return requestJson<{ updated: boolean }>(
+    `/api/v1/members/${encodeURIComponent(id)}`,
+    { method: "PATCH", body: payload },
+  );
+}
+
+export function deleteMemberApi(
+  id: string,
+  expectedVersion: number,
+): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>(
+    `/api/v1/members/${encodeURIComponent(id)}`,
+    { method: "DELETE", body: { expectedVersion } },
+  );
+}
+
 export function bindTgToMemberApi(
   memberId: string,
   payload: { tgUserId: string; tgDisplayName?: string },
@@ -210,11 +234,43 @@ export function createCarApi(payload: {
   disabledSeats: number;
   defaultAmountMinor: number;
   currencyCode: string;
+  notes?: string;
 }): Promise<{ carId: string }> {
   return requestJson<{ carId: string }>("/api/v1/cars", {
     method: "POST",
     body: payload,
   });
+}
+
+export function updateCarApi(
+  id: string,
+  payload: {
+    expectedVersion: number;
+    title?: string;
+    totalCapacity?: number;
+    reservedOwnerSeats?: number;
+    reservedPendingSeats?: number;
+    disabledSeats?: number;
+    defaultAmountMinor?: number;
+    currencyCode?: string;
+    trustModeOverride?: "trust" | "review" | null;
+    notes?: string;
+  },
+): Promise<{ updated: boolean }> {
+  return requestJson<{ updated: boolean }>(
+    `/api/v1/cars/${encodeURIComponent(id)}`,
+    { method: "PATCH", body: payload },
+  );
+}
+
+export function deleteCarApi(
+  id: string,
+  expectedVersion: number,
+): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>(
+    `/api/v1/cars/${encodeURIComponent(id)}`,
+    { method: "DELETE", body: { expectedVersion } },
+  );
 }
 
 export function listMembershipsApi(carId?: string): Promise<MembershipItem[]> {

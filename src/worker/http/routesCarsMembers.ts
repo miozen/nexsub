@@ -2,6 +2,7 @@ import type { TrustModePreference } from "../../shared/api";
 import {
   confirmMembershipPlatformRemoval,
   createCar,
+  deleteCar,
   joinCarMember,
   leaveCarMember,
   listCars,
@@ -11,6 +12,7 @@ import {
 import {
   bindTgIdentityToMember,
   createMember,
+  deleteMember,
   listMembers,
   listUnboundTgIdentities,
   registerTgIdentity,
@@ -102,6 +104,42 @@ export function registerCarsAndMembersRoutes(app: NexSubHonoApp): void {
       );
     }
     return c.json(successEnvelope({ updated: true }, c.get("requestId")), 200);
+  });
+
+  app.delete("/api/v1/members/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    let expectedVersion: number | undefined;
+    try {
+      const body = await parseJsonObject(c);
+      expectedVersion = readOptionalInt(body, "expectedVersion");
+    } catch {
+      expectedVersion = undefined;
+    }
+    if (expectedVersion === undefined) {
+      const q = c.req.query("expectedVersion");
+      if (q && /^\d+$/.test(q)) {
+        expectedVersion = Number.parseInt(q, 10);
+      }
+    }
+    if (expectedVersion === undefined) {
+      throw new AppHttpError(400, "BAD_INPUT", "缺少版本号 expectedVersion。");
+    }
+
+    const result = await deleteMember({
+      db,
+      id: c.req.param("id"),
+      expectedVersion,
+      requestId: c.get("requestId"),
+    });
+    if (!result.ok) {
+      throw new AppHttpError(
+        mapFailureCodeToStatus(result.code),
+        result.code,
+        result.message,
+      );
+    }
+    return c.json(successEnvelope({ deleted: true }, c.get("requestId")), 200);
   });
 
   app.get("/api/v1/tg-identities/unbound", async (c) => {
@@ -270,6 +308,42 @@ export function registerCarsAndMembersRoutes(app: NexSubHonoApp): void {
     }
 
     return c.json(successEnvelope({ updated: true }, c.get("requestId")), 200);
+  });
+
+  app.delete("/api/v1/cars/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    let expectedVersion: number | undefined;
+    try {
+      const body = await parseJsonObject(c);
+      expectedVersion = readOptionalInt(body, "expectedVersion");
+    } catch {
+      expectedVersion = undefined;
+    }
+    if (expectedVersion === undefined) {
+      const q = c.req.query("expectedVersion");
+      if (q && /^\d+$/.test(q)) {
+        expectedVersion = Number.parseInt(q, 10);
+      }
+    }
+    if (expectedVersion === undefined) {
+      throw new AppHttpError(400, "BAD_INPUT", "缺少版本号 expectedVersion。");
+    }
+
+    const result = await deleteCar({
+      db,
+      id: c.req.param("id"),
+      expectedVersion,
+      requestId: c.get("requestId"),
+    });
+    if (!result.ok) {
+      throw new AppHttpError(
+        mapFailureCodeToStatus(result.code),
+        result.code,
+        result.message,
+      );
+    }
+    return c.json(successEnvelope({ deleted: true }, c.get("requestId")), 200);
   });
 
   app.get("/api/v1/memberships", async (c) => {

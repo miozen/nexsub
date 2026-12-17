@@ -458,3 +458,82 @@ export async function unbindTgIdentity(params: {
   ]);
   return { ok: true };
 }
+
+/**
+ * Permanently delete a member only when they have no memberships or payment claims.
+ */
+export async function deleteMember(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; code: "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const member = await params.db
+    .prepare(`SELECT id, display_name, version FROM members WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; display_name: string; version: number }>();
+
+  if (!member) return { ok: false, code: "NOT_FOUND", message: "成员不存在。" };
+  if (member.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "成员版本冲突，请刷新重试。" };
+  }
+
+  const [mshipCount, claimCount] = await Promise.all([
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM memberships WHERE member_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM payment_claims WHERE member_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+  ]);
+
+  if ((mshipCount?.cnt ?? 0) > 0 || (claimCount?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "该成员已有上车或付款记录，为保护历史账务不可删除，请改用「归档」。",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  try {
+    await params.db.batch([
+      params.db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE WHEN (SELECT version FROM members WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+        )
+        .bind(guardId, params.id, params.expectedVersion),
+      params.db
+        .prepare(`UPDATE tg_identities SET member_id = NULL, updated_at = ? WHERE member_id = ?`)
+        .bind(nowIso, params.id),
+      params.db
+        .prepare(`DELETE FROM members WHERE id = ? AND version = ?`)
+        .bind(params.id, params.expectedVersion),
+      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "member.delete",
+        entityType: "member",
+        entityId: params.id,
+        summary: `删除成员：${member.display_name}`,
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("check") || msg.includes("constraint")) {
+      return { ok: false, code: "CONFLICT", message: "成员版本冲突，请刷新重试。" };
+    }
+    throw err;
+  }
+
+  return { ok: true };
+}

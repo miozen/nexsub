@@ -190,7 +190,7 @@ onMounted(() => {
               :class="{ active: activePage === 'cars' }"
               @click="activePage = 'cars'"
             >
-              合租与成员
+              合租
             </button>
             <button
               type="button"

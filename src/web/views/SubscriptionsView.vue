@@ -97,14 +97,18 @@ const editCurrencyOptions = computed<CurrencyItem[]>(() => {
   return matched ? [...active, matched] : active;
 });
 
+const ownedSubscriptions = computed(() =>
+  subscriptions.value.filter((s) => s.businessType !== "shared_participant"),
+);
+
 const archivedCount = computed(
-  () => subscriptions.value.filter((s) => s.status === "archived").length,
+  () => ownedSubscriptions.value.filter((s) => s.status === "archived").length,
 );
 
 const visibleSubscriptions = computed(() =>
   showArchived.value
-    ? subscriptions.value
-    : subscriptions.value.filter((s) => s.status !== "archived"),
+    ? ownedSubscriptions.value
+    : ownedSubscriptions.value.filter((s) => s.status !== "archived"),
 );
 
 const editingSub = computed(
