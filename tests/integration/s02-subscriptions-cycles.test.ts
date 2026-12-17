@@ -580,5 +580,64 @@ describe("S02 Subscriptions, Billing Modes, Cycles, Pause/Resume, and Overdue (A
     expect(sub2.schedule?.nextStartDate).toBe(
       computeOccurrenceStart(pastAnchor, "month", 1, 1),
     );
+
+    // Archive and then unarchive (restore) subscription safely
+    const archiveResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${subId}/archive`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ expectedVersion: sub2.version }),
+      }),
+      client.env,
+    );
+    expect(archiveResp.status).toBe(200);
+
+    const listArchived = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const archivedItem = ((await listArchived.json()) as ApiSuccess<SubscriptionItem[]>).data.find(
+      (s) => s.id === subId,
+    )!;
+    expect(archivedItem.status).toBe("archived");
+    expect(archivedItem.schedule?.status).toBe("ended");
+
+    const unarchiveResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${subId}/unarchive`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ expectedVersion: archivedItem.version }),
+      }),
+      client.env,
+    );
+    expect(unarchiveResp.status).toBe(200);
+
+    const listRestored = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const restoredItem = ((await listRestored.json()) as ApiSuccess<SubscriptionItem[]>).data.find(
+      (s) => s.id === subId,
+    )!;
+    expect(restoredItem.status).toBe("active");
+    expect(restoredItem.schedule?.status).toBe("active");
+    expect(restoredItem.schedule?.nextStartDate).toBe(
+      computeOccurrenceStart(pastAnchor, "month", 1, 1),
+    );
+
+    // Unarchiving an active subscription must be rejected with 422
+    const unarchiveActive = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${subId}/unarchive`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ expectedVersion: restoredItem.version }),
+      }),
+      client.env,
+    );
+    expect(unarchiveActive.status).toBe(422);
   });
 });

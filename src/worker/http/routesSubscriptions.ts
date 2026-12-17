@@ -12,6 +12,7 @@ import {
   pauseSubscription,
   resumeSubscription,
   reviseSubscriptionSchedule,
+  unarchiveSubscription,
   updateSubscription,
 } from "../db/subscriptions";
 import { AppHttpError, successEnvelope } from "./errors";
@@ -278,6 +279,31 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
       );
     }
     return c.json(successEnvelope({ archived: true }, c.get("requestId")), 200);
+  });
+
+  app.post("/api/v1/subscriptions/:id/unarchive", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const body = await parseJsonObject(c);
+    const expectedVersion = readOptionalInt(body, "expectedVersion");
+    if (expectedVersion === undefined) {
+      throw new AppHttpError(400, "BAD_INPUT", "缺少版本号 expectedVersion。");
+    }
+
+    const result = await unarchiveSubscription({
+      db,
+      id: c.req.param("id"),
+      expectedVersion,
+      requestId: c.get("requestId"),
+    });
+    if (!result.ok) {
+      throw new AppHttpError(
+        mapFailureCodeToStatus(result.code),
+        result.code,
+        result.message,
+      );
+    }
+    return c.json(successEnvelope({ unarchived: true }, c.get("requestId")), 200);
   });
 
   app.delete("/api/v1/subscriptions/:id", async (c) => {

@@ -1084,6 +1084,141 @@ export async function archiveSubscription(params: {
 }
 
 /**
+ * Restore an archived subscription back to active without generating a flood of past bills.
+ */
+export async function unarchiveSubscription(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; code: "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const sub = await params.db
+    .prepare(
+      `SELECT id, status, version, name, billing_mode FROM subscriptions WHERE id = ? LIMIT 1`,
+    )
+    .bind(params.id)
+    .first<{
+      id: string;
+      status: SubscriptionStatus;
+      version: number;
+      name: string;
+      billing_mode: BillingMode;
+    }>();
+
+  if (!sub) return { ok: false, code: "NOT_FOUND", message: "订阅不存在。" };
+  if (sub.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
+  }
+  if (sub.status !== "archived") {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "仅已归档的订阅可恢复。" };
+  }
+
+  const sched = await params.db
+    .prepare(
+      `SELECT id, anchor_date, cycle_unit, cycle_interval, next_index,
+              last_issued_start_date, timezone_snapshot
+       FROM cycle_schedules
+       WHERE subject_type = 'subscription' AND subject_id = ?
+       LIMIT 1`,
+    )
+    .bind(params.id)
+    .first<{
+      id: string;
+      anchor_date: string;
+      cycle_unit: CycleUnit;
+      cycle_interval: number;
+      next_index: number;
+      last_issued_start_date: string | null;
+      timezone_snapshot: string;
+    }>();
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  const statements: D1PreparedStatement[] = [
+    params.db
+      .prepare(
+        `INSERT INTO _d1_guards (id, must_be_one)
+         SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+      )
+      .bind(guardId, params.id, params.expectedVersion),
+    params.db
+      .prepare(
+        `UPDATE subscriptions SET status = 'active', version = version + 1, updated_at = ? WHERE id = ? AND version = ?`,
+      )
+      .bind(nowIso, params.id, params.expectedVersion),
+  ];
+
+  if (sched) {
+    if (sub.billing_mode === "recurring") {
+      const localToday = getLocalDateInTimezone(sched.timezone_snapshot);
+      let nextIdx = computeInitialScheduleIndex({
+        anchorDate: sched.anchor_date,
+        unit: sched.cycle_unit,
+        interval: sched.cycle_interval,
+        referenceToday: localToday,
+        advancePastPeriods: true,
+      }).nextIndex;
+      if (nextIdx < sched.next_index) {
+        nextIdx = sched.next_index;
+      }
+      if (sched.last_issued_start_date) {
+        while (
+          computeOccurrenceStart(
+            sched.anchor_date,
+            sched.cycle_unit,
+            sched.cycle_interval,
+            nextIdx,
+          ) <= sched.last_issued_start_date
+        ) {
+          nextIdx += 1;
+        }
+      }
+      statements.push(
+        params.db
+          .prepare(
+            `UPDATE cycle_schedules
+             SET status = 'active', next_index = ?, version = version + 1, updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(nextIdx, nowIso, sched.id),
+      );
+    } else {
+      const keepEnded =
+        (sub.billing_mode === "one_time" || sub.billing_mode === "lifetime") &&
+        sched.last_issued_start_date !== null;
+      statements.push(
+        params.db
+          .prepare(
+            `UPDATE cycle_schedules
+             SET status = ?, version = version + 1, updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(keepEnded ? "ended" : "active", nowIso, sched.id),
+      );
+    }
+  }
+
+  statements.push(
+    params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "subscription.unarchive",
+      entityType: "subscription",
+      entityId: params.id,
+      summary: `恢复已归档订阅：${sub.name}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  );
+
+  await params.db.batch(statements);
+  return { ok: true };
+}
+
+/**
  * Permanently delete a subscription only when it has no linked car or bills.
  */
 export async function deleteSubscription(params: {

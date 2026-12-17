@@ -25,6 +25,7 @@ import {
   pauseSubscriptionApi,
   resumeSubscriptionApi,
   reviseSubscriptionScheduleApi,
+  unarchiveSubscriptionApi,
   updateSubscriptionApi,
 } from "../api/s02";
 import FloatingNotice from "../components/FloatingNotice.vue";
@@ -478,10 +479,25 @@ async function handleArchive(sub: SubscriptionItem): Promise<void> {
     if (editingSubId.value === sub.id) {
       editingSubId.value = null;
     }
-    notice.value = `已归档「${sub.name}」。`;
+    notice.value = `已归档「${sub.name}」（可在“显示已归档”中恢复）。`;
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "归档失败。";
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function handleUnarchive(sub: SubscriptionItem): Promise<void> {
+  saving.value = true;
+  errorMessage.value = null;
+  notice.value = null;
+  try {
+    await unarchiveSubscriptionApi(sub.id, sub.version);
+    notice.value = `已恢复订阅「${sub.name}」。`;
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "恢复失败。";
   } finally {
     saving.value = false;
   }
@@ -777,6 +793,15 @@ onMounted(() => {
                 @click="handleArchive(sub)"
               >
                 归档
+              </button>
+              <button
+                v-else
+                class="button button-small"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleUnarchive(sub)"
+              >
+                恢复
               </button>
               <button
                 class="button button-small button-danger"

@@ -72,6 +72,16 @@ export function archiveSubscriptionApi(
   );
 }
 
+export function unarchiveSubscriptionApi(
+  id: string,
+  expectedVersion: number,
+): Promise<{ unarchived: boolean }> {
+  return requestJson<{ unarchived: boolean }>(
+    `/api/v1/subscriptions/${encodeURIComponent(id)}/unarchive`,
+    { method: "POST", body: { expectedVersion } },
+  );
+}
+
 export function manualAdvanceIssueApi(
   id: string,
 ): Promise<{ issuedStartDate: string }> {
