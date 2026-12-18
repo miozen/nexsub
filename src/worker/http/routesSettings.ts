@@ -12,6 +12,7 @@ import {
   createCurrency,
   createPlatform,
   createRegion,
+  deleteCurrency,
   deleteExchangeRate,
   updateCategory,
   updateCurrency,
@@ -264,6 +265,20 @@ export function registerSettingsAndOpsRoutes(app: NexSubHonoApp): void {
         symbol: readOptionalString(body, "symbol"),
         sortOrder: readOptionalInt(body, "sortOrder"),
         isActive: readOptionalBoolean(body, "isActive"),
+        requestId: c.get("requestId"),
+      }),
+    );
+    const bundle = await readReferenceDataBundle(db);
+    return c.json(successEnvelope(bundle, c.get("requestId")), 200);
+  });
+
+  app.delete("/api/v1/reference-data/currencies/:code", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    unwrapMutation(
+      await deleteCurrency({
+        db,
+        code: c.req.param("code"),
         requestId: c.get("requestId"),
       }),
     );

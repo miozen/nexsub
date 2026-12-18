@@ -12,7 +12,7 @@ import {
   formatMinorToInputString,
   parseDisplayAmountToMinor,
 } from "../../shared/money";
-import { ApiClientError, getReferenceData } from "../api/client";
+import { ApiClientError, getReferenceData, getSettings } from "../api/client";
 import { formatMinorMoney } from "../api/s02";
 import {
   calibrateAccountApi,
@@ -41,6 +41,7 @@ const notice = ref<string | null>(null);
 
 const accounts = ref<PaymentAccountItem[]>([]);
 const currencies = ref<CurrencyItem[]>([]);
+const baseCurrency = ref("CNY");
 const globalLedger = ref<AccountLedgerItem[]>([]);
 const qrAssets = ref<QrAssetItem[]>([]);
 
@@ -184,25 +185,28 @@ const rechargeCostPreview = computed<string | null>(() => {
   const costText = rechargeForm.costCnyInput.trim();
   if (!faceText || !costText) return null;
 
+  const baseCode = baseCurrency.value;
+  const baseSym = currencies.value.find((c) => c.code === baseCode)?.symbol ?? baseCode;
+
   const faceParsed = parseDisplayAmountToMinor(
     faceText,
     getMinorUnits(acct.currencyCode),
   );
-  const costParsed = parseDisplayAmountToMinor(costText, getMinorUnits("CNY"));
+  const costParsed = parseDisplayAmountToMinor(costText, getMinorUnits(baseCode));
   if (!faceParsed.ok || faceParsed.minor <= 0 || !costParsed.ok || costParsed.minor <= 0) {
     return null;
   }
 
   const faceMajor = faceParsed.minor / 10 ** getMinorUnits(acct.currencyCode);
-  const costMajor = costParsed.minor / 10 ** getMinorUnits("CNY");
+  const costMajor = costParsed.minor / 10 ** getMinorUnits(baseCode);
   if (faceMajor <= 0 || costMajor <= 0) return null;
 
   const perOne = costMajor / faceMajor;
-  if (acct.currencyCode === "CNY") {
-    return `实付折合：1 CNY ≈ ¥${perOne.toFixed(4)} CNY（约 ${(perOne * 100).toFixed(1)} 折）`;
+  if (acct.currencyCode === baseCode) {
+    return `实付折合：1 ${baseCode} ≈ ${baseSym}${perOne.toFixed(4)} ${baseCode}（约 ${(perOne * 100).toFixed(1)} 折）`;
   }
   const per100 = perOne * 100;
-  return `成本换算参考：1 ${acct.currencyCode} ≈ ¥${perOne.toFixed(4)} CNY · 100 ${acct.currencyCode} ≈ ¥${per100.toFixed(2)} CNY`;
+  return `成本换算参考：1 ${acct.currencyCode} ≈ ${baseSym}${perOne.toFixed(4)} ${baseCode} · 100 ${acct.currencyCode} ≈ ${baseSym}${per100.toFixed(2)} ${baseCode}`;
 });
 
 function closeAllModals(): void {
@@ -255,13 +259,15 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   errorMessage.value = null;
   try {
-    const [refBundle, accountRows, qrRows, ledgerRows] = await Promise.all([
+    const [refBundle, accountRows, qrRows, ledgerRows, prefs] = await Promise.all([
       getReferenceData(),
       listAccountsApi(),
       listQrAssetsApi(),
       listLedgerApi(ledgerFilterAccountId.value || undefined),
+      getSettings(),
     ]);
     currencies.value = refBundle.currencies;
+    baseCurrency.value = prefs.baseCurrency || "CNY";
     accounts.value = accountRows;
     qrAssets.value = qrRows;
     globalLedger.value = ledgerRows;
@@ -459,17 +465,18 @@ async function handleRechargeSubmit(): Promise<void> {
   let purchaseCostCurrencyCode: string | null = null;
   const costText = rechargeForm.costCnyInput.trim();
   if (costText) {
-    const costParsed = parseDisplayAmountToMinor(costText, getMinorUnits("CNY"));
+    const baseCode = baseCurrency.value;
+    const costParsed = parseDisplayAmountToMinor(costText, getMinorUnits(baseCode));
     if (!costParsed.ok) {
-      errorMessage.value = `实付人民币格式错误：${costParsed.message}`;
+      errorMessage.value = `实付${baseCode}金额格式错误：${costParsed.message}`;
       return;
     }
     if (costParsed.minor <= 0) {
-      errorMessage.value = "实付人民币必须大于 0，不记录请留空。";
+      errorMessage.value = `实付${baseCode}金额必须大于 0，不记录请留空。`;
       return;
     }
     purchaseCostMinor = costParsed.minor;
-    purchaseCostCurrencyCode = "CNY";
+    purchaseCostCurrencyCode = baseCode;
   }
 
   saving.value = true;
@@ -970,7 +977,7 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
               </select>
             </label>
             <label class="field">
-              <span>账户币种</span>
+              <span>账户币种（可在「系统设置 → 基础资料」增减）</span>
               <select v-model="accountForm.currencyCode" :disabled="props.maintenanceMode">
                 <option v-for="c in activeCurrencies" :key="c.code" :value="c.code">
                   {{ c.symbol }} {{ c.code }} · {{ c.name }}
@@ -1123,10 +1130,10 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
             />
           </label>
           <label class="field">
-            <span>实付人民币（选填，CNY）</span>
+            <span>实付本位币（选填，{{ baseCurrency }}）</span>
             <input
               v-model="rechargeForm.costCnyInput"
-              placeholder="例如购入 500 印度卢比礼品卡花了 42.5 元"
+              placeholder="例如购入 500 印度卢比礼品卡实际花费 42.5"
               :disabled="props.maintenanceMode"
             />
           </label>

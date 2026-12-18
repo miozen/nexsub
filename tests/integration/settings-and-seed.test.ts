@@ -376,4 +376,68 @@ describe("Settings, Reference Data Seed, Exchange Rates, and Maintenance Gate (A
     );
     expect(okPatch.status).toBe(200);
   });
+
+  it("supports currency create, edit, and safe delete (blocking base/referenced currencies)", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await setupAuthenticatedClient(app);
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    // Cannot delete active baseCurrency (CNY)
+    const delBase = await app.fetch(
+      new Request("https://nexsub.local/api/v1/reference-data/currencies/CNY", {
+        method: "DELETE",
+        headers,
+      }),
+      client.env,
+    );
+    expect(delBase.status).toBe(422);
+
+    // Create KRW, edit its name/symbol/sortOrder, then delete cleanly
+    const createResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/reference-data/currencies", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          code: "KRW",
+          name: "韩国圆",
+          symbol: "₩",
+          minorUnits: 0,
+          sortOrder: 150,
+        }),
+      }),
+      client.env,
+    );
+    expect(createResp.status).toBe(201);
+
+    const patchResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/reference-data/currencies/KRW", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ name: "韩元", sortOrder: 145 }),
+      }),
+      client.env,
+    );
+    expect(patchResp.status).toBe(200);
+    const afterPatch = ((await patchResp.json()) as ApiSuccess<ReferenceDataBundle>).data;
+    const krw = afterPatch.currencies.find((c) => c.code === "KRW");
+    expect(krw?.name).toBe("韩元");
+    expect(krw?.sortOrder).toBe(145);
+
+    // Delete clean KRW succeeds
+    const delClean = await app.fetch(
+      new Request("https://nexsub.local/api/v1/reference-data/currencies/KRW", {
+        method: "DELETE",
+        headers,
+      }),
+      client.env,
+    );
+    expect(delClean.status).toBe(200);
+    const afterDel = ((await delClean.json()) as ApiSuccess<ReferenceDataBundle>).data;
+    expect(afterDel.currencies.some((c) => c.code === "KRW")).toBe(false);
+  });
 });

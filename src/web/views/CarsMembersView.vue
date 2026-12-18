@@ -83,6 +83,8 @@ const showEndedMemberships = ref(false);
 const showDirectory = ref(false);
 const showArchivedMembers = ref(false);
 const showArchivedJoined = ref(false);
+const showCreateCarModal = ref(false);
+const showCreateJoinedModal = ref(false);
 
 const todayStr = new Date().toISOString().slice(0, 10);
 const leaveDates = reactive<Record<string, string>>({});
@@ -641,6 +643,7 @@ async function handleCreateCar(): Promise<void> {
     carForm.defaultAnchorDate = todayStr;
     carForm.notes = "";
     initialMembers.value = [];
+    showCreateCarModal.value = false;
     notice.value =
       joinedCount > 0
         ? `合租车已创建，并完成 ${joinedCount} 位合组成员登记。`
@@ -1016,6 +1019,7 @@ async function handleCreateJoinedShare(): Promise<void> {
     joinedForm.currencyCode = "CNY";
     joinedForm.defaultAccountId = "";
     joinedForm.notes = "";
+    showCreateJoinedModal.value = false;
     notice.value = "已登记我上的车。";
     await loadAll();
   } catch (err) {
@@ -1231,8 +1235,22 @@ async function handleDeleteJoined(sub: SubscriptionItem): Promise<void> {
   }
 }
 
+function openCreateCarModal(): void {
+  errorMessage.value = null;
+  notice.value = null;
+  showCreateCarModal.value = true;
+}
+
+function openCreateJoinedModal(): void {
+  errorMessage.value = null;
+  notice.value = null;
+  showCreateJoinedModal.value = true;
+}
+
 function handleEscKey(e: KeyboardEvent): void {
   if (e.key !== "Escape") return;
+  if (showCreateCarModal.value) showCreateCarModal.value = false;
+  if (showCreateJoinedModal.value) showCreateJoinedModal.value = false;
   if (addingMemberCarId.value) addingMemberCarId.value = null;
   if (editingCarId.value) editingCarId.value = null;
   if (editingMemberId.value) editingMemberId.value = null;
@@ -1278,269 +1296,21 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- ================= 页签 1：我开的车（车主发车 + 一步上车） ================= -->
+    <!-- ================= 页签 1：我开的车（列表优先 + 弹窗建车） ================= -->
     <template v-if="activeTab === 'host'">
-      <!-- 一步开合租车（含合组成员） -->
-      <section class="card stack">
-        <div class="card-header">
-          <h2 class="card-title">新建合租车</h2>
-        </div>
-        <div v-if="availableHostSubscriptions.length === 0" class="muted small">
-          暂无尚未建车的订阅，请先在「订阅」页创建一条订阅。
-        </div>
-        <form v-else class="stack" @submit.prevent="handleCreateCar">
-          <div class="form-section">
-            <h3 class="form-section-title">基本信息</h3>
-            <div class="form-grid">
-              <label class="field">
-                <span>关联订阅</span>
-                <select
-                  v-model="carForm.subscriptionId"
-                  required
-                  :disabled="props.maintenanceMode"
-                  @change="handleHostSubChange"
-                >
-                  <option value="">请选择订阅</option>
-                  <option v-for="s in availableHostSubscriptions" :key="s.id" :value="s.id">
-                    {{ s.name }}
-                  </option>
-                </select>
-              </label>
-              <label class="field">
-                <span>合租车名称</span>
-                <input
-                  v-model="carForm.title"
-                  required
-                  placeholder="例如 Apple One 季度车"
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-            </div>
-          </div>
-
-          <div class="form-section">
-            <h3 class="form-section-title">席位与收款规则</h3>
-            <div class="form-grid">
-              <label class="field">
-                <span>总车位</span>
-                <input
-                  v-model.number="carForm.totalCapacity"
-                  type="number"
-                  min="1"
-                  max="500"
-                  required
-                  :disabled="props.maintenanceMode"
-                  @input="handleCreateTotalCapacityChange"
-                />
-              </label>
-              <label class="field">
-                <span>
-                  车友席位（自留 {{ Math.max(0, carForm.totalCapacity - carForm.memberCapacity) }} 位）
-                </span>
-                <input
-                  v-model.number="carForm.memberCapacity"
-                  type="number"
-                  min="1"
-                  :max="carForm.totalCapacity"
-                  required
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-              <label class="field">
-                <span>默认成员单价</span>
-                <input
-                  v-model="carForm.defaultAmountInput"
-                  type="text"
-                  inputmode="decimal"
-                  required
-                  placeholder="例如 15 或 45.5"
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-              <label class="field">
-                <span>默认币种</span>
-                <select v-model="carForm.currencyCode" :disabled="props.maintenanceMode">
-                  <option
-                    v-for="c in activeCurrencies"
-                    :key="c.code"
-                    :value="c.code"
-                  >
-                    {{ c.symbol }} {{ c.code }} · {{ c.name }}
-                  </option>
-                </select>
-              </label>
-              <label class="field">
-                <span>合租车账单日期</span>
-                <input
-                  v-model="carForm.defaultAnchorDate"
-                  type="date"
-                  required
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-              <label class="field">
-                <span>收款周期单位</span>
-                <select v-model="carForm.defaultCycleUnit" :disabled="props.maintenanceMode">
-                  <option value="day">天</option>
-                  <option value="week">周</option>
-                  <option value="month">月</option>
-                  <option value="quarter">季</option>
-                  <option value="year">年</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>收款间隔（每 {{ carForm.defaultCycleInterval }} {{ formatCycleUnit(carForm.defaultCycleUnit) }}）</span>
-                <input
-                  v-model.number="carForm.defaultCycleInterval"
-                  type="number"
-                  min="1"
-                  max="120"
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-              <div class="field">
-                <span>预计下次收款日</span>
-                <div class="field-static">{{ carCreateNextPreview }}</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="form-section">
-            <div class="row-between">
-              <h3 class="form-section-title">合组成员（可选，共 {{ initialMembers.length }} 位）</h3>
-              <button
-                class="button button-small button-ghost"
-                type="button"
-                :disabled="props.maintenanceMode || initialMembers.length >= carForm.memberCapacity"
-                @click="addInitialMemberRow"
-              >
-                + 添加成员
-              </button>
-            </div>
-            <div v-if="initialMembers.length === 0" class="muted small">
-              可在建车时一并登记合组成员（默认对齐合租车账单日统一收款），也可创建后在车卡内随时添加。
-            </div>
-            <div
-              v-for="(row, idx) in initialMembers"
-              :key="row.key"
-              class="car-card"
-            >
-              <div class="row-between">
-                <strong class="small">成员 #{{ idx + 1 }}</strong>
-                <button
-                  class="floating-toast-close"
-                  type="button"
-                  aria-label="移除该行成员"
-                  @click="removeInitialMemberRow(idx)"
-                >
-                  ✕
-                </button>
-              </div>
-              <div class="form-grid">
-                <label class="field">
-                  <span>选择方式</span>
-                  <select v-model="row.memberMode" :disabled="props.maintenanceMode">
-                    <option v-if="activeMembers.length > 0" value="existing">选择已有成员</option>
-                    <option value="new">直接输入新成员</option>
-                  </select>
-                </label>
-                <label v-if="row.memberMode === 'existing'" class="field">
-                  <span>成员</span>
-                  <select v-model="row.memberId" required :disabled="props.maintenanceMode">
-                    <option value="">请选择成员</option>
-                    <option v-for="m in activeMembers" :key="m.id" :value="m.id">
-                      {{ m.displayName }}
-                    </option>
-                  </select>
-                </label>
-                <label v-else class="field">
-                  <span>新成员名称</span>
-                  <input
-                    v-model="row.newMemberName"
-                    required
-                    placeholder="例如 小明"
-                    :disabled="props.maintenanceMode"
-                  />
-                </label>
-                <label class="field">
-                  <span>平台账号</span>
-                  <input
-                    v-model="row.platformAccount"
-                    placeholder="例如 member@gmail.com（选填）"
-                    :disabled="props.maintenanceMode"
-                  />
-                </label>
-                <label class="field">
-                  <span>上车日期</span>
-                  <input
-                    v-model="row.startDate"
-                    type="date"
-                    required
-                    :disabled="props.maintenanceMode"
-                  />
-                </label>
-                <label class="field">
-                  <span>首期收费方式</span>
-                  <select v-model="row.joinChargeMode" :disabled="props.maintenanceMode">
-                    <option value="next_cycle">下期开始计费</option>
-                    <option value="full_current">本期全额计费</option>
-                    <option value="custom">自定义首期金额</option>
-                  </select>
-                </label>
-                <label v-if="row.joinChargeMode === 'custom'" class="field">
-                  <span>自定义首期金额</span>
-                  <input
-                    v-model="row.joinCustomAmountInput"
-                    type="text"
-                    inputmode="decimal"
-                    required
-                    placeholder="例如 10 或 12.5"
-                    :disabled="props.maintenanceMode"
-                  />
-                </label>
-                <label class="field">
-                  <span>备注</span>
-                  <input
-                    v-model="row.privateNote"
-                    placeholder="例如 微信联系（选填）"
-                    :disabled="props.maintenanceMode"
-                  />
-                </label>
-              </div>
-            </div>
-          </div>
-
-          <div class="form-section">
-            <h3 class="form-section-title">备注信息</h3>
-            <label class="field">
-              <span>备注</span>
-              <input
-                v-model="carForm.notes"
-                placeholder="例如 车规说明、合租群备注等（选填）"
-                :disabled="props.maintenanceMode"
-              />
-            </label>
-          </div>
-
-          <div class="actions-row">
-            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
-              {{
-                saving
-                  ? "创建中..."
-                  : initialMembers.length > 0
-                    ? `创建合租车并登记成员 (${initialMembers.length})`
-                    : "创建合租车"
-              }}
-            </button>
-          </div>
-        </form>
-      </section>
-
       <!-- 我开的车列表（含车内成员与内联上车） -->
       <section class="card stack">
         <div class="card-header">
           <h2 class="card-title">我开的车 ({{ cars.length }})</h2>
           <div class="row-gap">
+            <button
+              class="button button-small"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="openCreateCarModal"
+            >
+              + 新建合租车
+            </button>
             <button
               v-if="memberships.some((m) => m.status === 'ended')"
               class="button button-small button-ghost"
@@ -1793,176 +1563,20 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
-    <!-- ================= 页签 2：我上的车（上别人的车，无套餐名称） ================= -->
+    <!-- ================= 页签 2：我上的车（列表优先 + 弹窗添加） ================= -->
     <template v-else>
-      <section class="card stack">
-        <div class="card-header">
-          <h2 class="card-title">登记我上的车</h2>
-        </div>
-
-        <form class="stack" @submit.prevent="handleCreateJoinedShare">
-          <div class="form-section">
-            <h3 class="form-section-title">基本信息</h3>
-            <div class="form-grid">
-              <label class="field">
-                <span>拼车名称</span>
-                <input
-                  v-model="joinedForm.name"
-                  required
-                  placeholder="例如 Netflix 车友拼车"
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-              <label class="field">
-                <span>所属平台</span>
-                <select v-model="joinedForm.platformId" :disabled="props.maintenanceMode">
-                  <option value="">自定义</option>
-                  <option
-                    v-for="p in (refData?.platforms ?? []).filter((x) => x.isActive)"
-                    :key="p.id"
-                    :value="p.id"
-                  >
-                    {{ p.name }}
-                  </option>
-                </select>
-              </label>
-              <label class="field">
-                <span>地区</span>
-                <select
-                  v-model="joinedForm.regionCode"
-                  :disabled="props.maintenanceMode"
-                >
-                  <option value="">未指定</option>
-                  <option
-                    v-for="r in (refData?.regions ?? []).filter((x) => x.isActive)"
-                    :key="r.id"
-                    :value="r.code"
-                  >
-                    {{ r.code }} · {{ r.name }}
-                  </option>
-                </select>
-              </label>
-              <label class="field">
-                <span>我的账号</span>
-                <input
-                  v-model="joinedForm.accountIdentifier"
-                  placeholder="例如 me@example.com（选填）"
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-            </div>
-          </div>
-
-          <div class="form-section">
-            <h3 class="form-section-title">费用信息</h3>
-            <div class="form-grid">
-              <label class="field">
-                <span>计费方式</span>
-                <select v-model="joinedForm.billingMode" :disabled="props.maintenanceMode">
-                  <option value="recurring">周期续费</option>
-                  <option value="free">免费</option>
-                  <option value="one_time">一次性购买</option>
-                  <option value="lifetime">永久授权</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>每期车费</span>
-                <input
-                  v-model="joinedForm.amountInput"
-                  type="text"
-                  inputmode="decimal"
-                  :placeholder="joinedForm.billingMode === 'free' ? '0' : '例如 25 或 30.5'"
-                  :required="joinedForm.billingMode !== 'free'"
-                  :disabled="props.maintenanceMode || joinedForm.billingMode === 'free'"
-                />
-              </label>
-              <label class="field">
-                <span>币种</span>
-                <select
-                  v-model="joinedForm.currencyCode"
-                  :disabled="props.maintenanceMode"
-                >
-                  <option
-                    v-for="c in activeCurrencies"
-                    :key="c.code"
-                    :value="c.code"
-                  >
-                    {{ c.symbol }} {{ c.code }} · {{ c.name }}
-                  </option>
-                </select>
-              </label>
-              <label class="field">
-                <span>账单日期</span>
-                <input
-                  v-model="joinedForm.anchorDate"
-                  type="date"
-                  required
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-              <label class="field">
-                <span>周期单位</span>
-                <select
-                  v-model="joinedForm.cycleUnit"
-                  :disabled="props.maintenanceMode || joinedForm.billingMode !== 'recurring'"
-                >
-                  <option value="day">天</option>
-                  <option value="week">周</option>
-                  <option value="month">月</option>
-                  <option value="quarter">季</option>
-                  <option value="year">年</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>续费间隔（每 {{ joinedForm.cycleInterval }} {{ formatCycleUnit(joinedForm.cycleUnit) }}）</span>
-                <input
-                  v-model.number="joinedForm.cycleInterval"
-                  type="number"
-                  min="1"
-                  max="120"
-                  :disabled="props.maintenanceMode || joinedForm.billingMode !== 'recurring'"
-                />
-              </label>
-              <div class="field">
-                <span>预计下次账单日</span>
-                <div class="field-static">{{ joinedCreateNextPreview }}</div>
-              </div>
-              <label class="field">
-                <span>默认付款账户（选填）</span>
-                <select v-model="joinedForm.defaultAccountId" :disabled="props.maintenanceMode">
-                  <option value="">不指定</option>
-                  <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
-                    {{ formatAccountOption(a) }}
-                  </option>
-                </select>
-              </label>
-            </div>
-          </div>
-
-          <div class="form-section">
-            <h3 class="form-section-title">备注信息</h3>
-            <label class="field">
-              <span>备注</span>
-              <input
-                v-model="joinedForm.notes"
-                placeholder="例如 车主联系方式、合租群名等（选填）"
-                :disabled="props.maintenanceMode"
-              />
-            </label>
-          </div>
-
-          <div class="actions-row">
-            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
-              {{ saving ? "提交中..." : "添加拼车" }}
-            </button>
-          </div>
-        </form>
-      </section>
-
       <section class="card stack">
         <div class="card-header">
           <h2 class="card-title">我上的车 ({{ visibleJoinedShares.length }})</h2>
           <div class="row-gap">
+            <button
+              class="button button-small"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="openCreateJoinedModal"
+            >
+              + 添加拼车
+            </button>
             <button
               v-if="archivedJoinedCount > 0"
               class="button button-small button-ghost"
@@ -2080,6 +1694,484 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </template>
+
+    <!-- 弹窗 0A：新建合租车（含同步登记合组成员） -->
+    <div
+      v-if="showCreateCarModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showCreateCarModal = false"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <h3 class="card-title">新建合租车</h3>
+          <button
+            class="floating-toast-close"
+            type="button"
+            aria-label="关闭新建合租车弹窗"
+            @click="showCreateCarModal = false"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div v-if="availableHostSubscriptions.length === 0" class="modal-body">
+          <p class="notice">暂无尚未建车的订阅，请先在「订阅」页创建一条订阅。</p>
+          <div class="actions-row">
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              @click="showCreateCarModal = false"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+
+        <form v-else class="modal-body" @submit.prevent="handleCreateCar">
+          <div class="form-section">
+            <h4 class="form-section-title">基本信息</h4>
+            <div class="form-grid">
+              <label class="field">
+                <span>关联订阅</span>
+                <select
+                  v-model="carForm.subscriptionId"
+                  required
+                  :disabled="props.maintenanceMode"
+                  @change="handleHostSubChange"
+                >
+                  <option value="">请选择订阅</option>
+                  <option v-for="s in availableHostSubscriptions" :key="s.id" :value="s.id">
+                    {{ s.name }}
+                  </option>
+                </select>
+              </label>
+              <label class="field">
+                <span>合租车名称</span>
+                <input
+                  v-model="carForm.title"
+                  required
+                  placeholder="例如 Apple One 季度车"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h4 class="form-section-title">席位与收款规则</h4>
+            <div class="form-grid">
+              <label class="field">
+                <span>总车位</span>
+                <input
+                  v-model.number="carForm.totalCapacity"
+                  type="number"
+                  min="1"
+                  max="500"
+                  required
+                  :disabled="props.maintenanceMode"
+                  @input="handleCreateTotalCapacityChange"
+                />
+              </label>
+              <label class="field">
+                <span>
+                  车友席位（自留 {{ Math.max(0, carForm.totalCapacity - carForm.memberCapacity) }} 位）
+                </span>
+                <input
+                  v-model.number="carForm.memberCapacity"
+                  type="number"
+                  min="1"
+                  :max="carForm.totalCapacity"
+                  required
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>默认成员单价</span>
+                <input
+                  v-model="carForm.defaultAmountInput"
+                  type="text"
+                  inputmode="decimal"
+                  required
+                  placeholder="例如 15 或 45.5"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>默认币种（可在「系统设置 → 基础资料」增减）</span>
+                <select v-model="carForm.currencyCode" :disabled="props.maintenanceMode">
+                  <option
+                    v-for="c in activeCurrencies"
+                    :key="c.code"
+                    :value="c.code"
+                  >
+                    {{ c.symbol }} {{ c.code }} · {{ c.name }}
+                  </option>
+                </select>
+              </label>
+              <label class="field">
+                <span>合租车账单日期</span>
+                <input
+                  v-model="carForm.defaultAnchorDate"
+                  type="date"
+                  required
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>收款周期单位</span>
+                <select v-model="carForm.defaultCycleUnit" :disabled="props.maintenanceMode">
+                  <option value="day">天</option>
+                  <option value="week">周</option>
+                  <option value="month">月</option>
+                  <option value="quarter">季</option>
+                  <option value="year">年</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>收款间隔（每 {{ carForm.defaultCycleInterval }} {{ formatCycleUnit(carForm.defaultCycleUnit) }}）</span>
+                <input
+                  v-model.number="carForm.defaultCycleInterval"
+                  type="number"
+                  min="1"
+                  max="120"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <div class="field">
+                <span>预计下次收款日</span>
+                <div class="field-static">{{ carCreateNextPreview }}</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <div class="row-between">
+              <h4 class="form-section-title">合组成员（可选，共 {{ initialMembers.length }} 位）</h4>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="props.maintenanceMode || initialMembers.length >= carForm.memberCapacity"
+                @click="addInitialMemberRow"
+              >
+                + 添加成员
+              </button>
+            </div>
+            <div v-if="initialMembers.length === 0" class="muted small">
+              可在建车时一并登记合组成员（默认对齐合租车账单日统一收款），也可创建后在车卡内随时添加。
+            </div>
+            <div
+              v-for="(row, idx) in initialMembers"
+              :key="row.key"
+              class="car-card"
+            >
+              <div class="row-between">
+                <strong class="small">成员 #{{ idx + 1 }}</strong>
+                <button
+                  class="floating-toast-close"
+                  type="button"
+                  aria-label="移除该行成员"
+                  @click="removeInitialMemberRow(idx)"
+                >
+                  ✕
+                </button>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>选择方式</span>
+                  <select v-model="row.memberMode" :disabled="props.maintenanceMode">
+                    <option v-if="activeMembers.length > 0" value="existing">选择已有成员</option>
+                    <option value="new">直接输入新成员</option>
+                  </select>
+                </label>
+                <label v-if="row.memberMode === 'existing'" class="field">
+                  <span>成员</span>
+                  <select v-model="row.memberId" required :disabled="props.maintenanceMode">
+                    <option value="">请选择成员</option>
+                    <option v-for="m in activeMembers" :key="m.id" :value="m.id">
+                      {{ m.displayName }}
+                    </option>
+                  </select>
+                </label>
+                <label v-else class="field">
+                  <span>新成员名称</span>
+                  <input
+                    v-model="row.newMemberName"
+                    required
+                    placeholder="例如 小明"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>平台账号</span>
+                  <input
+                    v-model="row.platformAccount"
+                    placeholder="例如 member@gmail.com（选填）"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>上车日期</span>
+                  <input
+                    v-model="row.startDate"
+                    type="date"
+                    required
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>首期收费方式</span>
+                  <select v-model="row.joinChargeMode" :disabled="props.maintenanceMode">
+                    <option value="next_cycle">下期开始计费</option>
+                    <option value="full_current">本期全额计费</option>
+                    <option value="custom">自定义首期金额</option>
+                  </select>
+                </label>
+                <label v-if="row.joinChargeMode === 'custom'" class="field">
+                  <span>自定义首期金额</span>
+                  <input
+                    v-model="row.joinCustomAmountInput"
+                    type="text"
+                    inputmode="decimal"
+                    required
+                    placeholder="例如 10 或 12.5"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>备注</span>
+                  <input
+                    v-model="row.privateNote"
+                    placeholder="例如 微信联系（选填）"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h4 class="form-section-title">备注信息</h4>
+            <label class="field">
+              <span>备注</span>
+              <input
+                v-model="carForm.notes"
+                placeholder="例如 车规说明、合租群备注等（选填）"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+          </div>
+
+          <div class="actions-row">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+              {{
+                saving
+                  ? "创建中..."
+                  : initialMembers.length > 0
+                    ? `创建合租车并登记成员 (${initialMembers.length})`
+                    : "创建合租车"
+              }}
+            </button>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              @click="showCreateCarModal = false"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 0B：添加我上的车 -->
+    <div
+      v-if="showCreateJoinedModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showCreateJoinedModal = false"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <h3 class="card-title">添加我上的车</h3>
+          <button
+            class="floating-toast-close"
+            type="button"
+            aria-label="关闭添加拼车弹窗"
+            @click="showCreateJoinedModal = false"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form class="modal-body" @submit.prevent="handleCreateJoinedShare">
+          <div class="form-section">
+            <h4 class="form-section-title">基本信息</h4>
+            <div class="form-grid">
+              <label class="field">
+                <span>拼车名称</span>
+                <input
+                  v-model="joinedForm.name"
+                  required
+                  placeholder="例如 Netflix 车友拼车"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>所属平台</span>
+                <select v-model="joinedForm.platformId" :disabled="props.maintenanceMode">
+                  <option value="">自定义</option>
+                  <option
+                    v-for="p in (refData?.platforms ?? []).filter((x) => x.isActive)"
+                    :key="p.id"
+                    :value="p.id"
+                  >
+                    {{ p.name }}
+                  </option>
+                </select>
+              </label>
+              <label class="field">
+                <span>地区</span>
+                <select
+                  v-model="joinedForm.regionCode"
+                  :disabled="props.maintenanceMode"
+                >
+                  <option value="">未指定</option>
+                  <option
+                    v-for="r in (refData?.regions ?? []).filter((x) => x.isActive)"
+                    :key="r.id"
+                    :value="r.code"
+                  >
+                    {{ r.code }} · {{ r.name }}
+                  </option>
+                </select>
+              </label>
+              <label class="field">
+                <span>我的账号</span>
+                <input
+                  v-model="joinedForm.accountIdentifier"
+                  placeholder="例如 me@example.com（选填）"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h4 class="form-section-title">费用信息</h4>
+            <div class="form-grid">
+              <label class="field">
+                <span>计费方式</span>
+                <select v-model="joinedForm.billingMode" :disabled="props.maintenanceMode">
+                  <option value="recurring">周期续费</option>
+                  <option value="free">免费</option>
+                  <option value="one_time">一次性购买</option>
+                  <option value="lifetime">永久授权</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>每期车费</span>
+                <input
+                  v-model="joinedForm.amountInput"
+                  type="text"
+                  inputmode="decimal"
+                  :placeholder="joinedForm.billingMode === 'free' ? '0' : '例如 25 或 30.5'"
+                  :required="joinedForm.billingMode !== 'free'"
+                  :disabled="props.maintenanceMode || joinedForm.billingMode === 'free'"
+                />
+              </label>
+              <label class="field">
+                <span>币种（可在「系统设置 → 基础资料」增减）</span>
+                <select
+                  v-model="joinedForm.currencyCode"
+                  :disabled="props.maintenanceMode"
+                >
+                  <option
+                    v-for="c in activeCurrencies"
+                    :key="c.code"
+                    :value="c.code"
+                  >
+                    {{ c.symbol }} {{ c.code }} · {{ c.name }}
+                  </option>
+                </select>
+              </label>
+              <label class="field">
+                <span>账单日期</span>
+                <input
+                  v-model="joinedForm.anchorDate"
+                  type="date"
+                  required
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>周期单位</span>
+                <select
+                  v-model="joinedForm.cycleUnit"
+                  :disabled="props.maintenanceMode || joinedForm.billingMode !== 'recurring'"
+                >
+                  <option value="day">天</option>
+                  <option value="week">周</option>
+                  <option value="month">月</option>
+                  <option value="quarter">季</option>
+                  <option value="year">年</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>续费间隔（每 {{ joinedForm.cycleInterval }} {{ formatCycleUnit(joinedForm.cycleUnit) }}）</span>
+                <input
+                  v-model.number="joinedForm.cycleInterval"
+                  type="number"
+                  min="1"
+                  max="120"
+                  :disabled="props.maintenanceMode || joinedForm.billingMode !== 'recurring'"
+                />
+              </label>
+              <div class="field">
+                <span>预计下次账单日</span>
+                <div class="field-static">{{ joinedCreateNextPreview }}</div>
+              </div>
+              <label class="field">
+                <span>默认付款账户（选填）</span>
+                <select v-model="joinedForm.defaultAccountId" :disabled="props.maintenanceMode">
+                  <option value="">不指定</option>
+                  <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
+                    {{ formatAccountOption(a) }}
+                  </option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h4 class="form-section-title">备注信息</h4>
+            <label class="field">
+              <span>备注</span>
+              <input
+                v-model="joinedForm.notes"
+                placeholder="例如 车主联系方式、合租群名等（选填）"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+          </div>
+
+          <div class="actions-row">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+              {{ saving ? "提交中..." : "添加拼车" }}
+            </button>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              @click="showCreateJoinedModal = false"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
 
     <!-- 弹窗 1：添加成员上车 -->
     <div

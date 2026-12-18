@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { LOCAL_ICON_KEYS } from "../../domain/system/referenceSeed";
 import type {
   AuditEventItem,
   BackupModuleStatusData,
   CsvImportPreviewResult,
+  CurrencyItem,
   LocalIconKey,
   OpsStatusData,
   ReferenceDataBundle,
@@ -19,6 +20,7 @@ import {
   createCurrencyItem,
   createPlatformItem,
   createRegionItem,
+  deleteCurrencyItem,
   deleteExchangeRateItem,
   getOpsStatus,
   getReferenceData,
@@ -92,6 +94,8 @@ const restorePassword = ref("");
 const newCategory = reactive({ name: "", iconKey: "package" as LocalIconKey, sortOrder: 200 });
 const newPlatform = reactive({ name: "", categoryId: "", iconKey: "", sortOrder: 200 });
 const newCurrency = reactive({ code: "", name: "", symbol: "", minorUnits: 2, sortOrder: 200 });
+const editingCurrency = ref<CurrencyItem | null>(null);
+const editCurrencyForm = reactive({ name: "", symbol: "", sortOrder: 200 });
 const newRegion = reactive({ code: "", name: "", sortOrder: 200 });
 const newRate = reactive({ fromCurrency: "USD", toCurrency: "CNY", rateDecimal: "", note: "" });
 
@@ -244,6 +248,40 @@ async function handleToggleCurrency(code: string, currentActive: boolean): Promi
   await runAction(async () => {
     refData.value = await updateCurrencyItem(code, { isActive: !currentActive });
   }, currentActive ? "币种已停用。" : "币种已启用。");
+}
+
+function openEditCurrency(cur: CurrencyItem): void {
+  errorMessage.value = null;
+  notice.value = null;
+  editingCurrency.value = cur;
+  editCurrencyForm.name = cur.name;
+  editCurrencyForm.symbol = cur.symbol;
+  editCurrencyForm.sortOrder = cur.sortOrder;
+}
+
+async function handleSaveCurrencyEdit(): Promise<void> {
+  const cur = editingCurrency.value;
+  if (!cur) return;
+  await runAction(async () => {
+    refData.value = await updateCurrencyItem(cur.code, {
+      name: editCurrencyForm.name,
+      symbol: editCurrencyForm.symbol,
+      sortOrder: editCurrencyForm.sortOrder,
+    });
+    editingCurrency.value = null;
+  }, `币种 ${cur.code} 已更新。`);
+}
+
+async function handleDeleteCurrency(cur: CurrencyItem): Promise<void> {
+  if (!window.confirm(`确定删除币种「${cur.code} · ${cur.name}」吗？已被历史数据或账户引用的币种无法删除。`)) {
+    return;
+  }
+  await runAction(async () => {
+    refData.value = await deleteCurrencyItem(cur.code);
+    if (editingCurrency.value?.code === cur.code) {
+      editingCurrency.value = null;
+    }
+  }, `币种 ${cur.code} 已删除。`);
 }
 
 async function handleAddRegion(): Promise<void> {
@@ -486,8 +524,19 @@ async function handleCommitRestore(): Promise<void> {
   }, "替换式恢复执行完成。");
 }
 
+function handleEscKey(e: KeyboardEvent): void {
+  if (e.key === "Escape" && editingCurrency.value) {
+    editingCurrency.value = null;
+  }
+}
+
 onMounted(() => {
+  window.addEventListener("keydown", handleEscKey);
   void loadAll();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleEscKey);
 });
 </script>
 
@@ -799,7 +848,12 @@ onMounted(() => {
       </div>
 
       <div class="card stack">
-        <h3 class="card-title">币种与精度 ({{ refData.currencies.length }})</h3>
+        <div>
+          <h3 class="card-title">全站币种清单 ({{ refData.currencies.length }})</h3>
+          <p class="muted small" style="margin: 0.2rem 0 0">
+            订阅、合租、支付账户与汇率共用此清单；可随时自助新增、编辑、停用或删除未引用币种。
+          </p>
+        </div>
         <form class="inline-form" @submit.prevent="handleAddCurrency">
           <input
             v-model="newCurrency.code"
@@ -837,17 +891,35 @@ onMounted(() => {
             :class="{ inactive: !cur.isActive }"
           >
             <div>
-              <strong>{{ cur.code }} · {{ cur.name }}</strong>
-              <div class="muted small">{{ cur.symbol }} · 精度 {{ cur.minorUnits }} 位</div>
+              <strong>{{ cur.symbol }} {{ cur.code }} · {{ cur.name }}</strong>
+              <div class="muted small">精度 {{ cur.minorUnits }} 位 · 排序 {{ cur.sortOrder }}</div>
             </div>
-            <button
-              class="button button-small button-ghost"
-              type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handleToggleCurrency(cur.code, cur.isActive)"
-            >
-              {{ cur.isActive ? "停用" : "启用" }}
-            </button>
+            <div class="row-gap">
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="openEditCurrency(cur)"
+              >
+                编辑
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleToggleCurrency(cur.code, cur.isActive)"
+              >
+                {{ cur.isActive ? "停用" : "启用" }}
+              </button>
+              <button
+                class="button button-small button-danger"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleDeleteCurrency(cur)"
+              >
+                删除
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1250,5 +1322,64 @@ onMounted(() => {
         </div>
       </div>
     </section>
+
+    <div
+      v-if="editingCurrency"
+      class="modal-backdrop"
+      @click.self="editingCurrency = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>编辑币种 · {{ editingCurrency.code }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="editingCurrency = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleSaveCurrencyEdit">
+          <div class="field">
+            <span>ISO 代码与小数精度（创建后不可变更）</span>
+            <div class="field-static">
+              {{ editingCurrency.code }} · {{ editingCurrency.minorUnits }} 位小数
+            </div>
+          </div>
+          <label class="field">
+            <span>币种名称 *</span>
+            <input v-model="editCurrencyForm.name" required :disabled="props.maintenanceMode" />
+          </label>
+          <label class="field">
+            <span>货币符号 *</span>
+            <input v-model="editCurrencyForm.symbol" required :disabled="props.maintenanceMode" />
+          </label>
+          <label class="field">
+            <span>排序权重（数字越小越靠前）</span>
+            <input
+              v-model.number="editCurrencyForm.sortOrder"
+              type="number"
+              min="0"
+              max="9999"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <div class="row-gap">
+            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+              保存修改
+            </button>
+            <button
+              class="button button-ghost"
+              type="button"
+              @click="editingCurrency = null"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   </div>
 </template>

@@ -266,6 +266,13 @@ export function updateCurrencyItem(
   );
 }
 
+export function deleteCurrencyItem(code: string): Promise<ReferenceDataBundle> {
+  return requestJson<ReferenceDataBundle>(
+    `/api/v1/reference-data/currencies/${encodeURIComponent(code)}`,
+    { method: "DELETE" },
+  );
+}
+
 export function createRegionItem(payload: {
   code: string;
   name: string;

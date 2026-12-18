@@ -389,6 +389,107 @@ export async function updateCurrency(params: {
   return { ok: true };
 }
 
+export async function deleteCurrency(params: {
+  db: D1Database;
+  code: string;
+  requestId: string;
+}): Promise<MutationSuccess | MutationFailure> {
+  const code = params.code.trim().toUpperCase();
+  const existing = await params.db
+    .prepare(`SELECT code, name FROM reference_currencies WHERE code = ? LIMIT 1`)
+    .bind(code)
+    .first<{ code: string; name: string }>();
+
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "币种不存在。" };
+  }
+
+  const pref = await params.db
+    .prepare(`SELECT base_currency FROM preferences WHERE id = 1 LIMIT 1`)
+    .first<{ base_currency: string }>();
+  if (pref?.base_currency === code) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "当前系统本位币不可删除，请先切换本位币。",
+    };
+  }
+
+  const refCheck = await params.db
+    .prepare(
+      `SELECT (
+         EXISTS(SELECT 1 FROM subscriptions WHERE currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM cars WHERE currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM memberships WHERE currency_override = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM cycle_revisions WHERE new_currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM bills WHERE currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM bill_batches WHERE currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM payment_accounts WHERE currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM settlements WHERE bill_currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM payment_claims WHERE currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM cash_allocations WHERE account_currency_code = ? OR base_cost_currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM account_ledger WHERE currency_code = ? OR purchase_cost_currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM account_transfers WHERE from_currency_code = ? OR to_currency_code = ? LIMIT 1) OR
+         EXISTS(SELECT 1 FROM exchange_rates WHERE from_currency = ? OR to_currency = ? LIMIT 1)
+       ) AS is_used`,
+    )
+    .bind(
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+      code,
+    )
+    .first<{ is_used: number }>();
+
+  if (refCheck && refCheck.is_used === 1) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "该币种已被订阅、合租、账户、账单、流水或汇率引用，无法删除；如需隐藏请改用「停用」。",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  try {
+    await params.db.batch([
+      params.db.prepare(`DELETE FROM reference_currencies WHERE code = ?`).bind(code),
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "reference.currency.delete",
+        entityType: "reference_currency",
+        entityId: code,
+        summary: `删除币种：${code} (${existing.name})`,
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("foreign key") || msg.includes("constraint")) {
+      return {
+        ok: false,
+        code: "UNPROCESSABLE_ENTITY",
+        message: "该币种已被历史数据引用，无法删除；如需隐藏请改用「停用」。",
+      };
+    }
+    throw err;
+  }
+  return { ok: true };
+}
+
 export async function createRegion(params: {
   db: D1Database;
   code: string;
