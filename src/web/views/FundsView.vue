@@ -1,29 +1,34 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import type { AccountForecastResult } from "../../domain/accounts/forecast";
-import { computeGiftCardReferenceCost } from "../../domain/bills/accounting";
 import type {
+  AccountKind,
   AccountLedgerItem,
+  CurrencyItem,
   PaymentAccountItem,
-  PaymentChannelItem,
   QrAssetItem,
-  ReferenceDataBundle,
 } from "../../shared/api";
+import {
+  formatMinorToInputString,
+  parseDisplayAmountToMinor,
+} from "../../shared/money";
 import { ApiClientError, getReferenceData } from "../api/client";
 import { formatMinorMoney } from "../api/s02";
 import {
   calibrateAccountApi,
   createAccountApi,
-  createChannelApi,
+  deleteAccountApi,
+  deleteQrAssetApi,
   getAccountForecastApi,
   listAccountLedgerApi,
   listAccountsApi,
-  listChannelsApi,
+  listLedgerApi,
   listQrAssetsApi,
   rechargeAccountApi,
-  transferBetweenAccountsApi,
+  updateAccountApi,
   uploadQrAssetApi,
 } from "../api/s03";
+import FloatingNotice from "../components/FloatingNotice.vue";
 
 const props = defineProps<{
   maintenanceMode: boolean;
@@ -34,60 +39,217 @@ const saving = ref(false);
 const errorMessage = ref<string | null>(null);
 const notice = ref<string | null>(null);
 
-const channels = ref<PaymentChannelItem[]>([]);
 const accounts = ref<PaymentAccountItem[]>([]);
+const currencies = ref<CurrencyItem[]>([]);
+const globalLedger = ref<AccountLedgerItem[]>([]);
 const qrAssets = ref<QrAssetItem[]>([]);
-const refData = ref<ReferenceDataBundle | null>(null);
-const selectedLedger = ref<{ accountName: string; items: AccountLedgerItem[] } | null>(null);
-const activeForecast = ref<AccountForecastResult | null>(null);
 
-const channelForm = reactive({ name: "", kind: "general" });
+const showInactive = ref(false);
+const showQrSection = ref(false);
+const ledgerFilterAccountId = ref("");
+
+// --- 新建账户表单 ---
 const accountForm = reactive({
   name: "",
-  channelId: "",
-  accountKind: "bank_card",
+  accountKind: "wallet" as AccountKind,
   currencyCode: "CNY",
   balanceEnabled: true,
-  initialBalanceMinor: 0,
-  safetyMarginMinor: 0,
+  initialBalanceInput: "0",
+  safetyMarginInput: "0",
+  notes: "",
 });
-const rechargeForm = reactive({
-  accountId: "",
-  amountMinor: 0,
-  purchaseCostMinor: "",
-  note: "",
-});
-const calibrateForm = reactive({
-  accountId: "",
-  targetBalanceMinor: 0,
-  note: "",
-});
-const transferForm = reactive({
-  fromAccountId: "",
-  toAccountId: "",
-  fromMinor: 0,
-  toMinor: 0,
-  feeMinor: 0,
-  note: "",
-});
-const qrForm = reactive({ label: "", channelId: "" });
 
-const giftCalc = reactive({ face: 50000, cost: 6000, consume: 10000 });
+// --- 居中弹窗状态 ---
+const rechargeModalAccount = ref<PaymentAccountItem | null>(null);
+const rechargeForm = reactive({
+  amountInput: "",
+  costCnyInput: "",
+  note: "",
+});
+
+const calibrateModalAccount = ref<PaymentAccountItem | null>(null);
+const calibrateForm = reactive({
+  targetInput: "",
+  note: "人工核对校准",
+});
+
+const editingAccount = ref<PaymentAccountItem | null>(null);
+const editAccountForm = reactive({
+  name: "",
+  accountKind: "wallet" as AccountKind,
+  balanceEnabled: true,
+  safetyMarginInput: "0",
+  notes: "",
+});
+
+const ledgerModalAccount = ref<PaymentAccountItem | null>(null);
+const accountLedgerRows = ref<AccountLedgerItem[]>([]);
+const loadingAccountLedger = ref(false);
+
+const forecastModalAccount = ref<PaymentAccountItem | null>(null);
+const forecastData = ref<AccountForecastResult | null>(null);
+const loadingForecast = ref(false);
+
+// --- 收款二维码上传表单 ---
+const qrForm = reactive({
+  label: "",
+  contentType: "image/png" as "image/png" | "image/jpeg" | "image/webp",
+  imageBase64: "",
+  fileName: "",
+});
+const qrFileInputRef = ref<HTMLInputElement | null>(null);
+
+const activeCurrencies = computed<CurrencyItem[]>(() =>
+  currencies.value.filter((c) => c.isActive),
+);
+
+const visibleAccounts = computed<PaymentAccountItem[]>(() =>
+  accounts.value.filter((a) => (showInactive.value ? true : a.isActive)),
+);
+
+function getMinorUnits(currencyCode: string): 0 | 2 | 3 {
+  const matched = currencies.value.find((c) => c.code === currencyCode);
+  return matched ? matched.minorUnits : 2;
+}
+
+function formatMoney(minor: number, currencyCode: string): string {
+  return formatMinorMoney(minor, currencyCode, currencies.value, { showCode: true });
+}
+
+function accountKindLabel(kind: AccountKind | string): string {
+  switch (kind) {
+    case "wallet":
+      return "电子钱包 / 平台余额";
+    case "bank_card":
+      return "银行卡";
+    case "gift_card":
+      return "礼品卡账户";
+    case "other":
+      return "其他账户";
+    default:
+      return "账户";
+  }
+}
+
+function ledgerKindLabel(kind: AccountLedgerItem["kind"]): string {
+  switch (kind) {
+    case "bill_payment":
+      return "账单收付";
+    case "bill_refund":
+      return "账单退款";
+    case "bill_correction":
+      return "账单冲销";
+    case "recharge":
+      return "账户充值";
+    case "calibration":
+      return "余额校准";
+    case "transfer_out":
+      return "账户转出";
+    case "transfer_in":
+      return "账户转入";
+    case "fee":
+      return "手续费";
+    case "initial":
+      return "期初建账";
+  }
+}
+
+function formatPurchaseCostHint(
+  faceMinor: number,
+  faceCurrencyCode: string,
+  costMinor: number | null,
+  costCurrencyCode: string | null,
+): string | null {
+  if (costMinor === null || costMinor <= 0 || !costCurrencyCode) return null;
+  const absFaceMinor = Math.abs(faceMinor);
+  if (absFaceMinor <= 0) return null;
+  const faceUnits = getMinorUnits(faceCurrencyCode);
+  const costUnits = getMinorUnits(costCurrencyCode);
+  const faceMajor = absFaceMinor / 10 ** faceUnits;
+  const costMajor = costMinor / 10 ** costUnits;
+  if (faceMajor <= 0 || costMajor <= 0) return null;
+  const perOne = costMajor / faceMajor;
+  const costText = formatMoney(costMinor, costCurrencyCode);
+  if (faceCurrencyCode === costCurrencyCode) {
+    return `实付 ${costText}（约 ${(perOne * 100).toFixed(1)} 折）`;
+  }
+  return `实付 ${costText}（1 ${faceCurrencyCode} ≈ ${perOne.toFixed(4)} ${costCurrencyCode}）`;
+}
+
+const rechargeCostPreview = computed<string | null>(() => {
+  const acct = rechargeModalAccount.value;
+  if (!acct) return null;
+  const faceText = rechargeForm.amountInput.trim();
+  const costText = rechargeForm.costCnyInput.trim();
+  if (!faceText || !costText) return null;
+
+  const faceParsed = parseDisplayAmountToMinor(
+    faceText,
+    getMinorUnits(acct.currencyCode),
+  );
+  const costParsed = parseDisplayAmountToMinor(costText, getMinorUnits("CNY"));
+  if (!faceParsed.ok || faceParsed.minor <= 0 || !costParsed.ok || costParsed.minor <= 0) {
+    return null;
+  }
+
+  const faceMajor = faceParsed.minor / 10 ** getMinorUnits(acct.currencyCode);
+  const costMajor = costParsed.minor / 10 ** getMinorUnits("CNY");
+  if (faceMajor <= 0 || costMajor <= 0) return null;
+
+  const perOne = costMajor / faceMajor;
+  if (acct.currencyCode === "CNY") {
+    return `实付折合：1 CNY ≈ ¥${perOne.toFixed(4)} CNY（约 ${(perOne * 100).toFixed(1)} 折）`;
+  }
+  const per100 = perOne * 100;
+  return `成本换算参考：1 ${acct.currencyCode} ≈ ¥${perOne.toFixed(4)} CNY · 100 ${acct.currencyCode} ≈ ¥${per100.toFixed(2)} CNY`;
+});
+
+function closeAllModals(): void {
+  rechargeModalAccount.value = null;
+  calibrateModalAccount.value = null;
+  editingAccount.value = null;
+  ledgerModalAccount.value = null;
+  forecastModalAccount.value = null;
+  forecastData.value = null;
+}
+
+function handleWindowKeydown(ev: KeyboardEvent): void {
+  if (ev.key === "Escape") {
+    closeAllModals();
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", handleWindowKeydown);
+  void loadAll();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleWindowKeydown);
+});
+
+async function loadGlobalLedger(): Promise<void> {
+  try {
+    globalLedger.value = await listLedgerApi(ledgerFilterAccountId.value || undefined);
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "加载资金流水失败。";
+  }
+}
 
 async function loadAll(): Promise<void> {
   loading.value = true;
   errorMessage.value = null;
   try {
-    const [ch, ac, qr, r] = await Promise.all([
-      listChannelsApi(),
+    const [refBundle, accountRows, qrRows, ledgerRows] = await Promise.all([
+      getReferenceData(),
       listAccountsApi(),
       listQrAssetsApi(),
-      getReferenceData(),
+      listLedgerApi(ledgerFilterAccountId.value || undefined),
     ]);
-    channels.value = ch;
-    accounts.value = ac;
-    qrAssets.value = qr;
-    refData.value = r;
+    currencies.value = refBundle.currencies;
+    accounts.value = accountRows;
+    qrAssets.value = qrRows;
+    globalLedger.value = ledgerRows;
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "加载资金数据失败。";
   } finally {
@@ -95,321 +257,1069 @@ async function loadAll(): Promise<void> {
   }
 }
 
-async function runAction(fn: () => Promise<void>, okMsg: string): Promise<void> {
-  saving.value = true;
+async function handleCreateAccount(): Promise<void> {
   errorMessage.value = null;
   notice.value = null;
+  const trimmedName = accountForm.name.trim();
+  if (!trimmedName) {
+    errorMessage.value = "请填写账户名称。";
+    return;
+  }
+
+  const units = getMinorUnits(accountForm.currencyCode);
+  let initialBalanceMinor = 0;
+  let safetyMarginMinor = 0;
+
+  if (accountForm.balanceEnabled) {
+    const initText = accountForm.initialBalanceInput.trim() || "0";
+    const initParsed = parseDisplayAmountToMinor(initText, units);
+    if (!initParsed.ok) {
+      errorMessage.value = `期初余额格式错误：${initParsed.message}`;
+      return;
+    }
+    initialBalanceMinor = initParsed.minor;
+
+    const safetyText = accountForm.safetyMarginInput.trim() || "0";
+    const safetyParsed = parseDisplayAmountToMinor(safetyText, units);
+    if (!safetyParsed.ok) {
+      errorMessage.value = `安全警戒余额格式错误：${safetyParsed.message}`;
+      return;
+    }
+    safetyMarginMinor = safetyParsed.minor;
+  }
+
+  saving.value = true;
   try {
-    await fn();
-    notice.value = okMsg;
+    await createAccountApi({
+      name: trimmedName,
+      accountKind: accountForm.accountKind,
+      currencyCode: accountForm.currencyCode,
+      balanceEnabled: accountForm.balanceEnabled,
+      initialBalanceMinor,
+      safetyMarginMinor,
+      notes: accountForm.notes.trim(),
+    });
+    notice.value = `已创建账户「${trimmedName}」。`;
+    accountForm.name = "";
+    accountForm.initialBalanceInput = "0";
+    accountForm.safetyMarginInput = "0";
+    accountForm.notes = "";
     await loadAll();
   } catch (err) {
-    errorMessage.value = err instanceof ApiClientError ? err.message : "操作失败。";
+    errorMessage.value = err instanceof ApiClientError ? err.message : "创建账户失败。";
   } finally {
     saving.value = false;
   }
 }
 
-async function handleCreateChannel(): Promise<void> {
-  await runAction(async () => {
-    await createChannelApi({ name: channelForm.name, kind: channelForm.kind });
-    channelForm.name = "";
-  }, "支付渠道已创建。");
+function openEditAccountModal(acct: PaymentAccountItem): void {
+  errorMessage.value = null;
+  editingAccount.value = acct;
+  editAccountForm.name = acct.name;
+  editAccountForm.accountKind = acct.accountKind;
+  editAccountForm.balanceEnabled = acct.balanceEnabled;
+  editAccountForm.safetyMarginInput = formatMinorToInputString(
+    acct.safetyMarginMinor,
+    getMinorUnits(acct.currencyCode),
+  );
+  editAccountForm.notes = acct.notes;
 }
 
-async function handleCreateAccount(): Promise<void> {
-  await runAction(async () => {
-    await createAccountApi({
-      name: accountForm.name,
-      channelId: accountForm.channelId || null,
-      accountKind: accountForm.accountKind,
-      currencyCode: accountForm.currencyCode,
-      balanceEnabled: accountForm.balanceEnabled,
-      initialBalanceMinor: accountForm.balanceEnabled ? accountForm.initialBalanceMinor : 0,
-      safetyMarginMinor: accountForm.safetyMarginMinor,
+async function handleSaveEditAccount(): Promise<void> {
+  const acct = editingAccount.value;
+  if (!acct) return;
+  errorMessage.value = null;
+  notice.value = null;
+
+  const trimmedName = editAccountForm.name.trim();
+  if (!trimmedName) {
+    errorMessage.value = "请填写账户名称。";
+    return;
+  }
+
+  let safetyMarginMinor = 0;
+  if (editAccountForm.balanceEnabled) {
+    const safetyText = editAccountForm.safetyMarginInput.trim() || "0";
+    const safetyParsed = parseDisplayAmountToMinor(
+      safetyText,
+      getMinorUnits(acct.currencyCode),
+    );
+    if (!safetyParsed.ok) {
+      errorMessage.value = `安全警戒余额格式错误：${safetyParsed.message}`;
+      return;
+    }
+    safetyMarginMinor = safetyParsed.minor;
+  }
+
+  saving.value = true;
+  try {
+    await updateAccountApi(acct.id, {
+      expectedVersion: acct.version,
+      name: trimmedName,
+      accountKind: editAccountForm.accountKind,
+      balanceEnabled: editAccountForm.balanceEnabled,
+      safetyMarginMinor,
+      notes: editAccountForm.notes.trim(),
     });
-    accountForm.name = "";
-  }, "支付账户已创建。");
+    editingAccount.value = null;
+    notice.value = `已保存账户「${trimmedName}」的更新。`;
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "保存账户失败。";
+  } finally {
+    saving.value = false;
+  }
 }
 
-async function handleRecharge(): Promise<void> {
-  await runAction(async () => {
-    await rechargeAccountApi(rechargeForm.accountId, {
-      amountMinor: rechargeForm.amountMinor,
-      purchaseCostMinor: rechargeForm.purchaseCostMinor
-        ? Number(rechargeForm.purchaseCostMinor)
-        : null,
-      purchaseCostCurrencyCode: rechargeForm.purchaseCostMinor ? "CNY" : null,
-      note: rechargeForm.note,
-      commandKey: crypto.randomUUID(),
+async function handleToggleAccountActive(acct: PaymentAccountItem): Promise<void> {
+  errorMessage.value = null;
+  notice.value = null;
+  saving.value = true;
+  try {
+    await updateAccountApi(acct.id, {
+      expectedVersion: acct.version,
+      isActive: !acct.isActive,
     });
-    rechargeForm.note = "";
-  }, "账户充值流水已入账。");
+    notice.value = acct.isActive
+      ? `已停用账户「${acct.name}」。`
+      : `已恢复启用账户「${acct.name}」。`;
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "更新账户状态失败。";
+  } finally {
+    saving.value = false;
+  }
 }
 
-async function handleCalibrate(): Promise<void> {
-  await runAction(async () => {
-    await calibrateAccountApi(calibrateForm.accountId, {
-      targetBalanceMinor: calibrateForm.targetBalanceMinor,
-      note: calibrateForm.note,
-      commandKey: crypto.randomUUID(),
+async function handleDeleteAccount(acct: PaymentAccountItem): Promise<void> {
+  if (!window.confirm(`确定要彻底删除账户「${acct.name}」吗？已有流水或关联订阅的账户无法删除。`)) {
+    return;
+  }
+  errorMessage.value = null;
+  notice.value = null;
+  saving.value = true;
+  try {
+    await deleteAccountApi(acct.id, acct.version);
+    notice.value = `已删除账户「${acct.name}」。`;
+    if (ledgerFilterAccountId.value === acct.id) {
+      ledgerFilterAccountId.value = "";
+    }
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "删除账户失败。";
+  } finally {
+    saving.value = false;
+  }
+}
+
+function openRechargeModal(acct: PaymentAccountItem): void {
+  errorMessage.value = null;
+  rechargeModalAccount.value = acct;
+  rechargeForm.amountInput = "";
+  rechargeForm.costCnyInput = "";
+  rechargeForm.note = "";
+}
+
+async function handleRechargeSubmit(): Promise<void> {
+  const acct = rechargeModalAccount.value;
+  if (!acct) return;
+  errorMessage.value = null;
+  notice.value = null;
+
+  const faceParsed = parseDisplayAmountToMinor(
+    rechargeForm.amountInput,
+    getMinorUnits(acct.currencyCode),
+  );
+  if (!faceParsed.ok) {
+    errorMessage.value = `充值面额格式错误：${faceParsed.message}`;
+    return;
+  }
+  if (faceParsed.minor <= 0) {
+    errorMessage.value = "充值面额必须大于 0。";
+    return;
+  }
+
+  let purchaseCostMinor: number | null = null;
+  let purchaseCostCurrencyCode: string | null = null;
+  const costText = rechargeForm.costCnyInput.trim();
+  if (costText) {
+    const costParsed = parseDisplayAmountToMinor(costText, getMinorUnits("CNY"));
+    if (!costParsed.ok) {
+      errorMessage.value = `实付人民币格式错误：${costParsed.message}`;
+      return;
+    }
+    if (costParsed.minor <= 0) {
+      errorMessage.value = "实付人民币必须大于 0，不记录请留空。";
+      return;
+    }
+    purchaseCostMinor = costParsed.minor;
+    purchaseCostCurrencyCode = "CNY";
+  }
+
+  saving.value = true;
+  try {
+    await rechargeAccountApi(acct.id, {
+      amountMinor: faceParsed.minor,
+      purchaseCostMinor,
+      purchaseCostCurrencyCode,
+      note: rechargeForm.note.trim() || undefined,
+      commandKey: `rech-${crypto.randomUUID()}`,
     });
-  }, "账户余额校准流水已生成。");
+    rechargeModalAccount.value = null;
+    notice.value = `已为「${acct.name}」充值 ${formatMoney(faceParsed.minor, acct.currencyCode)}。`;
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "账户充值失败。";
+  } finally {
+    saving.value = false;
+  }
 }
 
-async function handleTransfer(): Promise<void> {
-  await runAction(async () => {
-    await transferBetweenAccountsApi({
-      fromAccountId: transferForm.fromAccountId,
-      toAccountId: transferForm.toAccountId,
-      fromMinor: transferForm.fromMinor,
-      toMinor: transferForm.toMinor,
-      feeMinor: transferForm.feeMinor,
-      note: transferForm.note,
-      commandKey: crypto.randomUUID(),
+function openCalibrateModal(acct: PaymentAccountItem): void {
+  errorMessage.value = null;
+  calibrateModalAccount.value = acct;
+  calibrateForm.targetInput = formatMinorToInputString(
+    acct.currentBalanceMinor ?? 0,
+    getMinorUnits(acct.currencyCode),
+  );
+  calibrateForm.note = "人工核对校准";
+}
+
+async function handleCalibrateSubmit(): Promise<void> {
+  const acct = calibrateModalAccount.value;
+  if (!acct) return;
+  errorMessage.value = null;
+  notice.value = null;
+
+  const parsed = parseDisplayAmountToMinor(
+    calibrateForm.targetInput,
+    getMinorUnits(acct.currencyCode),
+  );
+  if (!parsed.ok) {
+    errorMessage.value = `实际余额格式错误：${parsed.message}`;
+    return;
+  }
+
+  saving.value = true;
+  try {
+    const res = await calibrateAccountApi(acct.id, {
+      targetBalanceMinor: parsed.minor,
+      note: calibrateForm.note.trim() || undefined,
+      commandKey: `cal-${crypto.randomUUID()}`,
     });
-  }, "账户间划转已完成（双方流水原子生效）。");
+    calibrateModalAccount.value = null;
+    notice.value =
+      res.deltaMinor === 0
+        ? `「${acct.name}」账面余额与实际一致，无需调整。`
+        : `已校准「${acct.name}」余额（差额 ${res.deltaMinor >= 0 ? "+" : "-"}${formatMoney(Math.abs(res.deltaMinor), acct.currencyCode)}）。`;
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "校准余额失败。";
+  } finally {
+    saving.value = false;
+  }
 }
 
-async function handleViewLedger(acct: PaymentAccountItem): Promise<void> {
-  const items = await listAccountLedgerApi(acct.id);
-  selectedLedger.value = { accountName: acct.name, items };
+async function openAccountLedgerModal(acct: PaymentAccountItem): Promise<void> {
+  errorMessage.value = null;
+  ledgerModalAccount.value = acct;
+  accountLedgerRows.value = [];
+  loadingAccountLedger.value = true;
+  try {
+    accountLedgerRows.value = await listAccountLedgerApi(acct.id);
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "加载账户流水失败。";
+  } finally {
+    loadingAccountLedger.value = false;
+  }
 }
 
-async function handleForecast(acct: PaymentAccountItem): Promise<void> {
-  activeForecast.value = await getAccountForecastApi(acct.id, 30);
+async function openForecastModal(acct: PaymentAccountItem): Promise<void> {
+  errorMessage.value = null;
+  forecastModalAccount.value = acct;
+  forecastData.value = null;
+  loadingForecast.value = true;
+  try {
+    forecastData.value = await getAccountForecastApi(acct.id, 30);
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "加载 30 天预测失败。";
+  } finally {
+    loadingForecast.value = false;
+  }
 }
 
-function handleQrFileChange(event: Event): void {
-  const input = event.target as HTMLInputElement;
+function handleQrFileChange(ev: Event): void {
+  const input = ev.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
+
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+    errorMessage.value = "仅支持 PNG、JPEG、WebP 格式的收款二维码图片。";
+    return;
+  }
+  if (file.size > 2 * 1024 * 1024) {
+    errorMessage.value = "二维码图片大小不能超过 2 MB。";
+    return;
+  }
+
+  qrForm.contentType = file.type as "image/png" | "image/jpeg" | "image/webp";
+  qrForm.fileName = file.name;
   const reader = new FileReader();
-  reader.onload = async () => {
+  reader.onload = () => {
     const result = typeof reader.result === "string" ? reader.result : "";
-    if (!result) return;
-    await runAction(async () => {
-      await uploadQrAssetApi({
-        label: qrForm.label || file.name,
-        channelId: qrForm.channelId || null,
-        contentType: file.type,
-        imageBase64: result,
-      });
-      qrForm.label = "";
-      input.value = "";
-    }, "收款二维码已上传（仅认证访问）。");
+    const idx = result.indexOf("base64,");
+    qrForm.imageBase64 = idx >= 0 ? result.slice(idx + 7) : result;
   };
   reader.readAsDataURL(file);
 }
 
-onMounted(() => {
-  void loadAll();
-});
+async function handleUploadQr(): Promise<void> {
+  errorMessage.value = null;
+  notice.value = null;
+  const label = qrForm.label.trim();
+  if (!label) {
+    errorMessage.value = "请填写二维码标签名称。";
+    return;
+  }
+  if (!qrForm.imageBase64) {
+    errorMessage.value = "请先选择要上传的二维码图片。";
+    return;
+  }
+
+  saving.value = true;
+  try {
+    await uploadQrAssetApi({
+      label,
+      contentType: qrForm.contentType,
+      imageBase64: qrForm.imageBase64,
+    });
+    notice.value = `已上传收款二维码「${label}」。`;
+    qrForm.label = "";
+    qrForm.imageBase64 = "";
+    qrForm.fileName = "";
+    if (qrFileInputRef.value) {
+      qrFileInputRef.value.value = "";
+    }
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "上传二维码失败。";
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
+  if (!window.confirm(`确定要删除收款二维码「${qr.label}」吗？若合租群推送配置仍在引用，将无法删除。`)) {
+    return;
+  }
+  errorMessage.value = null;
+  notice.value = null;
+  saving.value = true;
+  try {
+    await deleteQrAssetApi(qr.id);
+    notice.value = `已删除收款二维码「${qr.label}」。`;
+    await loadAll();
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "删除二维码失败。";
+  } finally {
+    saving.value = false;
+  }
+}
 </script>
 
 <template>
   <div class="stack">
-    <div v-if="errorMessage" class="error-box">{{ errorMessage }}</div>
-    <div v-if="notice" class="ok-box">{{ notice }}</div>
+    <FloatingNotice
+      :error="errorMessage"
+      :notice="notice"
+      @clear-error="errorMessage = null"
+      @clear-notice="notice = null"
+    />
 
+    <!-- 新建账户 -->
     <section class="card stack">
       <div class="card-header">
-        <h2 class="card-title">支付渠道 ({{ channels.length }}) 与二维码 ({{ qrAssets.length }})</h2>
-        <button class="button button-small button-ghost" type="button" @click="loadAll">刷新</button>
+        <h2 class="card-title">新建账户</h2>
+        <span class="muted small">收款与付款通用账户，支持按需启用余额管理与充值成本记录</span>
       </div>
-      <form class="inline-form" @submit.prevent="handleCreateChannel">
-        <input v-model="channelForm.name" placeholder="渠道名（如 微信/支付宝/Visa）" required :disabled="props.maintenanceMode" />
-        <select v-model="channelForm.kind" :disabled="props.maintenanceMode">
-          <option value="wechat">微信</option>
-          <option value="alipay">支付宝</option>
-          <option value="bank_card">银行卡</option>
-          <option value="gift_card">礼品卡</option>
-          <option value="general">通用</option>
-        </select>
-        <button class="button" type="submit" :disabled="saving || props.maintenanceMode">新增渠道</button>
-      </form>
-      <div class="inline-form">
-        <input v-model="qrForm.label" placeholder="二维码名称" :disabled="props.maintenanceMode" />
-        <select v-model="qrForm.channelId" :disabled="props.maintenanceMode">
-          <option value="">不限渠道</option>
-          <option v-for="ch in channels" :key="ch.id" :value="ch.id">{{ ch.name }}</option>
-        </select>
-        <input type="file" accept="image/png,image/jpeg,image/webp" :disabled="props.maintenanceMode" @change="handleQrFileChange" />
-      </div>
-      <div v-if="qrAssets.length > 0" class="list-grid">
-        <div v-for="qr in qrAssets" :key="qr.id" class="list-item">
-          <div>
-            <strong>{{ qr.label }}</strong>
-            <div class="muted small">{{ qr.channelName ?? "通用" }} · {{ qr.byteSize }} bytes</div>
-          </div>
-          <a class="button button-small button-ghost" :href="`/api/v1/qr-assets/${qr.id}/image`" target="_blank" rel="noreferrer">
-            查看原图
-          </a>
+      <form class="stack" @submit.prevent="handleCreateAccount">
+        <div class="form-grid">
+          <label class="field">
+            <span>账户名称 *</span>
+            <input
+              v-model="accountForm.name"
+              placeholder="例如：Maya 钱包 / Apple 土耳其 / 微信"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <label class="field">
+            <span>账户类型</span>
+            <select v-model="accountForm.accountKind" :disabled="props.maintenanceMode">
+              <option value="wallet">电子钱包 / 平台余额</option>
+              <option value="bank_card">银行卡</option>
+              <option value="gift_card">礼品卡账户</option>
+              <option value="other">其他账户</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>账户币种</span>
+            <select v-model="accountForm.currencyCode" :disabled="props.maintenanceMode">
+              <option v-for="c in activeCurrencies" :key="c.code" :value="c.code">
+                {{ c.symbol }} {{ c.name }} ({{ c.code }})
+              </option>
+            </select>
+          </label>
+          <label class="checkbox-row">
+            <input
+              v-model="accountForm.balanceEnabled"
+              type="checkbox"
+              :disabled="props.maintenanceMode"
+            />
+            <span>启用余额追踪与充值管理</span>
+          </label>
+
+          <template v-if="accountForm.balanceEnabled">
+            <label class="field">
+              <span>期初余额（{{ accountForm.currencyCode }}）</span>
+              <input
+                v-model="accountForm.initialBalanceInput"
+                placeholder="0 或 500"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+            <label class="field">
+              <span>安全警戒余额（选填，{{ accountForm.currencyCode }}）</span>
+              <input
+                v-model="accountForm.safetyMarginInput"
+                placeholder="0 或 50"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+          </template>
+
+          <label class="field full-span">
+            <span>备注（选填）</span>
+            <input
+              v-model="accountForm.notes"
+              placeholder="例如：用于土耳其区或菲律宾区订阅扣款 / 合租收款"
+              :disabled="props.maintenanceMode"
+            />
+          </label>
         </div>
-      </div>
+
+        <div class="row-gap">
+          <button type="submit" class="button" :disabled="saving || props.maintenanceMode">
+            创建账户
+          </button>
+        </div>
+      </form>
     </section>
 
+    <!-- 支付账户与余额列表 -->
     <section class="card stack">
-      <h2 class="card-title">支付账户与余额 ({{ accounts.length }})</h2>
-      <form class="form-grid" @submit.prevent="handleCreateAccount">
-        <label class="field">
-          <span>账户名称</span>
-          <input v-model="accountForm.name" required placeholder="例如 美区 Apple 礼品卡" :disabled="props.maintenanceMode" />
-        </label>
-        <label class="field">
-          <span>关联渠道（多账户可共享渠道）</span>
-          <select v-model="accountForm.channelId" :disabled="props.maintenanceMode">
-            <option value="">不关联</option>
-            <option v-for="ch in channels" :key="ch.id" :value="ch.id">{{ ch.name }}</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>账户类型</span>
-          <select v-model="accountForm.accountKind" :disabled="props.maintenanceMode">
-            <option value="bank_card">银行卡</option>
-            <option value="wallet">电子钱包</option>
-            <option value="gift_card">礼品卡</option>
-            <option value="other">其他</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>币种</span>
-          <select v-model="accountForm.currencyCode" :disabled="props.maintenanceMode">
-            <option v-for="c in (refData?.currencies ?? []).filter((x) => x.isActive)" :key="c.code" :value="c.code">
-              {{ c.code }}
-            </option>
-          </select>
-        </label>
-        <label class="field">
-          <span>启用账面余额管理</span>
-          <select v-model="accountForm.balanceEnabled" :disabled="props.maintenanceMode">
-            <option :value="true">启用（按流水计算）</option>
-            <option :value="false">不启用（不虚构余额）</option>
-          </select>
-        </label>
-        <label v-if="accountForm.balanceEnabled" class="field">
-          <span>初始余额（最小单位）</span>
-          <input v-model.number="accountForm.initialBalanceMinor" type="number" :disabled="props.maintenanceMode" />
-        </label>
-        <label class="field">
-          <span>安全余量（最小单位）</span>
-          <input v-model.number="accountForm.safetyMarginMinor" type="number" min="0" :disabled="props.maintenanceMode" />
-        </label>
-        <div class="actions-row full-span">
-          <button class="button" type="submit" :disabled="saving || props.maintenanceMode">创建账户</button>
+      <div class="card-header">
+        <h2 class="card-title">支付账户与余额（{{ visibleAccounts.length }}）</h2>
+        <div class="row-gap">
+          <label class="row-gap small muted">
+            <input v-model="showInactive" type="checkbox" style="width: auto" />
+            <span>显示已停用</span>
+          </label>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            :disabled="loading"
+            @click="loadAll"
+          >
+            刷新
+          </button>
         </div>
-      </form>
+      </div>
 
-      <div v-if="loading" class="muted">加载中...</div>
+      <p v-if="!visibleAccounts.length" class="notice">
+        {{ showInactive ? "暂无账户，请先在上方创建账户。" : "暂无启用中的账户。" }}
+      </p>
+
       <div v-else class="stack">
-        <div v-for="a in accounts" :key="a.id" class="list-item">
-          <div>
-            <strong>{{ a.name }}</strong>
-            <span class="muted small"> · {{ a.accountKind }} · {{ a.channelName ?? "无渠道" }}</span>
-            <div class="muted small">
-              账面余额：
-              {{ a.balanceEnabled && a.currentBalanceMinor !== null ? formatMinorMoney(a.currentBalanceMinor, a.currencyCode, refData?.currencies ?? []) : "未启用余额管理" }}
-              · 安全余量：{{ formatMinorMoney(a.safetyMarginMinor, a.currencyCode, refData?.currencies ?? []) }}
+        <div
+          v-for="acct in visibleAccounts"
+          :key="acct.id"
+          class="list-item"
+          :class="{ inactive: !acct.isActive }"
+        >
+          <div style="min-width: 0; flex: 1">
+            <div class="row-gap" style="flex-wrap: wrap">
+              <strong>{{ acct.name }}</strong>
+              <span class="badge badge-muted">{{ accountKindLabel(acct.accountKind) }}</span>
+              <span class="badge badge-muted">{{ acct.currencyCode }}</span>
+              <span v-if="!acct.isActive" class="badge badge-degraded">已停用</span>
+              <span
+                v-if="acct.balanceEnabled && acct.safetyMarginMinor > 0 && (acct.currentBalanceMinor ?? 0) <= acct.safetyMarginMinor"
+                class="badge badge-degraded"
+              >
+                低于安全线
+              </span>
+            </div>
+            <div class="small muted">
+              <template v-if="acct.balanceEnabled">
+                当前余额：<strong>{{ formatMoney(acct.currentBalanceMinor ?? 0, acct.currencyCode) }}</strong>
+                <template v-if="acct.safetyMarginMinor > 0">
+                  · 安全线：{{ formatMoney(acct.safetyMarginMinor, acct.currencyCode) }}
+                </template>
+              </template>
+              <template v-else>
+                不追踪余额（通用收付款记录账户）
+              </template>
+              <template v-if="acct.notes"> · {{ acct.notes }}</template>
             </div>
           </div>
-          <div class="row-gap">
-            <button class="button button-small button-ghost" type="button" @click="handleViewLedger(a)">
+
+          <div class="actions-row">
+            <button
+              v-if="acct.balanceEnabled && acct.isActive"
+              type="button"
+              class="button button-small"
+              :disabled="saving || props.maintenanceMode"
+              @click="openRechargeModal(acct)"
+            >
+              充值
+            </button>
+            <button
+              v-if="acct.balanceEnabled && acct.isActive"
+              type="button"
+              class="button button-ghost button-small"
+              :disabled="saving || props.maintenanceMode"
+              @click="openCalibrateModal(acct)"
+            >
+              校准余额
+            </button>
+            <button
+              v-if="acct.balanceEnabled"
+              type="button"
+              class="button button-ghost button-small"
+              :disabled="saving"
+              @click="openForecastModal(acct)"
+            >
+              30 天预测
+            </button>
+            <button
+              type="button"
+              class="button button-ghost button-small"
+              :disabled="saving"
+              @click="openAccountLedgerModal(acct)"
+            >
               流水
             </button>
-            <button class="button button-small" type="button" @click="handleForecast(a)">
-              30天预测
+            <button
+              type="button"
+              class="button button-ghost button-small"
+              :disabled="saving || props.maintenanceMode"
+              @click="openEditAccountModal(acct)"
+            >
+              编辑
+            </button>
+            <button
+              type="button"
+              class="button button-ghost button-small"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleToggleAccountActive(acct)"
+            >
+              {{ acct.isActive ? "停用" : "恢复" }}
+            </button>
+            <button
+              type="button"
+              class="button button-danger button-small"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleDeleteAccount(acct)"
+            >
+              删除
             </button>
           </div>
         </div>
       </div>
     </section>
 
+    <!-- 最近资金流水 -->
     <section class="card stack">
-      <h2 class="card-title">充值、校准与账户间划转</h2>
-      <form class="inline-form" @submit.prevent="handleRecharge">
-        <select v-model="rechargeForm.accountId" required :disabled="props.maintenanceMode">
-          <option value="">选择充值账户</option>
-          <option v-for="a in accounts.filter((x) => x.balanceEnabled)" :key="a.id" :value="a.id">
-            {{ a.name }} ({{ a.currencyCode }})
-          </option>
-        </select>
-        <input v-model.number="rechargeForm.amountMinor" type="number" min="1" placeholder="面值/充值额" required :disabled="props.maintenanceMode" />
-        <input v-model="rechargeForm.purchaseCostMinor" placeholder="实际购入成本 CNY(选填)" :disabled="props.maintenanceMode" />
-        <input v-model="rechargeForm.note" placeholder="备注" :disabled="props.maintenanceMode" />
-        <button class="button" type="submit" :disabled="saving || props.maintenanceMode">充值入账</button>
-      </form>
-
-      <form class="inline-form" @submit.prevent="handleCalibrate">
-        <select v-model="calibrateForm.accountId" required :disabled="props.maintenanceMode">
-          <option value="">选择校准账户</option>
-          <option v-for="a in accounts.filter((x) => x.balanceEnabled)" :key="a.id" :value="a.id">
-            {{ a.name }} ({{ a.currencyCode }})
-          </option>
-        </select>
-        <input v-model.number="calibrateForm.targetBalanceMinor" type="number" placeholder="核对后实际余额" required :disabled="props.maintenanceMode" />
-        <input v-model="calibrateForm.note" placeholder="校准说明" :disabled="props.maintenanceMode" />
-        <button class="button button-ghost" type="submit" :disabled="saving || props.maintenanceMode">生成校准流水</button>
-      </form>
-
-      <form class="inline-form" @submit.prevent="handleTransfer">
-        <select v-model="transferForm.fromAccountId" required :disabled="props.maintenanceMode">
-          <option value="">转出账户</option>
-          <option v-for="a in accounts.filter((x) => x.balanceEnabled)" :key="a.id" :value="a.id">{{ a.name }} ({{ a.currencyCode }})</option>
-        </select>
-        <select v-model="transferForm.toAccountId" required :disabled="props.maintenanceMode">
-          <option value="">转入账户</option>
-          <option v-for="a in accounts.filter((x) => x.balanceEnabled)" :key="a.id" :value="a.id">{{ a.name }} ({{ a.currencyCode }})</option>
-        </select>
-        <input v-model.number="transferForm.fromMinor" type="number" min="1" placeholder="转出额" required :disabled="props.maintenanceMode" />
-        <input v-model.number="transferForm.toMinor" type="number" min="1" placeholder="转入额" required :disabled="props.maintenanceMode" />
-        <input v-model.number="transferForm.feeMinor" type="number" min="0" placeholder="手续费" :disabled="props.maintenanceMode" />
-        <button class="button button-warn" type="submit" :disabled="saving || props.maintenanceMode">执行划转</button>
-      </form>
-
-      <div class="divider" />
-      <div class="muted small">
-        礼品卡参考分摊计算器（仅作参考，手填实际成本优先）：
-        面值 <input v-model.number="giftCalc.face" type="number" style="width: 90px; display: inline" />
-        实付 <input v-model.number="giftCalc.cost" type="number" style="width: 90px; display: inline" />
-        消耗 <input v-model.number="giftCalc.consume" type="number" style="width: 90px; display: inline" />
-        ⇒ 参考成本：<strong>{{ computeGiftCardReferenceCost(giftCalc.consume, giftCalc.face, giftCalc.cost) ?? "-" }}</strong>
-      </div>
-    </section>
-
-    <section v-if="activeForecast" class="card stack">
       <div class="card-header">
-        <h3 class="card-title">30 天资金预测：{{ activeForecast.accountName }} ({{ activeForecast.currencyCode }})</h3>
-        <button class="button button-small button-ghost" type="button" @click="activeForecast = null">关闭</button>
+        <h2 class="card-title">最近资金流水（{{ globalLedger.length }}）</h2>
+        <div class="row-gap">
+          <select
+            v-model="ledgerFilterAccountId"
+            style="width: auto; min-width: 160px"
+            @change="loadGlobalLedger"
+          >
+            <option value="">全部账户</option>
+            <option v-for="a in accounts" :key="a.id" :value="a.id">
+              {{ a.name }} ({{ a.currencyCode }})
+            </option>
+          </select>
+        </div>
       </div>
-      <div class="grid">
-        <div class="item">
-          <dt>预计总支出</dt>
-          <dd>{{ formatMinorMoney(activeForecast.totalProjectedOutflowMinor, activeForecast.currencyCode, refData?.currencies ?? []) }}</dd>
-        </div>
-        <div class="item">
-          <dt>首次缺口日期 / 缺口额</dt>
-          <dd>{{ activeForecast.firstShortfallDate ? `${activeForecast.firstShortfallDate} (缺 ${activeForecast.firstGapMinor})` : "无缺口" }}</dd>
-        </div>
-        <div class="item">
-          <dt>建议补充金额</dt>
-          <dd>{{ formatMinorMoney(activeForecast.suggestedTopUpMinor, activeForecast.currencyCode, refData?.currencies ?? []) }}</dd>
-        </div>
-        <div class="item">
-          <dt>未分配账户应付（单列）</dt>
-          <dd>{{ activeForecast.unassignedPayableCount }} 笔</dd>
+
+      <p v-if="!globalLedger.length" class="notice">暂无资金流水记录。</p>
+      <div v-else class="stack">
+        <div v-for="item in globalLedger" :key="item.id" class="list-item">
+          <div style="min-width: 0; flex: 1">
+            <div class="row-gap" style="flex-wrap: wrap">
+              <span class="badge badge-muted">{{ ledgerKindLabel(item.kind) }}</span>
+              <strong>{{ item.accountName ?? item.accountId }}</strong>
+              <strong
+                :style="{
+                  color: item.signedMinor >= 0 ? 'var(--ok-text)' : 'var(--err-text)',
+                }"
+              >
+                {{ item.signedMinor >= 0 ? "+" : "-" }}{{ formatMoney(Math.abs(item.signedMinor), item.currencyCode) }}
+              </strong>
+            </div>
+            <div class="small muted">
+              {{ item.occurredAt.slice(0, 10) }}
+              <template
+                v-if="
+                  formatPurchaseCostHint(
+                    item.signedMinor,
+                    item.currencyCode,
+                    item.purchaseCostMinor,
+                    item.purchaseCostCurrencyCode,
+                  )
+                "
+              >
+                · {{
+                  formatPurchaseCostHint(
+                    item.signedMinor,
+                    item.currencyCode,
+                    item.purchaseCostMinor,
+                    item.purchaseCostCurrencyCode,
+                  )
+                }}
+              </template>
+              <template v-if="item.note"> · {{ item.note }}</template>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
-    <section v-if="selectedLedger" class="card stack">
+    <!-- 收款二维码（默认折叠，供 Telegram 群消息附带） -->
+    <section class="card stack">
       <div class="card-header">
-        <h3 class="card-title">账户流水：{{ selectedLedger.accountName }}</h3>
-        <button class="button button-small button-ghost" type="button" @click="selectedLedger = null">关闭</button>
+        <h2 class="card-title">收款二维码（供 Telegram 群消息附带，{{ qrAssets.length }}）</h2>
+        <button
+          type="button"
+          class="button button-ghost button-small"
+          @click="showQrSection = !showQrSection"
+        >
+          {{ showQrSection ? "收起" : "展开管理" }}
+        </button>
       </div>
-      <div v-for="l in selectedLedger.items" :key="l.id" class="list-item small">
-        <span>[{{ l.kind }}] {{ l.signedMinor }} {{ l.currencyCode }} · {{ l.note }}</span>
-        <span class="muted">{{ l.occurredAt }}</span>
-      </div>
+
+      <template v-if="showQrSection">
+        <form class="form-grid" @submit.prevent="handleUploadQr">
+          <label class="field">
+            <span>二维码名称 *</span>
+            <input
+              v-model="qrForm.label"
+              placeholder="例如：微信收款码 / 支付宝收款码"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <label class="field">
+            <span>图片文件（PNG / JPEG / WebP，≤ 2 MB）*</span>
+            <input
+              ref="qrFileInputRef"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              :disabled="props.maintenanceMode"
+              @change="handleQrFileChange"
+            />
+          </label>
+          <div class="full-span row-gap">
+            <button type="submit" class="button button-small" :disabled="saving || props.maintenanceMode">
+              上传二维码
+            </button>
+            <span v-if="qrForm.fileName" class="small muted">已选择：{{ qrForm.fileName }}</span>
+          </div>
+        </form>
+
+        <p v-if="!qrAssets.length" class="notice">暂未上传收款二维码。</p>
+        <div v-else class="list-grid">
+          <div v-for="qr in qrAssets" :key="qr.id" class="car-card">
+            <div class="card-header">
+              <strong>{{ qr.label }}</strong>
+              <span class="small muted">{{ Math.ceil(qr.byteSize / 1024) }} KB</span>
+            </div>
+            <img
+              :src="`/api/v1/qr-assets/${qr.id}/image`"
+              :alt="qr.label"
+              style="width: 100%; max-height: 180px; object-fit: contain; border-radius: 0.4rem; background: var(--bg)"
+            />
+            <div class="actions-row">
+              <a
+                class="button button-ghost button-small"
+                :href="`/api/v1/qr-assets/${qr.id}/image`"
+                target="_blank"
+                rel="noopener"
+                style="text-decoration: none"
+              >
+                查看原图
+              </a>
+              <button
+                type="button"
+                class="button button-danger button-small"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleDeleteQr(qr)"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
     </section>
+
+    <!-- 弹窗 1：充值 -->
+    <div
+      v-if="rechargeModalAccount"
+      class="modal-backdrop"
+      @click.self="rechargeModalAccount = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>账户充值 · {{ rechargeModalAccount.name }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="rechargeModalAccount = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleRechargeSubmit">
+          <div class="small muted">
+            当前余额：{{
+              formatMoney(
+                rechargeModalAccount.currentBalanceMinor ?? 0,
+                rechargeModalAccount.currencyCode,
+              )
+            }}
+          </div>
+          <label class="field">
+            <span>充值面额（{{ rechargeModalAccount.currencyCode }}）*</span>
+            <input
+              v-model="rechargeForm.amountInput"
+              placeholder="例如 500 或 100.5"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <label class="field">
+            <span>实付人民币（选填，CNY）</span>
+            <input
+              v-model="rechargeForm.costCnyInput"
+              placeholder="例如购入 500 印度卢比礼品卡花了 42.5 元"
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <div v-if="rechargeCostPreview" class="warn-box small">
+            {{ rechargeCostPreview }}
+          </div>
+          <label class="field">
+            <span>备注（选填）</span>
+            <input
+              v-model="rechargeForm.note"
+              placeholder="例如：渠道购入礼品卡 / 钱包充值"
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <div class="row-gap">
+            <button type="submit" class="button" :disabled="saving || props.maintenanceMode">
+              确认充值
+            </button>
+            <button
+              type="button"
+              class="button button-ghost"
+              @click="rechargeModalAccount = null"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 2：校准余额 -->
+    <div
+      v-if="calibrateModalAccount"
+      class="modal-backdrop"
+      @click.self="calibrateModalAccount = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>校准余额 · {{ calibrateModalAccount.name }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="calibrateModalAccount = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleCalibrateSubmit">
+          <div class="small muted">
+            当前账面余额：{{
+              formatMoney(
+                calibrateModalAccount.currentBalanceMinor ?? 0,
+                calibrateModalAccount.currencyCode,
+              )
+            }}
+          </div>
+          <label class="field">
+            <span>实际余额（{{ calibrateModalAccount.currencyCode }}）*</span>
+            <input
+              v-model="calibrateForm.targetInput"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <label class="field">
+            <span>校准说明</span>
+            <input
+              v-model="calibrateForm.note"
+              placeholder="人工核对校准"
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <div class="row-gap">
+            <button type="submit" class="button" :disabled="saving || props.maintenanceMode">
+              确认校准
+            </button>
+            <button
+              type="button"
+              class="button button-ghost"
+              @click="calibrateModalAccount = null"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 3：编辑账户 -->
+    <div
+      v-if="editingAccount"
+      class="modal-backdrop"
+      @click.self="editingAccount = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>编辑账户 · {{ editingAccount.name }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="editingAccount = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleSaveEditAccount">
+          <label class="field">
+            <span>账户名称 *</span>
+            <input
+              v-model="editAccountForm.name"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <label class="field">
+            <span>账户类型</span>
+            <select v-model="editAccountForm.accountKind" :disabled="props.maintenanceMode">
+              <option value="wallet">电子钱包 / 平台余额</option>
+              <option value="bank_card">银行卡</option>
+              <option value="gift_card">礼品卡账户</option>
+              <option value="other">其他账户</option>
+            </select>
+          </label>
+          <div class="field">
+            <span>账户币种（创建后不可更改）</span>
+            <div class="field-static">{{ editingAccount.currencyCode }}</div>
+          </div>
+          <label class="checkbox-row" style="padding-top: 0">
+            <input
+              v-model="editAccountForm.balanceEnabled"
+              type="checkbox"
+              :disabled="props.maintenanceMode"
+            />
+            <span>启用余额追踪与充值管理</span>
+          </label>
+          <label v-if="editAccountForm.balanceEnabled" class="field">
+            <span>安全警戒余额（{{ editingAccount.currencyCode }}）</span>
+            <input
+              v-model="editAccountForm.safetyMarginInput"
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <label class="field">
+            <span>备注</span>
+            <input v-model="editAccountForm.notes" :disabled="props.maintenanceMode" />
+          </label>
+          <div class="row-gap">
+            <button type="submit" class="button" :disabled="saving || props.maintenanceMode">
+              保存修改
+            </button>
+            <button
+              type="button"
+              class="button button-ghost"
+              @click="editingAccount = null"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 4：单账户流水 -->
+    <div
+      v-if="ledgerModalAccount"
+      class="modal-backdrop"
+      @click.self="ledgerModalAccount = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>账户流水 · {{ ledgerModalAccount.name }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="ledgerModalAccount = null"
+          >
+            ✕
+          </button>
+        </div>
+        <div class="modal-body">
+          <p v-if="loadingAccountLedger" class="notice">正在加载流水...</p>
+          <p v-else-if="!accountLedgerRows.length" class="notice">该账户暂无流水记录。</p>
+          <div v-else class="stack">
+            <div v-for="row in accountLedgerRows" :key="row.id" class="list-item">
+              <div style="min-width: 0; flex: 1">
+                <div class="row-gap">
+                  <span class="badge badge-muted">{{ ledgerKindLabel(row.kind) }}</span>
+                  <strong
+                    :style="{
+                      color: row.signedMinor >= 0 ? 'var(--ok-text)' : 'var(--err-text)',
+                    }"
+                  >
+                    {{ row.signedMinor >= 0 ? "+" : "-" }}{{ formatMoney(Math.abs(row.signedMinor), row.currencyCode) }}
+                  </strong>
+                </div>
+                <div class="small muted">
+                  {{ row.occurredAt.slice(0, 10) }}
+                  <template
+                    v-if="
+                      formatPurchaseCostHint(
+                        row.signedMinor,
+                        row.currencyCode,
+                        row.purchaseCostMinor,
+                        row.purchaseCostCurrencyCode,
+                      )
+                    "
+                  >
+                    · {{
+                      formatPurchaseCostHint(
+                        row.signedMinor,
+                        row.currencyCode,
+                        row.purchaseCostMinor,
+                        row.purchaseCostCurrencyCode,
+                      )
+                    }}
+                  </template>
+                  <template v-if="row.note"> · {{ row.note }}</template>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 弹窗 5：未来 30 天预测 -->
+    <div
+      v-if="forecastModalAccount"
+      class="modal-backdrop"
+      @click.self="forecastModalAccount = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>未来 30 天余额预测 · {{ forecastModalAccount.name }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="forecastModalAccount = null"
+          >
+            ✕
+          </button>
+        </div>
+        <div class="modal-body">
+          <p v-if="loadingForecast" class="notice">正在计算预测数据...</p>
+          <template v-else-if="forecastData">
+            <div class="small">
+              当前余额：<strong>{{ formatMoney(forecastData.currentBalanceMinor ?? 0, forecastData.currencyCode) }}</strong>
+              · 安全警戒线：{{ formatMoney(forecastData.safetyMarginMinor, forecastData.currencyCode) }}
+              · 未来 {{ forecastData.windowDays }} 天预计支出：
+              <strong>{{ formatMoney(forecastData.totalProjectedOutflowMinor, forecastData.currencyCode) }}</strong>
+            </div>
+            <div v-if="forecastData.firstShortfallDate" class="error-box small">
+              预计将在 {{ forecastData.firstShortfallDate }} 跌破安全线，缺口
+              {{ formatMoney(forecastData.firstGapMinor, forecastData.currencyCode) }}；
+              建议提前充值 {{ formatMoney(forecastData.suggestedTopUpMinor, forecastData.currencyCode) }}。
+            </div>
+            <div v-else class="ok-box small">
+              未来 {{ forecastData.windowDays }} 天预计余额充足，不会跌破安全线。
+            </div>
+
+            <div v-if="forecastData.unassignedPayableCount > 0" class="warn-box small">
+              注意：尚有 {{ forecastData.unassignedPayableCount }} 笔应付账单/订阅未绑定付款账户，未计入本账户支出预测。
+            </div>
+
+            <div class="stack" style="max-height: 260px; overflow-y: auto">
+              <div
+                v-for="pt in forecastData.dailyPoints.filter((d) => d.dayOutflowMinor > 0)"
+                :key="pt.date"
+                class="list-item"
+              >
+                <div>
+                  <strong>{{ pt.date }}</strong>
+                  <div class="small muted">
+                    当日预计扣款 {{ formatMoney(pt.dayOutflowMinor, forecastData.currencyCode) }}
+                    <template v-if="pt.items.length">
+                      · {{ pt.items.map((x) => x.title).join("、") }}
+                    </template>
+                  </div>
+                </div>
+                <strong
+                  :style="{
+                    color: pt.isShortfall ? 'var(--err-text)' : 'inherit',
+                  }"
+                >
+                  余 {{ formatMoney(pt.projectedBalanceAfterMinor, forecastData.currencyCode) }}
+                </strong>
+              </div>
+              <p
+                v-if="!forecastData.dailyPoints.some((d) => d.dayOutflowMinor > 0)"
+                class="notice"
+              >
+                未来 {{ forecastData.windowDays }} 天该账户名下暂无预计自动扣款或到期账单。
+              </p>
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

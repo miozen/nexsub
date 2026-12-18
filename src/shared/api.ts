@@ -476,6 +476,7 @@ export interface BillDetailData {
 export interface AccountLedgerItem {
   id: string;
   accountId: string;
+  accountName?: string;
   signedMinor: number;
   currencyCode: string;
   kind:

@@ -39,6 +39,39 @@ export function createAccountApi(payload: {
   return requestJson("/api/v1/accounts", { method: "POST", body: payload });
 }
 
+export function updateAccountApi(
+  id: string,
+  payload: {
+    expectedVersion: number;
+    name?: string;
+    accountKind?: string;
+    balanceEnabled?: boolean;
+    safetyMarginMinor?: number;
+    isActive?: boolean;
+    notes?: string;
+  },
+): Promise<{ updated: boolean }> {
+  return requestJson(`/api/v1/accounts/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: payload,
+  });
+}
+
+export function deleteAccountApi(
+  id: string,
+  expectedVersion: number,
+): Promise<{ deleted: boolean }> {
+  return requestJson(`/api/v1/accounts/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    body: { expectedVersion },
+  });
+}
+
+export function listLedgerApi(accountId?: string): Promise<AccountLedgerItem[]> {
+  const qs = accountId ? `?accountId=${encodeURIComponent(accountId)}` : "";
+  return requestJson<AccountLedgerItem[]>(`/api/v1/ledger${qs}`);
+}
+
 export function listAccountLedgerApi(accountId: string): Promise<AccountLedgerItem[]> {
   return requestJson<AccountLedgerItem[]>(
     `/api/v1/accounts/${encodeURIComponent(accountId)}/ledger`,
@@ -103,6 +136,12 @@ export function uploadQrAssetApi(payload: {
   imageBase64: string;
 }): Promise<{ qrId: string }> {
   return requestJson("/api/v1/qr-assets", { method: "POST", body: payload });
+}
+
+export function deleteQrAssetApi(qrId: string): Promise<{ deleted: boolean }> {
+  return requestJson(`/api/v1/qr-assets/${encodeURIComponent(qrId)}`, {
+    method: "DELETE",
+  });
 }
 
 export function getBillDetailApi(billId: string): Promise<BillDetailData> {

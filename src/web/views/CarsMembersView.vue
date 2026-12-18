@@ -11,6 +11,7 @@ import type {
   CurrencyItem,
   MemberItem,
   MembershipItem,
+  PaymentAccountItem,
   ReferenceDataBundle,
   SubscriptionItem,
 } from "../../shared/api";
@@ -45,6 +46,7 @@ import {
   updateMemberApi,
   updateSubscriptionApi,
 } from "../api/s02";
+import { listAccountsApi } from "../api/s03";
 import FloatingNotice from "../components/FloatingNotice.vue";
 import LocalIcon from "../components/LocalIcon.vue";
 
@@ -74,6 +76,7 @@ const cars = ref<CarItem[]>([]);
 const subscriptions = ref<SubscriptionItem[]>([]);
 const members = ref<MemberItem[]>([]);
 const memberships = ref<MembershipItem[]>([]);
+const accounts = ref<PaymentAccountItem[]>([]);
 const refData = ref<ReferenceDataBundle | null>(null);
 
 const showEndedMemberships = ref(false);
@@ -196,6 +199,7 @@ const joinedForm = reactive({
   billingMode: "recurring",
   amountInput: "",
   currencyCode: "CNY",
+  defaultAccountId: "",
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
@@ -212,6 +216,7 @@ const editJoinedForm = reactive({
   billingMode: "recurring",
   amountInput: "",
   currencyCode: "CNY",
+  defaultAccountId: "",
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
@@ -229,6 +234,31 @@ function currencyOptionsWithFallback(code: string): CurrencyItem[] {
   if (active.some((c) => c.code === code)) return active;
   const matched = (refData.value?.currencies ?? []).find((c) => c.code === code);
   return matched ? [...active, matched] : active;
+}
+
+const activeAccounts = computed<PaymentAccountItem[]>(() =>
+  accounts.value.filter((a) => a.isActive),
+);
+
+function accountOptionsWithFallback(selectedId: string): PaymentAccountItem[] {
+  const active = activeAccounts.value;
+  if (!selectedId || active.some((a) => a.id === selectedId)) {
+    return active;
+  }
+  const matched = accounts.value.find((a) => a.id === selectedId);
+  return matched ? [...active, matched] : active;
+}
+
+function formatAccountOption(acct: PaymentAccountItem): string {
+  const sym =
+    (refData.value?.currencies ?? []).find((c) => c.code === acct.currencyCode)
+      ?.symbol ?? "";
+  return `${acct.name}（${sym} ${acct.currencyCode}）${acct.isActive ? "" : "（已停用）"}`;
+}
+
+function getAccountName(accountId: string | null): string {
+  if (!accountId) return "";
+  return accounts.value.find((a) => a.id === accountId)?.name ?? accountId;
 }
 
 function getMinorUnits(currencyCode: string): number {
@@ -446,18 +476,20 @@ function handleHostSubChange(): void {
 async function loadAll(): Promise<void> {
   loading.value = true;
   try {
-    const [c, s, m, ms, r] = await Promise.all([
+    const [c, s, m, ms, r, accts] = await Promise.all([
       listCarsApi(),
       listSubscriptionsApi(),
       listMembersApi(),
       listMembershipsApi(),
       getReferenceData(),
+      listAccountsApi(),
     ]);
     cars.value = c;
     subscriptions.value = s;
     members.value = m;
     memberships.value = ms;
     refData.value = r;
+    accounts.value = accts;
     for (const item of ms) {
       if (!leaveDates[item.id]) {
         leaveDates[item.id] = todayStr;
@@ -970,6 +1002,7 @@ async function handleCreateJoinedShare(): Promise<void> {
       accountIdentifier: joinedForm.accountIdentifier,
       amountMinor,
       currencyCode: joinedForm.currencyCode,
+      defaultAccountId: joinedForm.defaultAccountId || null,
       autoRenew: joinedForm.billingMode === "recurring",
       anchorDate: joinedForm.anchorDate,
       cycleUnit: joinedForm.cycleUnit,
@@ -981,6 +1014,7 @@ async function handleCreateJoinedShare(): Promise<void> {
     joinedForm.accountIdentifier = "";
     joinedForm.amountInput = "";
     joinedForm.currencyCode = "CNY";
+    joinedForm.defaultAccountId = "";
     joinedForm.notes = "";
     notice.value = "已登记我上的车。";
     await loadAll();
@@ -1002,6 +1036,7 @@ function openEditJoined(sub: SubscriptionItem): void {
   editJoinedForm.accountIdentifier = sub.accountIdentifier;
   editJoinedForm.billingMode = sub.billingMode;
   editJoinedForm.currencyCode = sub.currencyCode;
+  editJoinedForm.defaultAccountId = sub.defaultAccountId ?? "";
   editJoinedForm.amountInput =
     sub.billingMode === "free"
       ? "0"
@@ -1046,6 +1081,7 @@ async function handleSaveJoinedEdit(): Promise<void> {
         accountIdentifier: editJoinedForm.accountIdentifier,
         amountMinor: nextAmountMinor,
         currencyCode: editJoinedForm.currencyCode,
+        defaultAccountId: editJoinedForm.defaultAccountId || null,
         anchorDate: editJoinedForm.anchorDate,
         cycleUnit: editJoinedForm.cycleUnit,
         cycleInterval: editJoinedForm.cycleInterval,
@@ -1082,6 +1118,7 @@ async function handleSaveJoinedEdit(): Promise<void> {
         platformId: editJoinedForm.platformId || null,
         regionCode: editJoinedForm.regionCode || null,
         accountIdentifier: editJoinedForm.accountIdentifier,
+        defaultAccountId: editJoinedForm.defaultAccountId || null,
         notes: editJoinedForm.notes,
         paymentMethodNote: "",
       });
@@ -1890,6 +1927,15 @@ onBeforeUnmount(() => {
                 <span>预计下次账单日</span>
                 <div class="field-static">{{ joinedCreateNextPreview }}</div>
               </div>
+              <label class="field">
+                <span>默认付款账户（选填）</span>
+                <select v-model="joinedForm.defaultAccountId" :disabled="props.maintenanceMode">
+                  <option value="">不指定</option>
+                  <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
+                    {{ formatAccountOption(a) }}
+                  </option>
+                </select>
+              </label>
             </div>
           </div>
 
@@ -1957,6 +2003,9 @@ onBeforeUnmount(() => {
                     · 账单日期：{{ sub.schedule.anchorDate }}
                   </template>
                   <template v-if="sub.accountIdentifier"> · 账号：{{ sub.accountIdentifier }}</template>
+                  <template v-if="sub.defaultAccountId">
+                    · 付款账户：{{ getAccountName(sub.defaultAccountId) }}
+                  </template>
                   <template v-if="sub.notes || sub.paymentMethodNote">
                     · 备注：{{ sub.notes || sub.paymentMethodNote }}
                   </template>
@@ -2517,6 +2566,19 @@ onBeforeUnmount(() => {
                 <span>预计下次账单日</span>
                 <div class="field-static">{{ joinedEditNextPreview }}</div>
               </div>
+              <label class="field">
+                <span>默认付款账户（选填）</span>
+                <select v-model="editJoinedForm.defaultAccountId" :disabled="props.maintenanceMode">
+                  <option value="">不指定</option>
+                  <option
+                    v-for="a in accountOptionsWithFallback(editJoinedForm.defaultAccountId)"
+                    :key="a.id"
+                    :value="a.id"
+                  >
+                    {{ formatAccountOption(a) }}
+                  </option>
+                </select>
+              </label>
             </div>
           </div>
 

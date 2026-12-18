@@ -7,6 +7,7 @@ import {
 } from "../../domain/cycles/calendar";
 import type {
   CurrencyItem,
+  PaymentAccountItem,
   ReferenceDataBundle,
   SubscriptionItem,
 } from "../../shared/api";
@@ -28,6 +29,7 @@ import {
   unarchiveSubscriptionApi,
   updateSubscriptionApi,
 } from "../api/s02";
+import { listAccountsApi } from "../api/s03";
 import FloatingNotice from "../components/FloatingNotice.vue";
 import LocalIcon from "../components/LocalIcon.vue";
 
@@ -40,6 +42,7 @@ const saving = ref(false);
 const errorMessage = ref<string | null>(null);
 const notice = ref<string | null>(null);
 const subscriptions = ref<SubscriptionItem[]>([]);
+const accounts = ref<PaymentAccountItem[]>([]);
 const refData = ref<ReferenceDataBundle | null>(null);
 const showArchived = ref(false);
 const currencyManuallyPicked = ref(false);
@@ -57,6 +60,7 @@ const form = reactive({
   accountIdentifier: "",
   amountInput: "",
   currencyCode: "CNY",
+  defaultAccountId: "",
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
@@ -74,6 +78,7 @@ const editForm = reactive({
   accountIdentifier: "",
   amountInput: "",
   currencyCode: "CNY",
+  defaultAccountId: "",
   anchorDate: todayStr,
   cycleUnit: "month",
   cycleInterval: 1,
@@ -96,6 +101,31 @@ const editCurrencyOptions = computed<CurrencyItem[]>(() => {
   );
   return matched ? [...active, matched] : active;
 });
+
+const activeAccounts = computed<PaymentAccountItem[]>(() =>
+  accounts.value.filter((a) => a.isActive),
+);
+
+function accountOptionsWithFallback(selectedId: string): PaymentAccountItem[] {
+  const active = activeAccounts.value;
+  if (!selectedId || active.some((a) => a.id === selectedId)) {
+    return active;
+  }
+  const matched = accounts.value.find((a) => a.id === selectedId);
+  return matched ? [...active, matched] : active;
+}
+
+function formatAccountOption(acct: PaymentAccountItem): string {
+  const sym =
+    (refData.value?.currencies ?? []).find((c) => c.code === acct.currencyCode)
+      ?.symbol ?? "";
+  return `${acct.name}（${sym} ${acct.currencyCode}）${acct.isActive ? "" : "（已停用）"}`;
+}
+
+function getAccountName(accountId: string | null): string {
+  if (!accountId) return "";
+  return accounts.value.find((a) => a.id === accountId)?.name ?? accountId;
+}
 
 const ownedSubscriptions = computed(() =>
   subscriptions.value.filter((s) => s.businessType !== "shared_participant"),
@@ -218,12 +248,14 @@ function formatAmountDisplay(sub: SubscriptionItem): string {
 async function loadAll(): Promise<void> {
   loading.value = true;
   try {
-    const [subs, refs] = await Promise.all([
+    const [subs, refs, accts] = await Promise.all([
       listSubscriptionsApi(),
       getReferenceData(),
+      listAccountsApi(),
     ]);
     subscriptions.value = subs;
     refData.value = refs;
+    accounts.value = accts;
     for (const s of subs) {
       if (!resumeDates[s.id]) {
         resumeDates[s.id] = todayStr;
@@ -266,6 +298,7 @@ async function handleCreate(): Promise<void> {
       accountIdentifier: form.accountIdentifier,
       amountMinor,
       currencyCode: form.currencyCode,
+      defaultAccountId: form.defaultAccountId || null,
       autoRenew: form.billingMode === "recurring",
       anchorDate: form.anchorDate,
       cycleUnit: form.cycleUnit,
@@ -277,6 +310,7 @@ async function handleCreate(): Promise<void> {
     form.planName = "";
     form.accountIdentifier = "";
     form.amountInput = "";
+    form.defaultAccountId = "";
     form.notes = "";
     currencyManuallyPicked.value = false;
     notice.value = "订阅已创建。";
@@ -300,6 +334,7 @@ function openEdit(sub: SubscriptionItem): void {
   editForm.regionCode = sub.regionCode ?? "";
   editForm.accountIdentifier = sub.accountIdentifier;
   editForm.currencyCode = sub.currencyCode;
+  editForm.defaultAccountId = sub.defaultAccountId ?? "";
   editForm.amountInput =
     sub.billingMode === "free"
       ? "0"
@@ -350,6 +385,7 @@ async function handleSaveEdit(): Promise<void> {
         accountIdentifier: editForm.accountIdentifier,
         amountMinor: nextAmountMinor,
         currencyCode: editForm.currencyCode,
+        defaultAccountId: editForm.defaultAccountId || null,
         anchorDate: editForm.anchorDate,
         cycleUnit: editForm.cycleUnit,
         cycleInterval: editForm.cycleInterval,
@@ -387,6 +423,7 @@ async function handleSaveEdit(): Promise<void> {
         planName: editForm.planName,
         regionCode: editForm.regionCode || null,
         accountIdentifier: editForm.accountIdentifier,
+        defaultAccountId: editForm.defaultAccountId || null,
         notes: editForm.notes,
         paymentMethodNote: "",
       });
@@ -686,6 +723,16 @@ onBeforeUnmount(() => {
               <span>预计下次账单日</span>
               <div class="field-static">{{ createNextBillPreview }}</div>
             </div>
+
+            <label class="field">
+              <span>默认付款账户（选填）</span>
+              <select v-model="form.defaultAccountId" :disabled="props.maintenanceMode">
+                <option value="">不指定</option>
+                <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
+                  {{ formatAccountOption(a) }}
+                </option>
+              </select>
+            </label>
           </div>
         </div>
 
@@ -756,6 +803,9 @@ onBeforeUnmount(() => {
                 </template>
                 <template v-if="sub.accountIdentifier">
                   · 账号：{{ sub.accountIdentifier }}
+                </template>
+                <template v-if="sub.defaultAccountId">
+                  · 付款账户：{{ getAccountName(sub.defaultAccountId) }}
                 </template>
                 <template v-if="sub.notes || sub.paymentMethodNote">
                   · 备注：{{ sub.notes || sub.paymentMethodNote }}
@@ -984,6 +1034,19 @@ onBeforeUnmount(() => {
                 <span>预计下次账单日</span>
                 <div class="field-static">{{ editNextBillPreview }}</div>
               </div>
+              <label class="field">
+                <span>默认付款账户（选填）</span>
+                <select v-model="editForm.defaultAccountId" :disabled="props.maintenanceMode">
+                  <option value="">不指定</option>
+                  <option
+                    v-for="a in accountOptionsWithFallback(editForm.defaultAccountId)"
+                    :key="a.id"
+                    :value="a.id"
+                  >
+                    {{ formatAccountOption(a) }}
+                  </option>
+                </select>
+              </label>
             </div>
           </div>
 

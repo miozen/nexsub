@@ -4,13 +4,17 @@ import {
   createAccount,
   createChannel,
   createQrAsset,
+  deleteAccount,
+  deleteQrAsset,
   getQrAssetBinary,
   listAccountLedger,
   listAccounts,
+  listAllLedger,
   listChannels,
   listQrAssets,
   rechargeAccount,
   transferBetweenAccounts,
+  updateAccount,
   updateChannel,
 } from "../db/accounts";
 import { AppHttpError, successEnvelope } from "./errors";
@@ -142,6 +146,81 @@ export function registerAccountAndQrRoutes(app: NexSubHonoApp): void {
       successEnvelope({ accountId: result.accountId }, c.get("requestId")),
       201,
     );
+  });
+
+  app.patch("/api/v1/accounts/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const body = await parseJsonObject(c);
+    const expectedVersion = readOptionalInt(body, "expectedVersion");
+    if (expectedVersion === undefined) {
+      throw new AppHttpError(400, "BAD_INPUT", "缺少版本号 expectedVersion。");
+    }
+
+    const result = await updateAccount({
+      db,
+      id: c.req.param("id"),
+      expectedVersion,
+      name: readOptionalString(body, "name"),
+      accountKind: readOptionalString(body, "accountKind"),
+      balanceEnabled: readOptionalBoolean(body, "balanceEnabled"),
+      safetyMarginMinor: readOptionalInt(body, "safetyMarginMinor"),
+      isActive: readOptionalBoolean(body, "isActive"),
+      notes: readOptionalString(body, "notes"),
+      requestId: c.get("requestId"),
+    });
+    if (!result.ok) {
+      throw new AppHttpError(
+        mapFailureCodeToStatus(result.code),
+        result.code,
+        result.message,
+      );
+    }
+    return c.json(successEnvelope({ updated: true }, c.get("requestId")), 200);
+  });
+
+  app.delete("/api/v1/accounts/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    let expectedVersion: number | undefined;
+    try {
+      const body = await parseJsonObject(c);
+      expectedVersion = readOptionalInt(body, "expectedVersion");
+    } catch {
+      expectedVersion = undefined;
+    }
+    if (expectedVersion === undefined) {
+      const q = c.req.query("expectedVersion");
+      if (q && /^\d+$/.test(q)) {
+        expectedVersion = Number.parseInt(q, 10);
+      }
+    }
+    if (expectedVersion === undefined) {
+      throw new AppHttpError(400, "BAD_INPUT", "缺少版本号 expectedVersion。");
+    }
+
+    const result = await deleteAccount({
+      db,
+      id: c.req.param("id"),
+      expectedVersion,
+      requestId: c.get("requestId"),
+    });
+    if (!result.ok) {
+      throw new AppHttpError(
+        mapFailureCodeToStatus(result.code),
+        result.code,
+        result.message,
+      );
+    }
+    return c.json(successEnvelope({ deleted: true }, c.get("requestId")), 200);
+  });
+
+  app.get("/api/v1/ledger", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: true });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: false });
+    const accountId = c.req.query("accountId") || undefined;
+    const items = await listAllLedger(db, { accountId });
+    return c.json(successEnvelope(items, c.get("requestId")), 200);
   });
 
   app.get("/api/v1/accounts/:id/ledger", async (c) => {
@@ -328,5 +407,23 @@ export function registerAccountAndQrRoutes(app: NexSubHonoApp): void {
         "X-Content-Type-Options": "nosniff",
       },
     });
+  });
+
+  app.delete("/api/v1/qr-assets/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const result = await deleteQrAsset({
+      db,
+      id: c.req.param("id"),
+      requestId: c.get("requestId"),
+    });
+    if (!result.ok) {
+      throw new AppHttpError(
+        mapFailureCodeToStatus(result.code),
+        result.code,
+        result.message,
+      );
+    }
+    return c.json(successEnvelope({ deleted: true }, c.get("requestId")), 200);
   });
 }

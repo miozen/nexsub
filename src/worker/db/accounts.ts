@@ -337,6 +337,256 @@ export async function createAccount(params: {
   return { ok: true, accountId };
 }
 
+export async function updateAccount(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  name?: string;
+  accountKind?: string;
+  balanceEnabled?: boolean;
+  safetyMarginMinor?: number;
+  isActive?: boolean;
+  notes?: string;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      code: "BAD_INPUT" | "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY";
+      message: string;
+    }
+> {
+  const existing = await params.db
+    .prepare(
+      `SELECT id, name, account_kind, balance_enabled, safety_margin_minor, is_active, notes, version
+       FROM payment_accounts WHERE id = ? LIMIT 1`,
+    )
+    .bind(params.id)
+    .first<{
+      id: string;
+      name: string;
+      account_kind: AccountKind;
+      balance_enabled: number;
+      safety_margin_minor: number;
+      is_active: number;
+      notes: string;
+      version: number;
+    }>();
+
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "账户不存在。" };
+  }
+  if (existing.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "账户版本冲突，请刷新重试。" };
+  }
+
+  const name = params.name !== undefined ? params.name.trim() : existing.name;
+  if (name.length < 1 || name.length > 60) {
+    return { ok: false, code: "BAD_INPUT", message: "账户名称长度须为 1–60 个字符。" };
+  }
+  const accountKind = params.accountKind ?? existing.account_kind;
+  if (!isValidAccountKind(accountKind)) {
+    return { ok: false, code: "BAD_INPUT", message: "无效的账户类型。" };
+  }
+  const safetyMarginMinor = params.safetyMarginMinor ?? existing.safety_margin_minor;
+  if (!validateNonNegativeMinor(safetyMarginMinor)) {
+    return { ok: false, code: "BAD_INPUT", message: "安全余量必须为非负整数。" };
+  }
+  const balanceEnabled =
+    params.balanceEnabled !== undefined ? (params.balanceEnabled ? 1 : 0) : existing.balance_enabled;
+  const isActive =
+    params.isActive !== undefined ? (params.isActive ? 1 : 0) : existing.is_active;
+  const notes =
+    params.notes !== undefined ? params.notes.trim().slice(0, 300) : existing.notes;
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  try {
+    await params.db.batch([
+      params.db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE WHEN (SELECT version FROM payment_accounts WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+        )
+        .bind(guardId, params.id, params.expectedVersion),
+      params.db
+        .prepare(
+          `UPDATE payment_accounts
+           SET name = ?, account_kind = ?, balance_enabled = ?,
+               safety_margin_minor = ?, is_active = ?, notes = ?,
+               version = version + 1, updated_at = ?
+           WHERE id = ? AND version = ?`,
+        )
+        .bind(
+          name,
+          accountKind,
+          balanceEnabled,
+          safetyMarginMinor,
+          isActive,
+          notes,
+          nowIso,
+          params.id,
+          params.expectedVersion,
+        ),
+      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "account.update",
+        entityType: "payment_account",
+        entityId: params.id,
+        summary: `更新账户：${name}`,
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("check") || msg.includes("constraint")) {
+      return { ok: false, code: "CONFLICT", message: "账户版本冲突，请刷新重试。" };
+    }
+    throw err;
+  }
+
+  return { ok: true };
+}
+
+export async function deleteAccount(params: {
+  db: D1Database;
+  id: string;
+  expectedVersion: number;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; code: "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const existing = await params.db
+    .prepare(`SELECT id, name, version FROM payment_accounts WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; name: string; version: number }>();
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "账户不存在。" };
+  }
+  if (existing.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "账户版本冲突，请刷新重试。" };
+  }
+
+  const [ledgerRow, allocRow, subRow] = await Promise.all([
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM account_ledger WHERE account_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM cash_allocations WHERE account_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM subscriptions WHERE default_account_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+  ]);
+
+  if ((ledgerRow?.cnt ?? 0) > 0 || (allocRow?.cnt ?? 0) > 0 || (subRow?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "该账户已有流水记录或已关联订阅/账单，不可直接删除，请改用「停用」。",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  try {
+    await params.db.batch([
+      params.db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE
+             WHEN (SELECT version FROM payment_accounts WHERE id = ?) = ?
+              AND (SELECT COUNT(*) FROM account_ledger WHERE account_id = ?) = 0
+              AND (SELECT COUNT(*) FROM cash_allocations WHERE account_id = ?) = 0
+              AND (SELECT COUNT(*) FROM subscriptions WHERE default_account_id = ?) = 0
+             THEN 1 ELSE 0 END`,
+        )
+        .bind(guardId, params.id, params.expectedVersion, params.id, params.id, params.id),
+      params.db
+        .prepare(`DELETE FROM payment_accounts WHERE id = ? AND version = ?`)
+        .bind(params.id, params.expectedVersion),
+      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "account.delete",
+        entityType: "payment_account",
+        entityId: params.id,
+        summary: `删除账户：${existing.name}`,
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("check") || msg.includes("constraint")) {
+      return { ok: false, code: "CONFLICT", message: "账户状态已变更，请刷新重试。" };
+    }
+    throw err;
+  }
+
+  return { ok: true };
+}
+
+export async function listAllLedger(
+  db: D1Database,
+  options: { accountId?: string; limit?: number } = {},
+): Promise<AccountLedgerItem[]> {
+  const limit = Math.min(Math.max(options.limit ?? 100, 1), 200);
+  const query = options.accountId
+    ? `SELECT l.*, a.name AS account_name
+       FROM account_ledger l
+       INNER JOIN payment_accounts a ON a.id = l.account_id
+       WHERE l.account_id = ?
+       ORDER BY l.occurred_at DESC, l.created_at DESC
+       LIMIT ?`
+    : `SELECT l.*, a.name AS account_name
+       FROM account_ledger l
+       INNER JOIN payment_accounts a ON a.id = l.account_id
+       ORDER BY l.occurred_at DESC, l.created_at DESC
+       LIMIT ?`;
+
+  const rows = await (options.accountId
+    ? db.prepare(query).bind(options.accountId, limit)
+    : db.prepare(query).bind(limit)
+  ).all<{
+    id: string;
+    account_id: string;
+    account_name: string;
+    signed_minor: number;
+    currency_code: string;
+    kind: AccountLedgerItem["kind"];
+    source_type: string;
+    source_id: string;
+    purchase_cost_minor: number | null;
+    purchase_cost_currency_code: string | null;
+    note: string;
+    occurred_at: string;
+    created_at: string;
+  }>();
+
+  return rows.results.map((r) => ({
+    id: r.id,
+    accountId: r.account_id,
+    accountName: r.account_name,
+    signedMinor: r.signed_minor,
+    currencyCode: r.currency_code,
+    kind: r.kind,
+    sourceType: r.source_type,
+    sourceId: r.source_id,
+    purchaseCostMinor: r.purchase_cost_minor,
+    purchaseCostCurrencyCode: r.purchase_cost_currency_code,
+    note: r.note,
+    occurredAt: r.occurred_at,
+    createdAt: r.created_at,
+  }));
+}
+
 export async function listAccountLedger(
   db: D1Database,
   accountId: string,
@@ -1067,6 +1317,57 @@ export async function createQrAsset(params: {
   ]);
 
   return { ok: true, qrId };
+}
+
+export async function deleteQrAsset(params: {
+  db: D1Database;
+  id: string;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; code: "NOT_FOUND" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const existing = await params.db
+    .prepare(`SELECT id, label FROM qr_assets WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; label: string }>();
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "二维码资源不存在。" };
+  }
+
+  const carConfigs = await params.db
+    .prepare(`SELECT car_id, qr_asset_ids_json FROM car_notification_configs`)
+    .all<{ car_id: string; qr_asset_ids_json: string }>();
+  const usedInCar = carConfigs.results.some((cfg) => {
+    try {
+      const parsed = JSON.parse(cfg.qr_asset_ids_json) as unknown;
+      return Array.isArray(parsed) && parsed.includes(params.id);
+    } catch {
+      return false;
+    }
+  });
+  if (usedInCar) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "该二维码正被合租通知配置使用，请先在「通知与调度」解除勾选后再删除。",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  await params.db.batch([
+    params.db.prepare(`DELETE FROM qr_assets WHERE id = ?`).bind(params.id),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "qr_asset.delete",
+      entityType: "qr_asset",
+      entityId: params.id,
+      summary: `删除收款二维码：${existing.label}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
 }
 
 export async function getQrAssetBinary(

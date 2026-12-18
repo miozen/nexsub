@@ -495,4 +495,133 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
     });
     expect(directRes.succeeded).toBe(1);
   });
+
+  it("supports account edit, safe delete (blocked with ledger, allowed when clean), global ledger query, and QR delete", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    // Create two INR accounts: one with initial balance (has ledger), one empty (clean)
+    const createInrResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/accounts", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Apple 印度礼品卡",
+          accountKind: "gift_card",
+          currencyCode: "INR",
+          balanceEnabled: true,
+          initialBalanceMinor: 50000,
+          safetyMarginMinor: 10000,
+          notes: "印度区",
+        }),
+      }),
+      client.env,
+    );
+    expect(createInrResp.status).toBe(201);
+    const inrId = ((await createInrResp.json()) as ApiSuccess<{ accountId: string }>).data
+      .accountId;
+
+    const createEmptyResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/accounts", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "误建空账户",
+          accountKind: "wallet",
+          currencyCode: "CNY",
+          balanceEnabled: false,
+        }),
+      }),
+      client.env,
+    );
+    expect(createEmptyResp.status).toBe(201);
+    const emptyId = ((await createEmptyResp.json()) as ApiSuccess<{ accountId: string }>).data
+      .accountId;
+
+    // Edit account name and safety margin
+    const patchResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/accounts/${inrId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 1,
+          name: "Apple 印度区",
+          safetyMarginMinor: 15000,
+          notes: "印度区礼品卡",
+        }),
+      }),
+      client.env,
+    );
+    expect(patchResp.status).toBe(200);
+
+    // Deleting account with ledger entry is blocked (422)
+    const blockedDel = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/accounts/${inrId}`, {
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }),
+      client.env,
+    );
+    expect(blockedDel.status).toBe(422);
+
+    // Deleting clean account succeeds (200)
+    const okDel = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/accounts/${emptyId}`, {
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ expectedVersion: 1 }),
+      }),
+      client.env,
+    );
+    expect(okDel.status).toBe(200);
+
+    // Global ledger query returns initial entry with accountName
+    const ledgerResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/ledger", {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    expect(ledgerResp.status).toBe(200);
+    const ledgerItems = (
+      (await ledgerResp.json()) as ApiSuccess<Array<{ accountName?: string; signedMinor: number }>>
+    ).data;
+    expect(ledgerItems).toHaveLength(1);
+    expect(ledgerItems[0]?.accountName).toBe("Apple 印度区");
+    expect(ledgerItems[0]?.signedMinor).toBe(50000);
+
+    // Upload and delete unreferenced QR asset
+    const pngB64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const qrCreate = await app.fetch(
+      new Request("https://nexsub.local/api/v1/qr-assets", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          label: "微信收款码",
+          contentType: "image/png",
+          imageBase64: pngB64,
+        }),
+      }),
+      client.env,
+    );
+    expect(qrCreate.status).toBe(201);
+    const qrId = ((await qrCreate.json()) as ApiSuccess<{ qrId: string }>).data.qrId;
+
+    const qrDel = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/qr-assets/${qrId}`, {
+        method: "DELETE",
+        headers,
+      }),
+      client.env,
+    );
+    expect(qrDel.status).toBe(200);
+  });
 });

@@ -33,6 +33,7 @@ export function createSubscriptionApi(payload: {
   cycleUnit?: string;
   cycleInterval?: number;
   advancePastPeriods?: boolean;
+  defaultAccountId?: string | null;
   notes?: string;
 }): Promise<{ subscriptionId: string }> {
   return requestJson<{ subscriptionId: string }>("/api/v1/subscriptions", {
@@ -111,6 +112,7 @@ export function updateSubscriptionApi(
     cycleUnit?: string;
     cycleInterval?: number;
     advancePastPeriods?: boolean;
+    defaultAccountId?: string | null;
     notes?: string;
   },
 ): Promise<{ updated: boolean }> {
