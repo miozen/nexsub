@@ -1,23 +1,35 @@
 # NexSub
 
-私人订阅及合租管理：维护订阅、车友与实际平台账号，自动出账、Telegram 群内付款确认、银行卡及礼品卡余额预测、轻量财务与续费提醒。不是收费或自动支付平台。单所有者使用，合租成员无需后台账号。
+私人订阅及合租管理：维护订阅、车友合租与实际平台账号，自动出账、Telegram 群内付款确认、账户余额预测、轻量财务统计与续费提醒。不是收费或自动支付平台。单所有者使用，合租成员无需后台账号。
 
-当前状态（2026-12-15）：**产品需求与交叉审查 A–F 已确认，正式文档基线 v1.0；尚未开发、建库或部署。**
+当前状态（2026-12-18）：**S01.1–S06 核心闭环已上线运行（Schema `v9`）；已完成左侧边栏 UI 架构与「概览 / 订阅 / 合租 / 账单 / 资金 / 财务」改造，下一步为「通知与调度」与「系统设置」两页梳理。**
 
-## 文档
+> 跨设备/新会话接力请先阅读：[docs/HANDOFF.md](docs/HANDOFF.md)
+
+## 核心文档
+
 | 文件 | 用途 |
 |---|---|
-| [docs/DECISIONS.md](docs/DECISIONS.md) | D01–D279 确认决策与审查整改（v1.2） |
-| [docs/PRODUCT_REQUIREMENTS.md](docs/PRODUCT_REQUIREMENTS.md) | 产品范围、菜单、工作流、默认值 |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 技术架构、逻辑数据模型、API、事务、部署与安全 |
-| [docs/ACCEPTANCE_CONTRACT.md](docs/ACCEPTANCE_CONTRACT.md) | 核心26项整改及16模块验收、上线阻断 |
-| [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) | S01–S06 实施与阶段门禁 |
-| [AGENTS.md](AGENTS.md) | 所有协作者必须遵守的工程约束 |
+| [docs/HANDOFF.md](docs/HANDOFF.md) | **当前进度快照、接力起手步骤与待办入口** |
+| [AGENTS.md](AGENTS.md) | 所有协作者必须遵守的工程与安全硬约束 |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | D01–D288 确认决策（后追加优先） |
+| [docs/UI_TERMINOLOGY_AND_UX_GUIDE.md](docs/UI_TERMINOLOGY_AND_UX_GUIDE.md) | 全站统一 UI 交互与专业中文术语规范 |
+| [docs/PRODUCT_REQUIREMENTS.md](docs/PRODUCT_REQUIREMENTS.md) | 产品范围、菜单与业务流基线 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 技术架构、数据模型、API、事务与安全设计 |
+| [docs/ACCEPTANCE_CONTRACT.md](docs/ACCEPTANCE_CONTRACT.md) | 核心验收合同与上线阻断项 |
+| [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) | S01–S06 历史分阶段计划 |
+| [docs/operations/DEPLOYMENT_AND_ROLLBACK.md](docs/operations/DEPLOYMENT_AND_ROLLBACK.md) | 部署、受控迁移、`.nxbk` 备份恢复与回滚手册 |
+| [docs/progress/](docs/progress) | S01.1–S06 各阶段实施与验收报告 |
 
-## 生产部署原则（待实现后补充实际命令）
-- 单 Cloudflare Worker + Static Assets + D1 + 统一 Cron，Workers Free；默认 workers.dev，自定义域名可选。Telegram Bot 可不配置。
-- GitHub 私库 nexsub（所有者待实际授权确认），dev 开发、main 稳定。Cloudflare Workers Builds 连接 GitHub 并仅对 main 触发生产构建/部署。
-- 本地/GitHub CI 执行必要检查和测试，不执行生产构建或部署。依赖版本、实际检查脚本和配置示例将在 S01 实现；此处不提供尚未存在的命令。
-- 首次部署：创建/绑定 D1，配置生产资源及 Secrets、受控迁移、Cloudflare Git 集成构建，初始化管理员密码及可选Bot/二维码。涉及 schema 的升级先确认恢复点及维护态/版本兼容，执行受控迁移后发布验证。回滚代码与恢复数据库分离。
-- 备份要独立、加密、可恢复，免费额度实测不足时不得自动升级付费。取消独立 P0 不是取消安全/账务/备份/真实部署验收。
-下一步依 IMPLEMENTATION_PLAN 进入 S01 基础与安全，等待用户确认启动。
+## 快速开发与部署约定
+
+- **技术栈与运行环境**：TypeScript + Vue 3 + Vite + Hono + grammY，运行在 **Cloudflare Workers Free + 单 D1 (`nexsub-db`) + 单 Cron (`0 * * * *`) + Worker Static Assets**。Telegram Bot 可不配置。
+- **GitHub 仓库与分支**：`https://github.com/miozen/nexsub`（`dev` 日常开发，`main` 仅合入通过门禁的稳定提交）。
+- **本地与 CI 门禁**：
+  ```bash
+  npm ci
+  npm run check && test ! -d dist
+  ```
+  `npm run check` 执行 ESLint、`tsc --noEmit`（worker / test / web）与 Vitest 单元测试及隔离 D1 集成/迁移测试。
+- **生产构建与部署限制**：**禁止**在本地或 GitHub Actions 执行 `npm run build`、`vite build` 或 `wrangler deploy`；生产构建与部署**仅由 Cloudflare Workers Builds GitHub 原生集成监听 `main` 分支触发**。
+- **Schema 升级**：涉及 `migrations/` 变更时，须先做好备份与维护态切换，人工批准后在部署侧执行 `npx wrangler d1 migrations apply nexsub-db --remote`，确认兼容后再合入 `main`。

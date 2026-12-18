@@ -253,7 +253,10 @@ onBeforeUnmount(() => {
       <aside class="sidebar" :class="{ open: mobileMenuOpen }" aria-label="主导航">
         <div class="sidebar-top">
           <div class="sidebar-header">
-            <strong class="brand">NexSub</strong>
+            <span class="brand-lockup">
+              <img class="brand-logo" src="/favicon.svg" alt="" aria-hidden="true" />
+              <strong class="brand">NexSub</strong>
+            </span>
             <span v-if="session.maintenanceMode" class="badge badge-degraded">维护中</span>
           </div>
 
@@ -310,7 +313,10 @@ onBeforeUnmount(() => {
             >
               ☰
             </button>
-            <strong class="brand">NexSub</strong>
+            <span class="brand-lockup">
+              <img class="brand-logo" src="/favicon.svg" alt="" aria-hidden="true" />
+              <strong class="brand">NexSub</strong>
+            </span>
             <span class="muted small">· {{ activePageLabel }}</span>
           </div>
           <span v-if="session.maintenanceMode" class="badge badge-degraded">只读维护</span>

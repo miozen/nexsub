@@ -71,7 +71,9 @@
    - 居中弹窗处理详情、高频快捷记账直出（含选填手续费）、低频调账/退款/作废按需折叠、标准面值输入、全中文状态徽章、接入分级 `FloatingNotice` 并配合全局 7 天内账单轮播条。
 4. **资金页（已完成改造）**：[FundsView.vue](file:///home/mio/projects/nexsub/src/web/views/FundsView.vue)
    - 模块顺序自上而下：**收款二维码** → **支付账户与余额** → **最近资金流水**；**收款二维码**与**支付账户**采用统一的 `.list-item` 列表结构；`+ 上传二维码`、`+ 新建账户` 及充值（按系统本位币 `baseCurrency` 计算实付成本换算）/校准/编辑/流水/30 天预测全弹窗化。
-5. **概览 & 财务页（已完成改造）**：[OverviewView.vue](file:///home/mio/projects/nexsub/src/web/views/OverviewView.vue)、[FinanceView.vue](file:///home/mio/projects/nexsub/src/web/views/FinanceView.vue)、[App.vue](file:///home/mio/projects/nexsub/src/web/App.vue)
-   - 导航栏「系统概览」简化为 **概览**；两页均接入 `FloatingNotice`、全站 `{ showCode: true }` 金额格式化、统一表单 `.field > span` 样式与紧凑排版；移除概览中旧版「待移除平台账号」待办，修复财务预测表原始 JSON 直出与趋势英文粒度显示，并补齐维度统计的缺汇率原币明细展示。
-6. **通知与调度 & 系统设置页**：`NotificationsView.vue`、[SettingsView.vue](file:///home/mio/projects/nexsub/src/web/views/SettingsView.vue)
-   - `SettingsView` 已完善「全站币种清单」（支持新增、弹窗编辑名称/符号/排序、停用/启用、安全删除未引用币种）；后续继续接入 `FloatingNotice` 与统一紧凑排版。
+5. **全站外壳与概览 / 财务页（已完成改造）**：[App.vue](file:///home/mio/projects/nexsub/src/web/App.vue)、[NavIcon.vue](file:///home/mio/projects/nexsub/src/web/components/NavIcon.vue)、[BillReminderTicker.vue](file:///home/mio/projects/nexsub/src/web/components/BillReminderTicker.vue)、[OverviewView.vue](file:///home/mio/projects/nexsub/src/web/views/OverviewView.vue)、[FinanceView.vue](file:///home/mio/projects/nexsub/src/web/views/FinanceView.vue)
+   - 全局导航升级为 **左侧边栏分组导航**（配内置轻量 SVG 图标 + 极简棱镜 N 品牌 SVG 图标 [favicon.svg](file:///home/mio/projects/nexsub/public/favicon.svg)，移动端收为抽屉）与独立退出登录底部栏；统一浅灰底/白卡片/圆角/间距/深色模式 CSS 变量与等宽数字 `tabular-nums`。
+   - 导航栏「系统概览」简化为 **概览**；概览页采用「顶部真实数据 KPI 小卡片 + 左栏按日期分组日程 + 右栏按紧急度排序待办」，紧急待办配主色实心按钮；顶部账单横幅仅展示最紧急项（已逾期或今明两天到期），避免三处重复。
+   - 概览与财务页均接入 `FloatingNotice`、加载骨架屏、`{ showCode: true }` 金额格式化与统一 `.field > span` 表单样式；移除概览中旧版「待移除平台账号」待办，修复财务预测表原始 JSON 直出与趋势英文粒度显示，并补齐维度统计缺汇率原币明细展示。
+6. **通知与调度 & 系统设置页（待梳理改造）**：`NotificationsView.vue`、[SettingsView.vue](file:///home/mio/projects/nexsub/src/web/views/SettingsView.vue)
+   - `SettingsView` 已完善「全站币种清单」（支持新增、弹窗编辑名称/符号/排序、停用/启用、安全删除未引用币种）；下一步按本规范完成这两页文案梳理、`FloatingNotice` 接入与紧凑排版。

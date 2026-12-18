@@ -155,6 +155,19 @@ body {
   border-bottom: 1px solid var(--border);
 }
 
+.brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.brand-logo {
+  width: 1.45rem;
+  height: 1.45rem;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
 .sidebar-nav {
   display: flex;
   flex-direction: column;
