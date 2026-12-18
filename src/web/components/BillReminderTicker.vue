@@ -1,9 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { addDays } from "../../domain/cycles/calendar";
-import type { BillItem, CurrencyItem, SubscriptionItem } from "../../shared/api";
+import type {
+  BillItem,
+  CurrencyItem,
+  MembershipItem,
+  SubscriptionItem,
+} from "../../shared/api";
 import { getReferenceData } from "../api/client";
-import { formatMinorMoney, listBillsApi, listSubscriptionsApi } from "../api/s02";
+import {
+  formatMinorMoney,
+  listBillsApi,
+  listMembershipsApi,
+  listSubscriptionsApi,
+} from "../api/s02";
 
 interface BillTickerEntry {
   id: string;
@@ -71,31 +81,43 @@ const currentEntry = computed<BillTickerEntry | null>(() => {
 function buildTickerEntries(
   bills: BillItem[],
   subs: SubscriptionItem[],
+  memberships: MembershipItem[],
   currencies: CurrencyItem[],
 ): BillTickerEntry[] {
   const today = localTodayStr();
   const plus7 = addDays(today, 7);
   const tomorrow = addDays(today, 1);
+  const sharedParticipantIds = new Set(
+    subs.filter((s) => s.businessType === "shared_participant").map((s) => s.id),
+  );
 
   const pendingBills = bills.filter(
     (b) => b.status === "pending" && b.remainingMinor > 0 && b.dueDate <= plus7,
   );
 
-  const items: BillTickerEntry[] = pendingBills.map((b) => ({
-    id: `bill:${b.id}`,
-    kindLabel: b.isOverdue
-      ? "已逾期"
-      : b.direction === "payable"
-        ? "7天内续费"
-        : "7天内应收",
-    urgent: b.isOverdue || b.dueDate <= tomorrow,
-    date: b.dueDate,
-    title: `${b.titleSnapshot}（${b.subjectNameSnapshot}）`,
-    amountText: formatMinorMoney(b.remainingMinor, b.currencyCode, currencies, {
-      showCode: true,
-    }),
-    billId: b.id,
-  }));
+  const items: BillTickerEntry[] = pendingBills.map((b) => {
+    const isCarPayable =
+      b.direction === "payable" &&
+      b.subjectType === "subscription" &&
+      sharedParticipantIds.has(b.subjectId);
+    return {
+      id: `bill:${b.id}`,
+      kindLabel: b.isOverdue
+        ? "已逾期"
+        : b.direction === "receivable"
+          ? "7天内应收"
+          : isCarPayable
+            ? "7天内拼车"
+            : "7天内续费",
+      urgent: b.isOverdue || b.dueDate <= tomorrow,
+      date: b.dueDate,
+      title: `${b.titleSnapshot}（${b.subjectNameSnapshot}）`,
+      amountText: formatMinorMoney(b.remainingMinor, b.currencyCode, currencies, {
+        showCode: true,
+      }),
+      billId: b.id,
+    };
+  });
 
   for (const s of subs) {
     if (s.status !== "active" || s.billingMode !== "recurring") continue;
@@ -111,7 +133,7 @@ function buildTickerEntries(
 
     items.push({
       id: `sub:${s.id}:${nextDate}`,
-      kindLabel: "即将续费",
+      kindLabel: s.businessType === "shared_participant" ? "即将拼车应付" : "即将续费",
       urgent: nextDate <= tomorrow,
       date: nextDate,
       title: s.name,
@@ -122,18 +144,48 @@ function buildTickerEntries(
     });
   }
 
+  for (const ms of memberships) {
+    if (ms.status !== "active") continue;
+    const nextDate = ms.schedule?.nextStartDate;
+    if (!nextDate || nextDate < today || nextDate > plus7) continue;
+    if (ms.leaveEffectiveDate && nextDate >= ms.leaveEffectiveDate) continue;
+    const alreadyIssued = pendingBills.some(
+      (b) =>
+        b.subjectType === "membership" &&
+        b.subjectId === ms.id &&
+        b.serviceStartDate === nextDate,
+    );
+    if (alreadyIssued) continue;
+
+    items.push({
+      id: `ms:${ms.id}:${nextDate}`,
+      kindLabel: "即将合租收款",
+      urgent: nextDate <= tomorrow,
+      date: nextDate,
+      title: `${ms.carTitle}（${ms.memberDisplayName}）`,
+      amountText: formatMinorMoney(
+        ms.effectiveAmountMinor,
+        ms.effectiveCurrencyCode,
+        currencies,
+        { showCode: true },
+      ),
+      billId: null,
+    });
+  }
+
   items.sort((a, b) => a.date.localeCompare(b.date));
   return items;
 }
 
 async function refreshEntries(): Promise<void> {
   try {
-    const [bills, subs, refData] = await Promise.all([
+    const [bills, subs, memberships, refData] = await Promise.all([
       listBillsApi(),
       listSubscriptionsApi(),
+      listMembershipsApi(),
       getReferenceData(),
     ]);
-    entries.value = buildTickerEntries(bills, subs, refData.currencies);
+    entries.value = buildTickerEntries(bills, subs, memberships, refData.currencies);
     if (activeIndex.value >= entries.value.length) {
       activeIndex.value = 0;
     }

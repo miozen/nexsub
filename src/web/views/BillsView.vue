@@ -19,6 +19,7 @@ import {
   issueDueBillsApi,
   listBillBatchesApi,
   listBillsApi,
+  listSubscriptionsApi,
 } from "../api/s02";
 import {
   adjustBillApi,
@@ -55,9 +56,10 @@ const bills = ref<BillItem[]>([]);
 const batches = ref<BillBatchItem[]>([]);
 const pendingClaims = ref<PaymentClaimItem[]>([]);
 const accounts = ref<PaymentAccountItem[]>([]);
+const sharedParticipantSubIds = ref<Set<string>>(new Set());
 const refData = ref<ReferenceDataBundle | null>(null);
 
-const directionFilter = ref<"all" | "payable" | "receivable">("all");
+const directionFilter = ref<"all" | "receivable" | "sub_payable" | "car_payable">("all");
 const statusFilter = ref<"all" | "unsettled" | "settled" | "voided">("all");
 
 const showBatches = ref(false);
@@ -109,9 +111,31 @@ const voidReason = ref("");
 
 const activeAccounts = computed(() => accounts.value.filter((a) => a.isActive));
 
+function isParticipantPayable(b: BillItem): boolean {
+  return (
+    b.direction === "payable" &&
+    b.subjectType === "subscription" &&
+    sharedParticipantSubIds.value.has(b.subjectId)
+  );
+}
+
+function formatBillDirectionLabel(b: BillItem): string {
+  if (b.direction === "receivable") return "合租应收";
+  return isParticipantPayable(b) ? "拼车应付" : "订阅应付";
+}
+
 const filteredBills = computed(() =>
   bills.value.filter((b) => {
-    if (directionFilter.value !== "all" && b.direction !== directionFilter.value) {
+    if (directionFilter.value === "receivable" && b.direction !== "receivable") {
+      return false;
+    }
+    if (
+      directionFilter.value === "sub_payable" &&
+      !(b.direction === "payable" && !isParticipantPayable(b))
+    ) {
+      return false;
+    }
+    if (directionFilter.value === "car_payable" && !isParticipantPayable(b)) {
       return false;
     }
     if (statusFilter.value === "unsettled") {
@@ -244,6 +268,11 @@ function syncReconcileForms(detail: BillDetailData): void {
   }
 }
 
+function jumpToCorrectionForVoid(): void {
+  showModalActions.value = true;
+  refundForm.mode = "correction";
+}
+
 function closeModal(): void {
   activeDetail.value = null;
   showPayAdvanced.value = false;
@@ -259,17 +288,21 @@ function handleEscKey(e: KeyboardEvent): void {
 async function loadAll(): Promise<void> {
   loading.value = true;
   try {
-    const [b, bt, cl, ac, r] = await Promise.all([
+    const [b, bt, cl, ac, subs, r] = await Promise.all([
       listBillsApi(),
       listBillBatchesApi(),
       listPendingClaimsApi(),
       listAccountsApi(),
+      listSubscriptionsApi(),
       getReferenceData(),
     ]);
     bills.value = b;
     batches.value = bt;
     pendingClaims.value = cl;
     accounts.value = ac;
+    sharedParticipantSubIds.value = new Set(
+      subs.filter((s) => s.businessType === "shared_participant").map((s) => s.id),
+    );
     refData.value = r;
 
     const pendingBillSet = new Set(
@@ -312,7 +345,10 @@ async function openDetail(billId: string): Promise<void> {
     adjForm.amountInput = "";
     adjForm.reason = "";
 
-    refundForm.mode = "refund";
+    const hasInferredOnly =
+      detail.settlements.length > 0 &&
+      detail.settlements.every((s) => s.source === "inferred");
+    refundForm.mode = hasInferredOnly ? "correction" : "refund";
     refundForm.amountInput =
       detail.bill.netSettledMinor > 0
         ? formatMinorToInputString(detail.bill.netSettledMinor, minorUnits)
@@ -675,9 +711,10 @@ onBeforeUnmount(() => {
         <div class="row-gap" style="flex-wrap: wrap">
           <h2 class="card-title">账单管理</h2>
           <select v-model="directionFilter" style="width: auto">
-            <option value="all">全部方向</option>
-            <option value="receivable">合租应收</option>
-            <option value="payable">订阅应付</option>
+            <option value="all">全部类型</option>
+            <option value="receivable">合租应收（我开的车）</option>
+            <option value="sub_payable">订阅应付</option>
+            <option value="car_payable">拼车应付（我上的车）</option>
           </select>
           <select v-model="statusFilter" style="width: auto">
             <option value="all">全部状态</option>
@@ -851,7 +888,7 @@ onBeforeUnmount(() => {
             <div class="stack" style="gap: 0.2rem">
               <div class="row-gap" style="flex-wrap: wrap">
                 <span class="badge" :class="bill.direction === 'receivable' ? 'badge-ok' : 'badge-degraded'">
-                  {{ bill.direction === "receivable" ? "应收" : "应付" }}
+                  {{ formatBillDirectionLabel(bill) }}
                 </span>
                 <strong>{{ bill.titleSnapshot }}</strong>
                 <span class="muted small">· {{ bill.subjectNameSnapshot }}</span>
@@ -917,7 +954,7 @@ onBeforeUnmount(() => {
             <h4 class="form-section-title">账单概览</h4>
             <div class="muted small">
               对象：{{ activeDetail.bill.subjectNameSnapshot }}
-              · 方向：{{ activeDetail.bill.direction === "receivable" ? "合租应收" : "订阅应付" }}
+              · 类型：{{ formatBillDirectionLabel(activeDetail.bill) }}
               · 服务区间：{{ activeDetail.bill.serviceStartDate }} 至 {{ activeDetail.bill.serviceEndDate ?? "-" }}
               · 出账日：{{ activeDetail.bill.issueDate }}
               · 截止日：{{ activeDetail.bill.dueDate }}
@@ -1030,15 +1067,15 @@ onBeforeUnmount(() => {
             </div>
           </form>
 
-          <!-- 3. 低频操作折叠入口：调整 / 退款 / 作废 -->
+          <!-- 3. 低频操作折叠入口：调整 / 退款与冲销 -->
           <div v-if="activeDetail.bill.status !== 'voided'" class="row-between">
-            <span class="muted small">如需调整金额、退款冲销或作废账单，可按需展开：</span>
+            <span class="muted small">如需调整金额或办理退款/错付冲销，可按需展开：</span>
             <button
               class="button button-small button-ghost"
               type="button"
               @click="showModalActions = !showModalActions"
             >
-              {{ showModalActions ? "收起调整 / 退款 / 作废" : "展开调整 / 退款 / 作废" }}
+              {{ showModalActions ? "收起调整 / 退款冲销" : "展开调整 / 退款冲销" }}
             </button>
           </div>
 
@@ -1095,7 +1132,7 @@ onBeforeUnmount(() => {
                   <span>操作类型</span>
                   <select v-model="refundForm.mode" :disabled="props.maintenanceMode">
                     <option value="refund">真实退款</option>
-                    <option value="correction">错误付款冲销</option>
+                    <option value="correction">错误付款冲销（撤回误记账/自动扣款）</option>
                   </select>
                 </label>
                 <label class="field">
@@ -1155,26 +1192,44 @@ onBeforeUnmount(() => {
                 </button>
               </div>
             </form>
+          </template>
 
+          <!-- 4. 作废账单（直接外露，有实付时明示须先冲销/退款） -->
+          <div v-if="activeDetail.bill.status !== 'voided'" class="form-section">
+            <h4 class="form-section-title">作废账单</h4>
             <form
               v-if="activeDetail.bill.netSettledMinor === 0"
-              class="form-section"
+              class="inline-form"
               @submit.prevent="handleVoid"
             >
-              <h4 class="form-section-title">作废账单</h4>
-              <div class="inline-form">
-                <input
-                  v-model="voidReason"
-                  placeholder="请填写作废原因（有资金流水需先退款或冲销）"
-                  required
-                  :disabled="props.maintenanceMode"
-                />
-                <button class="button button-small button-danger" type="submit" :disabled="saving || props.maintenanceMode">
+              <input
+                v-model="voidReason"
+                placeholder="请填写作废原因"
+                required
+                :disabled="props.maintenanceMode"
+              />
+              <button class="button button-small button-danger" type="submit" :disabled="saving || props.maintenanceMode">
+                作废账单
+              </button>
+            </form>
+            <div v-else class="row-between">
+              <span class="muted small">
+                该账单已结清 {{ formatMoney(activeDetail.bill.netSettledMinor, activeDetail.bill.currencyCode) }}，作废前需先冲销或退回实付金额。
+              </span>
+              <div class="row-gap">
+                <button
+                  class="button button-small button-ghost"
+                  type="button"
+                  @click="jumpToCorrectionForVoid"
+                >
+                  去冲销实付
+                </button>
+                <button class="button button-small button-danger" type="button" disabled>
                   作废账单
                 </button>
               </div>
-            </form>
-          </template>
+            </div>
+          </div>
 
           <!-- 4. 调整历史记录 -->
           <div v-if="activeDetail.adjustments.length > 0" class="form-section">
