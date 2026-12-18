@@ -225,6 +225,8 @@ export async function createAccount(params: {
   currencyCode: string;
   balanceEnabled: boolean;
   initialBalanceMinor?: number;
+  initialPurchaseCostMinor?: number | null;
+  initialPurchaseCostCurrencyCode?: string | null;
   safetyMarginMinor?: number;
   lowBalanceRemindDaysOverride?: number | null;
   notes?: string;
@@ -300,13 +302,24 @@ export async function createAccount(params: {
   ];
 
   if (params.balanceEnabled && initialBalanceMinor !== 0) {
+    const initCostMinor =
+      params.initialPurchaseCostMinor !== undefined &&
+      params.initialPurchaseCostMinor !== null &&
+      params.initialPurchaseCostMinor > 0
+        ? params.initialPurchaseCostMinor
+        : null;
+    const initCostCurrency =
+      initCostMinor !== null && params.initialPurchaseCostCurrencyCode?.trim()
+        ? params.initialPurchaseCostCurrencyCode.trim().toUpperCase()
+        : null;
+
     statements.push(
       params.db
         .prepare(
           `INSERT INTO account_ledger (
              id, account_id, signed_minor, currency_code, kind, source_type, source_id,
              purchase_cost_minor, purchase_cost_currency_code, command_key, note, occurred_at, created_at
-           ) VALUES (?, ?, ?, ?, 'initial', 'account_init', ?, NULL, NULL, ?, '账户初始余额', ?, ?)`,
+           ) VALUES (?, ?, ?, ?, 'initial', 'account_init', ?, ?, ?, ?, '账户初始余额', ?, ?)`,
         )
         .bind(
           `led_${crypto.randomUUID().slice(0, 8)}`,
@@ -314,6 +327,8 @@ export async function createAccount(params: {
           initialBalanceMinor,
           currencyCode,
           accountId,
+          initCostMinor,
+          initCostCurrency,
           `init:${accountId}`,
           nowIso,
           nowIso,

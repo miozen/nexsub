@@ -35,6 +35,7 @@ import { computeAccountForecastFromDb, listAccounts } from "./accounts";
 import { readInstallationState } from "./installation";
 import { readPreferences } from "./settings";
 import { getOutboxCounts, readHeartbeatSummary } from "./telegram";
+import { readEffectiveCurrencyRates } from "./weightedRates";
 
 interface SettlementJoinRow {
   settlement_id: string;
@@ -193,7 +194,11 @@ export async function computeFinancialReport(
   ]);
 
   const minorUnitsMap = new Map(currenciesRes.results.map((c) => [c.code, c.minor_units]));
+  const effectiveRates = await readEffectiveCurrencyRates(db, prefs.baseCurrency);
   const rateMap = buildRateMap(ratesRes.results);
+  for (const [k, v] of effectiveRates.rateMap.entries()) {
+    rateMap.set(k, v);
+  }
   const baseCurrency = prefs.baseCurrency;
   const baseMinorUnits = minorUnitsMap.get(baseCurrency) ?? 2;
 

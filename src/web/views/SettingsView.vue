@@ -45,6 +45,7 @@ import {
   updateRegionItem,
   upsertExchangeRateItem,
 } from "../api/client";
+import { formatMinorMoney } from "../api/s02";
 import {
   commitSubscriptionsCsvApi,
   getSanitizedDiagnosticsSummaryApi,
@@ -620,6 +621,21 @@ async function handleDeleteRegion(r: RegionItem): Promise<void> {
     refData.value = await deleteRegionItem(r.id);
     if (editingRegion.value?.id === r.id) editingRegion.value = null;
   }, `地区「${r.code} · ${r.name}」已删除。`);
+}
+
+function openAddRateModalForCurrency(fromCode?: string): void {
+  errorMessage.value = null;
+  newRate.fromCurrency = fromCode || (activeCurrencies.value.find((c) => c.code !== (prefs.value?.baseCurrency ?? "CNY"))?.code ?? "USD");
+  newRate.toCurrency = prefs.value?.baseCurrency ?? "CNY";
+  newRate.rateDecimal = "";
+  newRate.note = "";
+  showAddRateModal.value = true;
+}
+
+function formatMoneyByRef(minor: number, code: string): string {
+  return formatMinorMoney(minor, code, refData.value?.currencies ?? [], {
+    showCode: true,
+  });
 }
 
 // --- 汇率 ---
@@ -1354,50 +1370,99 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- Tab 3: 参考汇率 -->
+    <!-- Tab 3: 参考汇率（账户实时加权平均优先 + 手工兜底，仅展示实际用到的外币） -->
     <section v-if="activeTab === 'rates' && refData" class="card stack">
       <div class="card-header">
         <div>
-          <h2 class="card-title">手动参考汇率（{{ refData.exchangeRates.length }}）</h2>
+          <h2 class="card-title">实时参考汇率（{{ refData.effectiveRates.length }}）</h2>
           <p class="subtitle">
-            按 <code>1 源币种 = 汇率 目标币种</code> 维护，仅用于当前参考折算，不重算历史资金快照。
+            仅展示业务中实际用到的外币；有充值或期初成本的币种自动按账户余额与实付人民币计算移动加权平均汇率，未充值外币可设置手工兜底汇率。
           </p>
         </div>
         <button
           class="button button-small"
           type="button"
           :disabled="saving || props.maintenanceMode"
-          @click="showAddRateModal = true"
+          @click="openAddRateModalForCurrency()"
         >
-          + 添加参考汇率
+          + 设置手工兜底汇率
         </button>
       </div>
 
-      <div v-if="refData.exchangeRates.length === 0" class="muted">
-        暂无手动参考汇率。未配置汇率的异币种金额在报表中将按原币分组展示，不会伪装成 0。
+      <div v-if="refData.effectiveRates.length === 0" class="muted">
+        当前业务均使用本位币（{{ prefs?.baseCurrency ?? "CNY" }}），暂无外币汇率记录。
       </div>
       <div v-else class="stack">
         <div
-          v-for="rate in refData.exchangeRates"
-          :key="rate.id"
+          v-for="item in refData.effectiveRates"
+          :key="item.currencyCode"
           class="list-item"
         >
-          <div>
-            <strong class="tabular-nums">
-              1 {{ formatCurrencyDisplay(rate.fromCurrency) }} = {{ rate.rateDecimal }} {{ formatCurrencyDisplay(rate.toCurrency) }}
-            </strong>
-            <div class="muted small">
-              更新于 {{ formatLocalDateTime(rate.updatedAt) }}{{ rate.note ? ` · ${rate.note}` : "" }}
+          <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
+            <div class="row-gap" style="flex-wrap: wrap">
+              <strong class="tabular-nums">
+                <template v-if="item.rateDecimal">
+                  1 {{ formatCurrencyDisplay(item.currencyCode) }} = {{ item.rateDecimal }} {{ formatCurrencyDisplay(item.baseCurrency) }}
+                </template>
+                <template v-else>
+                  {{ formatCurrencyDisplay(item.currencyCode) }} → {{ formatCurrencyDisplay(item.baseCurrency) }}（待设置）
+                </template>
+              </strong>
+              <span
+                :class="
+                  item.source === 'weighted'
+                    ? 'badge badge-ok'
+                    : item.source === 'manual'
+                      ? 'badge badge-muted'
+                      : 'badge badge-degraded'
+                "
+              >
+                {{
+                  item.source === "weighted"
+                    ? "账户加权"
+                    : item.source === "manual"
+                      ? "手工参考"
+                      : "待设置"
+                }}
+              </span>
+            </div>
+            <div class="muted small tabular-nums">
+              <template
+                v-if="
+                  item.source === 'weighted' &&
+                  item.remainingNativeMinor !== null &&
+                  item.remainingCostBaseMinor !== null
+                "
+              >
+                当前余额：{{ formatMoneyByRef(item.remainingNativeMinor, item.currencyCode) }}
+                · 成本池：{{ formatMoneyByRef(item.remainingCostBaseMinor, item.baseCurrency) }}
+                <template v-if="item.updatedAt"> · 更新于 {{ formatLocalDateTime(item.updatedAt) }}</template>
+              </template>
+              <template v-else>
+                {{ item.note }}<template v-if="item.updatedAt"> · 更新于 {{ formatLocalDateTime(item.updatedAt) }}</template>
+              </template>
             </div>
           </div>
-          <button
-            class="button button-small button-danger"
-            type="button"
-            :disabled="saving || props.maintenanceMode"
-            @click="handleDeleteRate(rate.id)"
-          >
-            删除
-          </button>
+          <div class="actions-row">
+            <button
+              v-if="item.source !== 'weighted'"
+              class="button button-small button-ghost"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="openAddRateModalForCurrency(item.currencyCode)"
+            >
+              {{ item.source === "manual" ? "修改" : "设置汇率" }}
+            </button>
+            <button
+              v-if="item.manualRateId"
+              class="button button-small button-danger"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleDeleteRate(item.manualRateId)"
+            >
+              删除手工汇率
+            </button>
+          </div>
         </div>
       </div>
     </section>

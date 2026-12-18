@@ -127,6 +127,11 @@ export function registerAccountAndQrRoutes(app: NexSubHonoApp): void {
       currencyCode: readRequiredString(body, "currencyCode", "currencyCode"),
       balanceEnabled: readOptionalBoolean(body, "balanceEnabled") ?? false,
       initialBalanceMinor: readOptionalInt(body, "initialBalanceMinor"),
+      initialPurchaseCostMinor: readOptionalNullableInt(body, "initialPurchaseCostMinor"),
+      initialPurchaseCostCurrencyCode: readOptionalNullableString(
+        body,
+        "initialPurchaseCostCurrencyCode",
+      ),
       safetyMarginMinor: readOptionalInt(body, "safetyMarginMinor"),
       lowBalanceRemindDaysOverride: readOptionalNullableInt(
         body,

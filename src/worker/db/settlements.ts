@@ -1,6 +1,7 @@
 import { sha256Hex } from "../../domain/auth/password";
 import {
   computeBillBalances,
+  convertMinorByRate,
   validateNonNegativeMinor,
   validateSignedMinor,
 } from "../../domain/bills/accounting";
@@ -17,6 +18,7 @@ import type {
 } from "../../shared/api";
 import { prepareAuditStatement } from "./audit";
 import { mapBillRow } from "./bills";
+import { readEffectiveCurrencyRates } from "./weightedRates";
 
 interface BillDbRow {
   id: string;
@@ -497,6 +499,51 @@ export async function recordBillPayment(params: {
   const resultJson = JSON.stringify({ settlementId });
   const sign = ledgerSignForBillDirection(bill.direction, "payment");
 
+  // Auto-lock base_cost_minor snapshot using account/currency moving weighted average rate (D291)
+  let resolvedBaseCostMinor: number | null = params.baseCostMinor ?? null;
+  let resolvedBaseCostCurrency: string | null =
+    params.baseCostCurrencyCode?.trim().toUpperCase() || null;
+  let resolvedExchangeRateText: string | null = params.exchangeRateText?.trim() || null;
+  let resolvedExchangeRateSource: string | null = resolvedExchangeRateText ? "manual" : null;
+
+  if (
+    resolvedBaseCostMinor === null &&
+    account &&
+    resolvedAccountMinor !== null &&
+    resolvedAccountMinor > 0
+  ) {
+    const eff = await readEffectiveCurrencyRates(params.db);
+    if (account.currency_code !== eff.baseCurrency) {
+      const rateDec =
+        eff.accountRates.get(account.id) ??
+        eff.rateMap.get(`${account.currency_code}->${eff.baseCurrency}`);
+      if (rateDec) {
+        const curRows = await params.db
+          .prepare(`SELECT code, minor_units FROM reference_currencies WHERE code IN (?, ?)`)
+          .bind(account.currency_code, eff.baseCurrency)
+          .all<{ code: string; minor_units: number }>();
+        const fromUnits =
+          curRows.results.find((r) => r.code === account.currency_code)?.minor_units ?? 2;
+        const toUnits =
+          curRows.results.find((r) => r.code === eff.baseCurrency)?.minor_units ?? 2;
+        const converted = convertMinorByRate(
+          resolvedAccountMinor,
+          fromUnits,
+          toUnits,
+          rateDec,
+        );
+        if (converted !== null && converted > 0) {
+          resolvedBaseCostMinor = converted;
+          resolvedBaseCostCurrency = eff.baseCurrency;
+          resolvedExchangeRateText = rateDec;
+          resolvedExchangeRateSource = eff.accountRates.has(account.id)
+            ? "account_weighted"
+            : "reference";
+        }
+      }
+    }
+  }
+
   const ledgerStatements: D1PreparedStatement[] = [];
   if (account && account.balance_enabled === 1 && resolvedAccountMinor !== null) {
     ledgerStatements.push(
@@ -513,8 +560,8 @@ export async function recordBillPayment(params: {
           sign * resolvedAccountMinor,
           account.currency_code,
           settlementId,
-          params.baseCostMinor ?? null,
-          params.baseCostCurrencyCode?.trim().toUpperCase() || null,
+          resolvedBaseCostMinor,
+          resolvedBaseCostCurrency,
           params.commandKey,
           (params.note ?? bill.title_snapshot).trim().slice(0, 200),
           occurredAt,
@@ -604,10 +651,10 @@ export async function recordBillPayment(params: {
         resolvedAccountMinor !== null ? sign * resolvedAccountMinor : null,
         resolvedAccountCurrency,
         feeMinor,
-        params.baseCostMinor ?? null,
-        params.baseCostCurrencyCode?.trim().toUpperCase() || null,
-        params.exchangeRateText?.trim() || null,
-        params.exchangeRateText ? "manual" : null,
+        resolvedBaseCostMinor,
+        resolvedBaseCostCurrency,
+        resolvedExchangeRateText,
+        resolvedExchangeRateSource,
         account ? nowIso : null,
         nowIso,
       ),

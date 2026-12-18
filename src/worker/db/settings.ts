@@ -17,6 +17,7 @@ import type {
   SystemPreferences,
 } from "../../shared/api";
 import { prepareAuditStatement } from "./audit";
+import { readEffectiveCurrencyRates } from "./weightedRates";
 
 interface PreferencesRow {
   id: number;
@@ -395,5 +396,14 @@ export async function readReferenceDataBundle(
     updatedAt: r.updated_at,
   }));
 
-  return { categories, platforms, currencies, regions, exchangeRates };
+  const effective = await readEffectiveCurrencyRates(db);
+
+  return {
+    categories,
+    platforms,
+    currencies,
+    regions,
+    exchangeRates,
+    effectiveRates: effective.items,
+  };
 }

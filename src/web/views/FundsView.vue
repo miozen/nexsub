@@ -57,6 +57,7 @@ const accountForm = reactive({
   currencyCode: "CNY",
   balanceEnabled: true,
   initialBalanceInput: "0",
+  initialCostCnyInput: "",
   safetyMarginInput: "0",
   notes: "",
 });
@@ -178,6 +179,37 @@ function formatPurchaseCostHint(
   return `实付 ${costText}（1 ${faceCurrencyCode} ≈ ${perOne.toFixed(4)} ${costCurrencyCode}）`;
 }
 
+const createNeedsInitialCost = computed(() => {
+  if (!accountForm.balanceEnabled) return false;
+  if (accountForm.currencyCode === baseCurrency.value) return false;
+  const parsed = parseDisplayAmountToMinor(
+    accountForm.initialBalanceInput.trim() || "0",
+    getMinorUnits(accountForm.currencyCode),
+  );
+  return parsed.ok && parsed.minor > 0;
+});
+
+const createInitialCostPreview = computed<string | null>(() => {
+  if (!createNeedsInitialCost.value) return null;
+  const faceParsed = parseDisplayAmountToMinor(
+    accountForm.initialBalanceInput.trim(),
+    getMinorUnits(accountForm.currencyCode),
+  );
+  const costParsed = parseDisplayAmountToMinor(
+    accountForm.initialCostCnyInput.trim(),
+    getMinorUnits(baseCurrency.value),
+  );
+  if (!faceParsed.ok || faceParsed.minor <= 0 || !costParsed.ok || costParsed.minor <= 0) {
+    return null;
+  }
+  const faceMajor = faceParsed.minor / 10 ** getMinorUnits(accountForm.currencyCode);
+  const costMajor = costParsed.minor / 10 ** getMinorUnits(baseCurrency.value);
+  if (faceMajor <= 0 || costMajor <= 0) return null;
+  const perOne = costMajor / faceMajor;
+  const baseSym = currencies.value.find((c) => c.code === baseCurrency.value)?.symbol ?? baseCurrency.value;
+  return `初始基准汇率：1 ${accountForm.currencyCode} ≈ ${baseSym}${perOne.toFixed(4)} ${baseCurrency.value}`;
+});
+
 const rechargeCostPreview = computed<string | null>(() => {
   const acct = rechargeModalAccount.value;
   if (!acct) return null;
@@ -289,6 +321,8 @@ async function handleCreateAccount(): Promise<void> {
 
   const units = getMinorUnits(accountForm.currencyCode);
   let initialBalanceMinor = 0;
+  let initialPurchaseCostMinor: number | null = null;
+  let initialPurchaseCostCurrencyCode: string | null = null;
   let safetyMarginMinor = 0;
 
   if (accountForm.balanceEnabled) {
@@ -299,6 +333,24 @@ async function handleCreateAccount(): Promise<void> {
       return;
     }
     initialBalanceMinor = initParsed.minor;
+
+    if (initialBalanceMinor > 0 && accountForm.currencyCode !== baseCurrency.value) {
+      const initCostText = accountForm.initialCostCnyInput.trim();
+      if (!initCostText) {
+        errorMessage.value = `外币账户期初余额大于 0 时，必须填写实付 ${baseCurrency.value} 金额作为初始基准汇率。`;
+        return;
+      }
+      const costParsed = parseDisplayAmountToMinor(
+        initCostText,
+        getMinorUnits(baseCurrency.value),
+      );
+      if (!costParsed.ok || costParsed.minor <= 0) {
+        errorMessage.value = `期初实付 ${baseCurrency.value} 金额必须大于 0。`;
+        return;
+      }
+      initialPurchaseCostMinor = costParsed.minor;
+      initialPurchaseCostCurrencyCode = baseCurrency.value;
+    }
 
     const safetyText = accountForm.safetyMarginInput.trim() || "0";
     const safetyParsed = parseDisplayAmountToMinor(safetyText, units);
@@ -317,6 +369,8 @@ async function handleCreateAccount(): Promise<void> {
       currencyCode: accountForm.currencyCode,
       balanceEnabled: accountForm.balanceEnabled,
       initialBalanceMinor,
+      initialPurchaseCostMinor,
+      initialPurchaseCostCurrencyCode,
       safetyMarginMinor,
       notes: accountForm.notes.trim(),
     });
@@ -324,6 +378,7 @@ async function handleCreateAccount(): Promise<void> {
     notice.value = `已创建账户「${trimmedName}」。`;
     accountForm.name = "";
     accountForm.initialBalanceInput = "0";
+    accountForm.initialCostCnyInput = "";
     accountForm.safetyMarginInput = "0";
     accountForm.notes = "";
     await loadAll();
@@ -464,6 +519,11 @@ async function handleRechargeSubmit(): Promise<void> {
   let purchaseCostMinor: number | null = null;
   let purchaseCostCurrencyCode: string | null = null;
   const costText = rechargeForm.costCnyInput.trim();
+  const isForeignRecharge = acct.currencyCode !== baseCurrency.value;
+  if (isForeignRecharge && !costText) {
+    errorMessage.value = `外币账户充值必须填写实付 ${baseCurrency.value} 金额，以便更新实时加权汇率。`;
+    return;
+  }
   if (costText) {
     const baseCode = baseCurrency.value;
     const costParsed = parseDisplayAmountToMinor(costText, getMinorUnits(baseCode));
@@ -472,7 +532,7 @@ async function handleRechargeSubmit(): Promise<void> {
       return;
     }
     if (costParsed.minor <= 0) {
-      errorMessage.value = `实付${baseCode}金额必须大于 0，不记录请留空。`;
+      errorMessage.value = `实付${baseCode}金额必须大于 0。`;
       return;
     }
     purchaseCostMinor = costParsed.minor;
@@ -1002,6 +1062,15 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
                   :disabled="props.maintenanceMode"
                 />
               </label>
+              <label v-if="createNeedsInitialCost" class="field">
+                <span>期初实付金额（{{ baseCurrency }}）*</span>
+                <input
+                  v-model="accountForm.initialCostCnyInput"
+                  placeholder="输入对应实付人民币金额"
+                  required
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
               <label class="field">
                 <span>安全警戒余额（选填，{{ accountForm.currencyCode }}）</span>
                 <input
@@ -1010,6 +1079,9 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
                   :disabled="props.maintenanceMode"
                 />
               </label>
+              <div v-if="createInitialCostPreview" class="warn-box small full-span">
+                {{ createInitialCostPreview }}
+              </div>
             </template>
 
             <label class="field full-span">
@@ -1130,10 +1202,19 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
             />
           </label>
           <label class="field">
-            <span>实付本位币（选填，{{ baseCurrency }}）</span>
+            <span>
+              实付金额（{{ baseCurrency }}）{{
+                rechargeModalAccount.currencyCode !== baseCurrency ? " *" : "（选填）"
+              }}
+            </span>
             <input
               v-model="rechargeForm.costCnyInput"
-              placeholder="例如购入 500 印度卢比礼品卡实际花费 42.5"
+              :placeholder="
+                rechargeModalAccount.currencyCode !== baseCurrency
+                  ? `必填：输入本次充值实际花费的 ${baseCurrency} 金额`
+                  : '选填：如有折扣可填写实付金额'
+              "
+              :required="rechargeModalAccount.currencyCode !== baseCurrency"
               :disabled="props.maintenanceMode"
             />
           </label>

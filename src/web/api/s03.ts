@@ -33,6 +33,8 @@ export function createAccountApi(payload: {
   currencyCode: string;
   balanceEnabled: boolean;
   initialBalanceMinor?: number;
+  initialPurchaseCostMinor?: number | null;
+  initialPurchaseCostCurrencyCode?: string | null;
   safetyMarginMinor?: number;
   notes?: string;
 }): Promise<{ accountId: string }> {

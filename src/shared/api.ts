@@ -159,12 +159,25 @@ export interface ExchangeRateItem {
   updatedAt: string;
 }
 
+export interface EffectiveExchangeRateItem {
+  currencyCode: string;
+  baseCurrency: string;
+  rateDecimal: string | null;
+  source: "weighted" | "manual" | "missing";
+  remainingNativeMinor: number | null;
+  remainingCostBaseMinor: number | null;
+  updatedAt: string | null;
+  manualRateId: string | null;
+  note: string;
+}
+
 export interface ReferenceDataBundle {
   categories: CategoryItem[];
   platforms: PlatformItem[];
   currencies: CurrencyItem[];
   regions: RegionItem[];
   exchangeRates: ExchangeRateItem[];
+  effectiveRates: EffectiveExchangeRateItem[];
 }
 
 export interface OpsStatusData {
