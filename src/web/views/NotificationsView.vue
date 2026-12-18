@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type {
   CarItem,
   CarNotificationConfigItem,
@@ -18,7 +18,7 @@ import type {
 } from "../../shared/api";
 import { ApiClientError } from "../api/client";
 import { listCarsApi } from "../api/s02";
-import { listQrAssetsApi, uploadQrAssetApi } from "../api/s03";
+import { listQrAssetsApi } from "../api/s03";
 import {
   createTelegramTargetApi,
   deleteTelegramDiscoveryApi,
@@ -59,7 +59,7 @@ const emit = defineEmits<{
   "automation-changed": [paused: boolean];
 }>();
 
-type NotifyTab = "bot" | "rules" | "queue";
+type NotifyTab = "bot" | "policies" | "template" | "queue";
 const activeTab = ref<NotifyTab>("bot");
 
 const loading = ref(false);
@@ -77,7 +77,7 @@ const outbox = ref<OutboxEventItem[]>([]);
 const jobRuns = ref<JobRunItem[]>([]);
 const diagnostics = ref<TelegramDiagnosticsResult | null>(null);
 
-// 机器人直配弹窗（输入 Bot Token + 管理员 TG ID 保存即完成绑定）
+// 机器人直配弹窗
 const showBotConfigModal = ref(false);
 const botConfigForm = reactive({
   botToken: "",
@@ -117,12 +117,12 @@ const carConfigForm = reactive({
   hideOptionalSummary: false,
   notifyEnabled: true,
 });
-const mergeQrLabel = ref("合租多码合并图");
-const mergePreviewUrl = ref<string | null>(null);
 
 const rulesForm = ref<NotificationRulesConfig | null>(null);
 const templateForm = ref<MessageTemplateConfig | null>(null);
 const previewResult = ref<RenderedBatchPreview | null>(null);
+const previewLoading = ref(false);
+let previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 const targetMap = computed(() => {
   const m = new Map<string, TelegramTargetItem>();
@@ -168,9 +168,9 @@ function discoverySourceLabel(source: TelegramDiscoveryItem["source"]): string {
 }
 
 function themeLabel(theme: MessageTheme | null | undefined): string {
-  if (theme === "attendant") return "乘务员主题";
-  if (theme === "plain") return "普通账单主题";
-  return "跟随系统默认";
+  if (theme === "attendant") return "乘务播报";
+  if (theme === "plain") return "简洁账单";
+  return "跟随默认模板";
 }
 
 function outboxStatusLabel(status: OutboxStatus): string {
@@ -182,9 +182,9 @@ function outboxStatusLabel(status: OutboxStatus): string {
     case "sent":
       return "已送达";
     case "retry":
-      return "待重试";
+      return "重试中";
     case "unknown":
-      return "状态待确认";
+      return "待核实";
     case "dead":
       return "发送失败";
     case "cancelled":
@@ -210,16 +210,17 @@ function outboxEventTypeLabel(eventType: string): string {
   const map: Record<string, string> = {
     bill_batch_sync: "合租账单群同步",
     "bill_batch.manual_sync": "合租账单手动同步",
-    bill_batch_created: "合租首次出账通知",
+    bill_batch_created: "新账期出账通知",
     car_bill_notify: "合租账单通知",
-    bill_reminder: "合租账单催款",
-    overdue_reminder: "逾期账单催款",
-    renewal_reminder: "平台续费提醒",
-    low_balance_alert: "账户余额缺口预警",
+    bill_reminder: "到期与逾期提醒",
+    "car_batch.reminder": "到期与逾期提醒",
+    overdue_reminder: "逾期账单提醒",
+    renewal_reminder: "余额不足续费提醒",
+    low_balance_alert: "账户余额预警",
     claim_pending_alert: "付款待审核提醒",
-    daily_digest: "每日待办摘要",
+    daily_digest: "每日待办汇总",
     "admin.reminder": "管理员私聊提醒",
-    admin_alert: "管理员异常提醒",
+    admin_alert: "系统异常告警",
     backup_dm: "自动加密备份",
     register_prompt: "群成员登记入口",
   };
@@ -238,7 +239,7 @@ function resolveOutboxTargetLabel(item: OutboxEventItem): string {
 function jobRunKindLabel(kind: JobRunItem["runKind"]): string {
   switch (kind) {
     case "cron":
-      return "自动执行";
+      return "定时触发";
     case "manual_cron":
       return "手动执行";
     case "manual_outbox":
@@ -284,11 +285,11 @@ function jobRunStatusBadgeClass(status: JobRunItem["status"]): string {
 function previewModeLabel(mode: RenderedBatchPreview["mode"]): string {
   switch (mode) {
     case "single_message":
-      return "纯文字单条消息";
+      return "纯文字消息";
     case "photo_caption":
-      return "二维码附图 + 文字说明";
+      return "图文消息（附收款码）";
     case "text_plus_photo_reply":
-      return "长文案拆分（文字 + 附图回复）";
+      return "图文分条发送";
   }
 }
 
@@ -335,6 +336,9 @@ async function loadAll(): Promise<void> {
     templateForm.value = tpl;
     outbox.value = ob;
     jobRuns.value = runs;
+    if (activeTab.value === "template") {
+      void refreshTemplatePreview();
+    }
   } catch (err) {
     showError(err);
   } finally {
@@ -362,9 +366,9 @@ async function handleSaveBotCredentials(): Promise<void> {
     if (res.warning) {
       notice.value = res.warning;
     } else if (res.botVerified && res.webhookRegistered) {
-      notice.value = `机器人配置已保存并完成绑定（@${res.config.botUsername ?? res.config.botId}），消息回调已自动就绪。`;
+      notice.value = `机器人配置已保存并完成绑定（@${res.config.botUsername ?? res.config.botId}），回调已就绪。`;
     } else {
-      notice.value = "Telegram 机器人与管理员配置已保存。";
+      notice.value = "机器人与管理员私聊配置已保存。";
     }
     await loadAll();
   } catch (err) {
@@ -399,7 +403,7 @@ async function handleToggleDefaultPin(): Promise<void> {
   try {
     const next = !statusData.value.config.pinBillsDefault;
     await updateTelegramSettingsApi(next);
-    notice.value = next ? "已开启全局默认置顶群账单。" : "已关闭全局默认置顶群账单。";
+    notice.value = next ? "已开启默认置顶群账单。" : "已关闭默认置顶群账单。";
     await loadAll();
   } catch (err) {
     showError(err);
@@ -543,7 +547,11 @@ async function handleSaveDiscoveryEdit(): Promise<void> {
 }
 
 async function handleDeleteDiscovery(d: TelegramDiscoveryItem): Promise<void> {
-  if (!window.confirm(`确定删除已发现的群成员「${d.tgDisplayName || d.tgUserId}」吗？（不会影响成员通讯录或历史账单）`)) {
+  if (
+    !window.confirm(
+      `确定删除已发现的群成员「${d.tgDisplayName || d.tgUserId}」吗？（不会影响成员通讯录或历史账单）`,
+    )
+  ) {
     return;
   }
   saving.value = true;
@@ -565,7 +573,7 @@ async function handleSendRegisterPrompt(targetId: string): Promise<void> {
   errorMessage.value = null;
   try {
     await sendTargetRegisterPromptApi(targetId);
-    notice.value = "已在群内发送成员自助登记入口（登记后需在后台手动上车）。";
+    notice.value = "已在群内发送成员自助登记入口（登记后可在合租页选用上车）。";
   } catch (err) {
     showError(err);
   } finally {
@@ -575,7 +583,6 @@ async function handleSendRegisterPrompt(targetId: string): Promise<void> {
 
 function openEditCarConfig(car: CarItem): void {
   errorMessage.value = null;
-  mergePreviewUrl.value = null;
   editingCar.value = car;
   const cfg = carConfigs.value[car.id];
   carConfigForm.targetId = cfg?.targetId ?? "";
@@ -626,57 +633,6 @@ async function handleSaveCarConfig(): Promise<void> {
   }
 }
 
-async function handleMergeQrFiles(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement;
-  const files = input.files ? Array.from(input.files) : [];
-  if (files.length === 0) return;
-
-  errorMessage.value = null;
-  try {
-    const bitmaps = await Promise.all(files.map((f) => createImageBitmap(f)));
-    const targetHeight = Math.min(640, Math.max(...bitmaps.map((b) => b.height)));
-    const padding = 24;
-    const scaledWidths = bitmaps.map((b) =>
-      Math.max(120, Math.round((b.width * targetHeight) / b.height)),
-    );
-    const totalWidth =
-      scaledWidths.reduce((s, w) => s + w, 0) + padding * (bitmaps.length + 1);
-
-    const canvas = document.createElement("canvas");
-    canvas.width = totalWidth;
-    canvas.height = targetHeight + padding * 2;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("当前浏览器不支持画布合图");
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    let x = padding;
-    bitmaps.forEach((bmp, i) => {
-      const w = scaledWidths[i] ?? bmp.width;
-      ctx.drawImage(bmp, x, padding, w, targetHeight);
-      bmp.close();
-      x += w + padding;
-    });
-
-    const dataUrl = canvas.toDataURL("image/png");
-    mergePreviewUrl.value = dataUrl;
-    const created = await uploadQrAssetApi({
-      label: mergeQrLabel.value.trim() || "合成收款二维码",
-      contentType: "image/png",
-      imageBase64: dataUrl,
-    });
-    qrAssets.value = await listQrAssetsApi();
-    if (!carConfigForm.qrAssetIds.includes(created.qrId)) {
-      carConfigForm.qrAssetIds = [created.qrId, ...carConfigForm.qrAssetIds];
-    }
-    notice.value = `已在本地合并 ${files.length} 张二维码并上传，点击下方「保存配置」生效。`;
-  } catch (err) {
-    showError(err);
-  } finally {
-    input.value = "";
-  }
-}
-
 async function handleSaveRules(): Promise<void> {
   if (!rulesForm.value) return;
   saving.value = true;
@@ -694,13 +650,67 @@ async function handleSaveRules(): Promise<void> {
       adminAlertEnabled: rulesForm.value.adminAlertEnabled,
       autoInferredEnabled: rulesForm.value.autoInferredEnabled,
     });
-    notice.value = "通知规则已保存（关闭通知不影响自动出账）。";
+    notice.value = "通知策略已保存。";
   } catch (err) {
     showError(err);
   } finally {
     saving.value = false;
   }
 }
+
+async function refreshTemplatePreview(): Promise<void> {
+  if (!templateForm.value) return;
+  previewLoading.value = true;
+  try {
+    previewResult.value = await previewMessageTemplateApi({
+      theme: templateForm.value.defaultTheme,
+      titleTemplate: templateForm.value.titleTemplate,
+      openingTemplate: templateForm.value.openingTemplate,
+      closingTemplate: templateForm.value.closingTemplate,
+      salutation: templateForm.value.salutation,
+      hideOptionalSummary: templateForm.value.hideOptionalSummary,
+      hasQr: true,
+    });
+  } catch {
+    // Keep previous preview on transient error
+  } finally {
+    previewLoading.value = false;
+  }
+}
+
+function scheduleTemplatePreview(): void {
+  if (activeTab.value !== "template") return;
+  if (previewDebounceTimer !== null) {
+    clearTimeout(previewDebounceTimer);
+  }
+  previewDebounceTimer = setTimeout(() => {
+    previewDebounceTimer = null;
+    void refreshTemplatePreview();
+  }, 240);
+}
+
+watch(activeTab, (tab) => {
+  if (tab === "template" && templateForm.value) {
+    void refreshTemplatePreview();
+  }
+});
+
+watch(
+  () =>
+    templateForm.value
+      ? [
+          templateForm.value.defaultTheme,
+          templateForm.value.salutation,
+          templateForm.value.titleTemplate,
+          templateForm.value.openingTemplate,
+          templateForm.value.closingTemplate,
+          templateForm.value.hideOptionalSummary,
+        ]
+      : null,
+  () => {
+    scheduleTemplatePreview();
+  },
+);
 
 async function handleSaveTemplate(): Promise<void> {
   if (!templateForm.value) return;
@@ -715,7 +725,7 @@ async function handleSaveTemplate(): Promise<void> {
       salutation: templateForm.value.salutation,
       hideOptionalSummary: templateForm.value.hideOptionalSummary,
     });
-    notice.value = "群消息默认模板已保存（仅影响后续新发账单）。";
+    notice.value = "群账单模板已保存（后续新账期生效）。";
   } catch (err) {
     showError(err);
   } finally {
@@ -728,29 +738,12 @@ async function handleRestoreTemplate(): Promise<void> {
   errorMessage.value = null;
   try {
     templateForm.value = await restoreDefaultMessageTemplateApi();
-    notice.value = "已恢复默认模板（乘务员主题）。";
+    notice.value = "已重置为默认模板（乘务播报）。";
+    await refreshTemplatePreview();
   } catch (err) {
     showError(err);
   } finally {
     saving.value = false;
-  }
-}
-
-async function handlePreviewTemplate(): Promise<void> {
-  if (!templateForm.value) return;
-  errorMessage.value = null;
-  try {
-    previewResult.value = await previewMessageTemplateApi({
-      theme: templateForm.value.defaultTheme,
-      titleTemplate: templateForm.value.titleTemplate,
-      openingTemplate: templateForm.value.openingTemplate,
-      closingTemplate: templateForm.value.closingTemplate,
-      salutation: templateForm.value.salutation,
-      hideOptionalSummary: templateForm.value.hideOptionalSummary,
-      hasQr: true,
-    });
-  } catch (err) {
-    showError(err);
   }
 }
 
@@ -767,7 +760,7 @@ async function handleTestSendTemplate(): Promise<void> {
       salutation: templateForm.value.salutation,
       hideOptionalSummary: templateForm.value.hideOptionalSummary,
     });
-    notice.value = "已发送模拟预览消息至管理员 Telegram 私聊。";
+    notice.value = "已通过机器人发送测试消息至管理员私聊。";
   } catch (err) {
     showError(err);
   } finally {
@@ -856,6 +849,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleEscKey);
+  if (previewDebounceTimer !== null) {
+    clearTimeout(previewDebounceTimer);
+    previewDebounceTimer = null;
+  }
 });
 </script>
 
@@ -868,7 +865,7 @@ onBeforeUnmount(() => {
       @clear-notice="notice = null"
     />
 
-    <!-- 顶部子页签 + 全局任务操作 -->
+    <!-- 顶部 4 个子页签 + 全局任务操作 -->
     <div class="row-between">
       <div class="tabs" role="tablist">
         <button
@@ -877,15 +874,23 @@ onBeforeUnmount(() => {
           :class="{ 'tab-active': activeTab === 'bot' }"
           @click="activeTab = 'bot'"
         >
-          机器人与合租群
+          机器人与群组
         </button>
         <button
           type="button"
           class="tab"
-          :class="{ 'tab-active': activeTab === 'rules' }"
-          @click="activeTab = 'rules'"
+          :class="{ 'tab-active': activeTab === 'policies' }"
+          @click="activeTab = 'policies'"
         >
-          合租车通知与模板
+          通知策略
+        </button>
+        <button
+          type="button"
+          class="tab"
+          :class="{ 'tab-active': activeTab === 'template' }"
+          @click="activeTab = 'template'"
+        >
+          消息模板
         </button>
         <button
           type="button"
@@ -893,7 +898,7 @@ onBeforeUnmount(() => {
           :class="{ 'tab-active': activeTab === 'queue' }"
           @click="activeTab = 'queue'"
         >
-          推送记录与任务日志
+          发送与执行记录
           <span v-if="attentionQueueCount > 0" class="badge badge-err" style="margin-left: 0.35rem">
             {{ attentionQueueCount }}
           </span>
@@ -937,10 +942,10 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 运行状态 KPI -->
+    <!-- 状态摘要 KPI -->
     <div v-if="statusData" class="kpi-grid">
       <div class="kpi-card">
-        <span class="kpi-label">Telegram 机器人</span>
+        <span class="kpi-label">机器人状态</span>
         <div class="kpi-value">
           <span
             :class="statusData.config.botTokenConfigured ? 'badge badge-ok' : 'badge badge-muted'"
@@ -951,14 +956,14 @@ onBeforeUnmount(() => {
         <span class="kpi-sub">
           {{
             statusData.config.botTokenConfigured
-              ? `${statusData.config.botUsername ? "@" + statusData.config.botUsername + " · " : ""}消息回调：${statusData.config.webhookSecretConfigured ? "已就绪" : "待配置"}`
+              ? `${statusData.config.botUsername ? "@" + statusData.config.botUsername + " · " : ""}${statusData.config.webhookSecretConfigured ? "回调正常" : "回调待配置"}`
               : "未配置时仍可纯后台使用"
           }}
         </span>
       </div>
 
       <div class="kpi-card">
-        <span class="kpi-label">管理员绑定</span>
+        <span class="kpi-label">管理员私聊</span>
         <div class="kpi-value">
           <span :class="statusData.config.adminBound ? 'badge badge-ok' : 'badge badge-muted'">
             {{ statusData.config.adminBound ? "已绑定" : "未绑定" }}
@@ -967,17 +972,17 @@ onBeforeUnmount(() => {
         <span class="kpi-sub">
           {{
             statusData.config.adminBound
-              ? `Telegram ID：${statusData.config.adminTgUserId}`
-              : "点击下方「配置机器人」直接填写 ID"
+              ? `ID ${statusData.config.adminTgUserId}`
+              : "点击下方「配置机器人」直接绑定"
           }}
         </span>
       </div>
 
       <div class="kpi-card">
-        <span class="kpi-label">自动任务状态</span>
+        <span class="kpi-label">定时任务</span>
         <div class="kpi-value">
           <span :class="statusData.heartbeatHealthy ? 'badge badge-ok' : 'badge badge-degraded'">
-            {{ statusData.heartbeatHealthy ? "正常" : "待运行 / 异常" }}
+            {{ statusData.heartbeatHealthy ? "运行正常" : "待运行 / 异常" }}
           </span>
         </div>
         <span class="kpi-sub">
@@ -986,29 +991,28 @@ onBeforeUnmount(() => {
               ? statusData.heartbeatWarning
               : statusData.lastJobRun
                 ? `最近执行：${formatLocalDateTime(statusData.lastJobRun.startedAt)}`
-                : "等待首次自动任务触发"
+                : "等待首次定时触发"
           }}
         </span>
       </div>
 
       <div class="kpi-card">
-        <span class="kpi-label">消息推送队列</span>
-        <div class="kpi-value">{{ pendingQueueTotal }} 条待处理</div>
+        <span class="kpi-label">消息队列</span>
+        <div class="kpi-value">{{ pendingQueueTotal }} 条待发送</div>
         <span class="kpi-sub">
-          已送达 {{ statusData.outboxCounts.sent }} · 待重试 {{ statusData.outboxCounts.retry }} ·
-          待确认 {{ statusData.outboxCounts.unknown }} · 失败 {{ statusData.outboxCounts.dead }}
+          已送达 {{ statusData.outboxCounts.sent }} · 重试中 {{ statusData.outboxCounts.retry }} ·
+          待核实 {{ statusData.outboxCounts.unknown }} · 失败 {{ statusData.outboxCounts.dead }}
         </span>
       </div>
     </div>
 
-    <!-- Tab 1: 机器人与合租群 -->
+    <!-- Tab 1: 机器人与群组 -->
     <template v-if="activeTab === 'bot'">
-      <!-- 机器人配置（列表风格） -->
       <section v-if="statusData" class="card stack">
         <div class="card-header">
           <div>
             <h2 class="card-title">通知机器人配置</h2>
-            <p class="subtitle">填写机器人 Token 与管理员 Telegram ID 保存即完成绑定，并自动注册消息回调。</p>
+            <p class="subtitle">填写机器人 Token 与管理员 Telegram ID 保存即完成绑定，并自动注册回调。</p>
           </div>
           <div class="actions-row">
             <button
@@ -1053,7 +1057,7 @@ onBeforeUnmount(() => {
               <template v-if="statusData.config.botTokenConfigured">
                 Token：{{ statusData.config.botTokenHint ?? "已保存" }}
                 · 来源：{{ statusData.config.credentialsSource === "db" ? "后台加密保存" : "部署环境变量" }}
-                · 消息回调：{{ statusData.config.webhookSecretConfigured ? "已就绪" : "待配置" }}
+                · 回调状态：{{ statusData.config.webhookSecretConfigured ? "正常" : "待配置" }}
               </template>
               <template v-else>
                 无需配置也可完整使用后台记账与到期提醒；如需自动群推送，请点击右上角「+ 配置机器人」。
@@ -1079,7 +1083,7 @@ onBeforeUnmount(() => {
               机器人 {{ diagnostics.botReachable ? `@${diagnostics.botUsername ?? "正常"}` : "不可达" }}
             </span>
             <span :class="diagnostics.webhookConfigured ? 'badge badge-ok' : 'badge badge-degraded'">
-              消息回调 {{ diagnostics.webhookConfigured ? "已就绪" : "未就绪" }}
+              消息回调 {{ diagnostics.webhookConfigured ? "正常" : "未就绪" }}
             </span>
             <span :class="diagnostics.adminDmReachable ? 'badge badge-ok' : 'badge badge-degraded'">
               管理员私聊 {{ diagnostics.adminDmReachable ? "可达" : "不可达" }}
@@ -1091,7 +1095,6 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 合租群列表 -->
       <section class="card stack">
         <div class="card-header">
           <div>
@@ -1159,12 +1162,11 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 已发现的群成员（列表风格） -->
       <section class="card stack">
         <div class="card-header">
           <div>
             <h2 class="card-title">已发现的群成员（{{ discoveries.length }}）</h2>
-            <p class="subtitle">记录在群内交互或自助登记过的 Telegram 身份，便于前往「合租 → 成员通讯录」绑定。</p>
+            <p class="subtitle">记录群内交互或自助登记过的 Telegram 身份，在「合租」页上车时可直接选用。</p>
           </div>
         </div>
 
@@ -1198,14 +1200,13 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
-    <!-- Tab 2: 合租车通知与模板 -->
-    <template v-if="activeTab === 'rules'">
-      <!-- 合租车通知清单（列表优先 + 弹窗配置） -->
+    <!-- Tab 2: 通知策略（合租车清单 + 三组清晰开关） -->
+    <template v-else-if="activeTab === 'policies'">
       <section class="card stack">
         <div class="card-header">
           <div>
             <h2 class="card-title">合租车通知清单（{{ cars.length }}）</h2>
-            <p class="subtitle">集中管理每辆自建合租车的推送群组、账单模板风格与附带收款二维码。</p>
+            <p class="subtitle">集中配置每辆合租车的推送群组、消息风格与附带收款二维码。</p>
           </div>
         </div>
 
@@ -1236,7 +1237,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="muted small">
                 推送群组：{{ carTargetSummary(car.id) }}
-                · 附带二维码：{{ carConfigs[car.id]?.qrAssetIds.length ?? 0 }} 张
+                · 附带收款码：{{ carConfigs[car.id]?.qrAssetIds.length ?? 0 }} 张
               </div>
             </div>
             <div class="actions-row">
@@ -1253,96 +1254,120 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 通知规则与群消息模板 -->
-      <section v-if="rulesForm && templateForm" class="card stack">
+      <section v-if="rulesForm" class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">全局通知开关与群账单模板</h2>
-            <p class="subtitle">关闭通知开关不会影响系统自动出账与后台待办。</p>
+            <h2 class="card-title">推送开关策略</h2>
+            <p class="subtitle">按作用对象区分管理；关闭推送不影响系统自动出账与后台待办。</p>
           </div>
+          <button
+            class="button button-small"
+            type="button"
+            :disabled="saving || props.maintenanceMode"
+            @click="handleSaveRules"
+          >
+            保存策略
+          </button>
         </div>
 
         <div class="form-section">
-          <h3 class="form-section-title">推送开关</h3>
+          <h3 class="form-section-title">全局策略</h3>
           <div class="checkbox-grid">
             <label class="checkbox-chip">
               <input v-model="rulesForm.globalEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>通知总开关</span>
-            </label>
-            <label class="checkbox-chip">
-              <input v-model="rulesForm.carBillEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>合租首次出账通知</span>
-            </label>
-            <label class="checkbox-chip">
-              <input v-model="rulesForm.overdueReminderEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>截止前 / 逾期催款</span>
-            </label>
-            <label class="checkbox-chip">
-              <input v-model="rulesForm.renewalEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>平台续费提醒</span>
-            </label>
-            <label class="checkbox-chip">
-              <input v-model="rulesForm.lowBalanceEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>账户余额缺口预警</span>
-            </label>
-            <label class="checkbox-chip">
-              <input v-model="rulesForm.dailyDigestEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>每日 09:00 待办摘要</span>
-            </label>
-            <label class="checkbox-chip">
-              <input v-model="rulesForm.dailyDigestOnlyWhenTodos" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>仅存在待办时发摘要</span>
-            </label>
-            <label class="checkbox-chip">
-              <input v-model="rulesForm.adminAlertEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>关键异常私聊告警</span>
+              <span>启用消息通知</span>
             </label>
             <label class="checkbox-chip">
               <input v-model="rulesForm.autoInferredEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>到期自动记账（可人工核正）</span>
+              <span>自动续费记账</span>
             </label>
           </div>
-          <div>
-            <button
-              class="button button-small"
-              type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handleSaveRules"
-            >
-              保存通知规则
-            </button>
+          <p class="muted small" style="margin: 0">
+            关闭「启用消息通知」将暂停全部 Telegram 推送；「自动续费记账」在订阅到期时自动登记支出，支持后续人工核实修正。
+          </p>
+        </div>
+
+        <div class="form-section">
+          <h3 class="form-section-title">合租群通知</h3>
+          <div class="checkbox-grid">
+            <label class="checkbox-chip">
+              <input v-model="rulesForm.carBillEnabled" type="checkbox" :disabled="props.maintenanceMode" />
+              <span>新账期出账通知</span>
+            </label>
+            <label class="checkbox-chip">
+              <input v-model="rulesForm.overdueReminderEnabled" type="checkbox" :disabled="props.maintenanceMode" />
+              <span>到期与逾期提醒</span>
+            </label>
           </div>
         </div>
 
         <div class="form-section">
-          <h3 class="form-section-title">默认群账单模板</h3>
+          <h3 class="form-section-title">管理员私聊通知</h3>
+          <div class="checkbox-grid">
+            <label class="checkbox-chip">
+              <input v-model="rulesForm.renewalEnabled" type="checkbox" :disabled="props.maintenanceMode" />
+              <span>余额不足续费提醒</span>
+            </label>
+            <label class="checkbox-chip">
+              <input v-model="rulesForm.lowBalanceEnabled" type="checkbox" :disabled="props.maintenanceMode" />
+              <span>账户余额预警</span>
+            </label>
+            <label class="checkbox-chip">
+              <input v-model="rulesForm.dailyDigestEnabled" type="checkbox" :disabled="props.maintenanceMode" />
+              <span>每日待办汇总（09:00）</span>
+            </label>
+            <label class="checkbox-chip">
+              <input v-model="rulesForm.dailyDigestOnlyWhenTodos" type="checkbox" :disabled="props.maintenanceMode" />
+              <span>仅存在待办时发送汇总</span>
+            </label>
+            <label class="checkbox-chip">
+              <input v-model="rulesForm.adminAlertEnabled" type="checkbox" :disabled="props.maintenanceMode" />
+              <span>系统异常告警</span>
+            </label>
+          </div>
+        </div>
+      </section>
+    </template>
+
+    <!-- Tab 3: 消息模板（独立双栏：左配置 / 右实时预览） -->
+    <template v-else-if="activeTab === 'template'">
+      <div v-if="templateForm" class="two-col">
+        <!-- 左栏：群账单模板配置 -->
+        <section class="card stack">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">群账单模板配置</h2>
+              <p class="subtitle">修改仅影响后续新发账单，历史群消息保持原风格同步状态。</p>
+            </div>
+          </div>
+
           <div class="form-grid">
             <label class="field">
-              <span>默认主题</span>
+              <span>消息风格</span>
               <select v-model="templateForm.defaultTheme" :disabled="props.maintenanceMode">
-                <option value="attendant">乘务员主题（默认）</option>
-                <option value="plain">普通账单主题</option>
+                <option value="attendant">乘务播报（默认）</option>
+                <option value="plain">简洁账单</option>
               </select>
             </label>
             <label class="field">
-              <span>成员称谓</span>
+              <span>成员称呼</span>
               <input v-model="templateForm.salutation" :disabled="props.maintenanceMode" />
             </label>
-            <label class="field">
-              <span>标题模板（可用 <code v-pre>{{carTitle}} {{startDate}}</code>）</span>
+            <label class="field full-span">
+              <span>账单标题（支持变量 <code v-pre>{{carTitle}} {{startDate}}</code>）</span>
               <input v-model="templateForm.titleTemplate" :disabled="props.maintenanceMode" />
             </label>
-            <label class="field">
-              <span>开场语</span>
-              <input v-model="templateForm.openingTemplate" :disabled="props.maintenanceMode" />
+            <label class="field full-span">
+              <span>开场说明</span>
+              <textarea v-model="templateForm.openingTemplate" rows="2" :disabled="props.maintenanceMode" />
             </label>
-            <label class="field">
-              <span>结尾语</span>
-              <input v-model="templateForm.closingTemplate" :disabled="props.maintenanceMode" />
+            <label class="field full-span">
+              <span>底部附言</span>
+              <textarea v-model="templateForm.closingTemplate" rows="2" :disabled="props.maintenanceMode" />
             </label>
-            <label class="checkbox-row">
+            <label class="checkbox-chip full-span" style="justify-self: start">
               <input v-model="templateForm.hideOptionalSummary" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>隐藏非必要汇总行</span>
+              <span>精简显示（隐藏金额汇总行）</span>
             </label>
           </div>
 
@@ -1358,17 +1383,10 @@ onBeforeUnmount(() => {
             <button
               class="button button-small button-ghost"
               type="button"
-              @click="handlePreviewTemplate"
-            >
-              模拟数据预览
-            </button>
-            <button
-              class="button button-small button-ghost"
-              type="button"
               :disabled="saving || props.maintenanceMode"
               @click="handleTestSendTemplate"
             >
-              试发到管理员私聊
+              发送测试消息
             </button>
             <button
               class="button button-small button-ghost"
@@ -1376,32 +1394,49 @@ onBeforeUnmount(() => {
               :disabled="saving || props.maintenanceMode"
               @click="handleRestoreTemplate"
             >
-              恢复默认模板
+              重置为默认
             </button>
           </div>
+        </section>
 
-          <div v-if="previewResult" class="info-box stack">
-            <div class="row-between">
-              <strong>模板预览</strong>
-              <span class="badge badge-muted">发送模式：{{ previewModeLabel(previewResult.mode) }}</span>
+        <!-- 右栏：实时消息效果预览 -->
+        <section class="card stack">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">消息效果预览</h2>
+              <p class="subtitle">随左侧编辑自动更新；「发送测试消息」将通过机器人发往管理员私聊。</p>
             </div>
-            <pre class="preview-pre">{{ previewResult.text }}</pre>
+            <span v-if="previewResult" class="badge badge-muted">
+              {{ previewModeLabel(previewResult.mode) }}
+            </span>
           </div>
-        </div>
-      </section>
+
+          <div v-if="previewLoading && !previewResult" class="stack">
+            <span class="skeleton-line" style="width: 60%" />
+            <span class="skeleton-line" style="width: 100%; height: 6rem" />
+          </div>
+          <div v-else-if="previewResult" class="tg-preview-bubble">
+            <pre class="preview-pre">{{ previewResult.text }}</pre>
+            <div v-if="!previewResult.buttonsRemoved" class="tg-preview-btn">
+              💳 我已付款
+            </div>
+          </div>
+          <p v-else class="muted small">正在准备预览内容...</p>
+        </section>
+      </div>
     </template>
 
-    <!-- Tab 3: 推送记录与任务日志（全列表化） -->
-    <template v-if="activeTab === 'queue'">
+    <!-- Tab 4: 发送与执行记录 -->
+    <template v-else>
       <section class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">消息推送记录与人工核对（{{ outbox.length }}）</h2>
-            <p class="subtitle">发送失败最多自动重试 5 次；因网络超时处于「状态待确认」时请人工核对后再处理。</p>
+            <h2 class="card-title">消息发送记录与人工核对（{{ outbox.length }}）</h2>
+            <p class="subtitle">发送失败最多自动重试 5 次；因网络超时处于「待核实」时请人工确认后再处理。</p>
           </div>
         </div>
 
-        <div v-if="outbox.length === 0" class="muted">暂无消息推送记录。</div>
+        <div v-if="outbox.length === 0" class="muted">暂无消息发送记录。</div>
         <div v-else class="stack">
           <div v-for="o in outbox" :key="o.id" class="list-item">
             <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
@@ -1452,7 +1487,7 @@ onBeforeUnmount(() => {
 
       <section class="card stack">
         <div class="card-header">
-          <h2 class="card-title">自动任务执行日志（{{ jobRuns.length }}）</h2>
+          <h2 class="card-title">定时任务执行记录（{{ jobRuns.length }}）</h2>
         </div>
 
         <div v-if="jobRuns.length === 0" class="muted">暂无任务执行记录。</div>
@@ -1470,7 +1505,7 @@ onBeforeUnmount(() => {
                 出账 {{ r.generatedBills }} · 自动记账 {{ r.inferredPayments }} · 提醒 {{ r.scheduledReminders }} ·
                 送达 {{ r.outboxSent }}
                 <template v-if="r.outboxUnknown > 0 || r.outboxDead > 0">
-                  （待确认 {{ r.outboxUnknown }} / 失败 {{ r.outboxDead }}）
+                  （待核实 {{ r.outboxUnknown }} / 失败 {{ r.outboxDead }}）
                 </template>
               </div>
             </div>
@@ -1479,7 +1514,7 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
-    <!-- 弹窗 1：配置通知机器人（Token + 管理员 ID 一步完成） -->
+    <!-- 弹窗 1：配置通知机器人 -->
     <div
       v-if="showBotConfigModal"
       class="modal-backdrop"
@@ -1499,7 +1534,7 @@ onBeforeUnmount(() => {
         </div>
         <form class="modal-body" @submit.prevent="handleSaveBotCredentials">
           <p class="muted small" style="margin: 0">
-            从 @BotFather 获取机器人 Token，以及你的个人数字 Telegram ID；保存后将加密存储并自动注册消息回调，不包含在备份包中。
+            输入从 @BotFather 获取的机器人 Token 及你的数字 Telegram ID；保存后加密存储并自动注册回调，不包含在备份包中。
           </p>
           <label class="field">
             <span>
@@ -1612,7 +1647,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 弹窗 2B：编辑合租群（含左下角安全删除） -->
+    <!-- 弹窗 2B：编辑合租群 -->
     <div
       v-if="editingTarget"
       class="modal-backdrop"
@@ -1671,7 +1706,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 弹窗 2C：编辑已发现群成员昵称（含左下角删除） -->
+    <!-- 弹窗 2C：编辑已发现群成员昵称 -->
     <div
       v-if="editingDiscovery"
       class="modal-backdrop"
@@ -1731,7 +1766,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 弹窗 3：配置单辆合租车的群组、模板与二维码 -->
+    <!-- 弹窗 3：配置合租车通知（仅选取已有收款码） -->
     <div
       v-if="editingCar"
       class="modal-backdrop"
@@ -1761,17 +1796,17 @@ onBeforeUnmount(() => {
               </select>
             </label>
             <label class="field">
-              <span>群账单模板风格</span>
+              <span>消息风格</span>
               <select v-model="carConfigForm.themeOverride" :disabled="props.maintenanceMode">
-                <option value="">跟随系统默认</option>
-                <option value="attendant">乘务员主题</option>
-                <option value="plain">普通账单主题</option>
+                <option value="">跟随默认模板</option>
+                <option value="attendant">乘务播报</option>
+                <option value="plain">简洁账单</option>
               </select>
             </label>
             <label class="field">
               <span>群账单置顶</span>
               <select v-model="carConfigForm.pinBillOverride" :disabled="props.maintenanceMode">
-                <option value="">跟随系统默认</option>
+                <option value="">跟随默认设置</option>
                 <option value="true">开启置顶</option>
                 <option value="false">关闭置顶</option>
               </select>
@@ -1787,7 +1822,10 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="form-section">
-            <h3 class="form-section-title">随账单附带的收款二维码</h3>
+            <h3 class="form-section-title">附带收款二维码</h3>
+            <p class="muted small" style="margin: 0">
+              勾选的收款码将随群账单发送；如需新增或拼接多张收款码，请前往「资金」页维护。
+            </p>
             <div v-if="qrAssets.length > 0" class="checkbox-grid">
               <label v-for="q in qrAssets" :key="q.id" class="checkbox-chip">
                 <input
@@ -1800,34 +1838,8 @@ onBeforeUnmount(() => {
               </label>
             </div>
             <div v-else class="muted small">
-              暂无已上传收款二维码，可前往「资金」页上传，或在下方多选本地图片横向合图上传。
+              暂无已上传收款码，请先前往「资金」页上传。
             </div>
-            <div class="inline-form">
-              <label class="field">
-                <span>合图名称</span>
-                <input
-                  v-model="mergeQrLabel"
-                  placeholder="例如：微信+支付宝合图"
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-              <label class="field">
-                <span>多选二维码横向合图上传</span>
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  multiple
-                  :disabled="props.maintenanceMode"
-                  @change="handleMergeQrFiles"
-                />
-              </label>
-            </div>
-            <img
-              v-if="mergePreviewUrl"
-              :src="mergePreviewUrl"
-              alt="合图预览"
-              style="max-height: 120px; width: auto; align-self: flex-start; border-radius: 6px; border: 1px solid var(--border)"
-            />
           </div>
 
           <div class="actions-row">

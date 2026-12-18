@@ -98,6 +98,7 @@ const qrForm = reactive({
   label: "",
   contentType: "image/png" as "image/png" | "image/jpeg" | "image/webp",
   imageBase64: "",
+  previewDataUrl: "",
   fileName: "",
 });
 const qrFileInputRef = ref<HTMLInputElement | null>(null);
@@ -631,29 +632,75 @@ async function openForecastModal(acct: PaymentAccountItem): Promise<void> {
   }
 }
 
-function handleQrFileChange(ev: Event): void {
+async function handleQrFileChange(ev: Event): Promise<void> {
   const input = ev.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
+  const files = input.files ? Array.from(input.files) : [];
+  if (files.length === 0) return;
 
-  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
-    errorMessage.value = "仅支持 PNG、JPEG、WebP 格式的收款二维码图片。";
+  for (const file of files) {
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+      errorMessage.value = "仅支持 PNG、JPEG、WebP 格式的收款二维码图片。";
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      errorMessage.value = "单张收款码图片大小不能超过 2 MB。";
+      return;
+    }
+  }
+
+  errorMessage.value = null;
+
+  if (files.length === 1 && files[0]) {
+    const file = files[0];
+    qrForm.contentType = file.type as "image/png" | "image/jpeg" | "image/webp";
+    qrForm.fileName = file.name;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      qrForm.previewDataUrl = result;
+      const idx = result.indexOf("base64,");
+      qrForm.imageBase64 = idx >= 0 ? result.slice(idx + 7) : result;
+    };
+    reader.readAsDataURL(file);
     return;
   }
-  if (file.size > 2 * 1024 * 1024) {
-    errorMessage.value = "二维码图片大小不能超过 2 MB。";
-    return;
-  }
 
-  qrForm.contentType = file.type as "image/png" | "image/jpeg" | "image/webp";
-  qrForm.fileName = file.name;
-  const reader = new FileReader();
-  reader.onload = () => {
-    const result = typeof reader.result === "string" ? reader.result : "";
-    const idx = result.indexOf("base64,");
-    qrForm.imageBase64 = idx >= 0 ? result.slice(idx + 7) : result;
-  };
-  reader.readAsDataURL(file);
+  // 多张图片自动在浏览器横向拼接为一张 PNG
+  try {
+    const bitmaps = await Promise.all(files.map((f) => createImageBitmap(f)));
+    const targetHeight = Math.min(640, Math.max(...bitmaps.map((b) => b.height)));
+    const padding = 24;
+    const scaledWidths = bitmaps.map((b) =>
+      Math.max(120, Math.round((b.width * targetHeight) / b.height)),
+    );
+    const totalWidth =
+      scaledWidths.reduce((s, w) => s + w, 0) + padding * (bitmaps.length + 1);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = totalWidth;
+    canvas.height = targetHeight + padding * 2;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("当前浏览器不支持图片横向拼接");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    let x = padding;
+    bitmaps.forEach((bmp, i) => {
+      const w = scaledWidths[i] ?? bmp.width;
+      ctx.drawImage(bmp, x, padding, w, targetHeight);
+      bmp.close();
+      x += w + padding;
+    });
+
+    const dataUrl = canvas.toDataURL("image/png");
+    const idx = dataUrl.indexOf("base64,");
+    qrForm.contentType = "image/png";
+    qrForm.previewDataUrl = dataUrl;
+    qrForm.imageBase64 = idx >= 0 ? dataUrl.slice(idx + 7) : dataUrl;
+    qrForm.fileName = `已横向拼接 ${files.length} 张图片`;
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : "图片拼接失败，请重试。";
+  }
 }
 
 async function handleUploadQr(): Promise<void> {
@@ -661,11 +708,11 @@ async function handleUploadQr(): Promise<void> {
   notice.value = null;
   const label = qrForm.label.trim();
   if (!label) {
-    errorMessage.value = "请填写二维码标签名称。";
+    errorMessage.value = "请填写二维码名称。";
     return;
   }
   if (!qrForm.imageBase64) {
-    errorMessage.value = "请先选择要上传的二维码图片。";
+    errorMessage.value = "请先选择要上传的收款码图片。";
     return;
   }
 
@@ -680,6 +727,7 @@ async function handleUploadQr(): Promise<void> {
     notice.value = `已上传收款二维码「${label}」。`;
     qrForm.label = "";
     qrForm.imageBase64 = "";
+    qrForm.previewDataUrl = "";
     qrForm.fileName = "";
     if (qrFileInputRef.value) {
       qrFileInputRef.value.value = "";
@@ -1139,16 +1187,23 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
             />
           </label>
           <label class="field">
-            <span>图片文件（PNG / JPEG / WebP，≤ 2 MB）*</span>
+            <span>选择收款码图片（支持多选，多张将自动横向拼接）*</span>
             <input
               ref="qrFileInputRef"
               type="file"
               accept="image/png,image/jpeg,image/webp"
+              multiple
               :disabled="props.maintenanceMode"
               @change="handleQrFileChange"
             />
           </label>
-          <div v-if="qrForm.fileName" class="small muted">已选择：{{ qrForm.fileName }}</div>
+          <div v-if="qrForm.fileName" class="small muted">{{ qrForm.fileName }}</div>
+          <img
+            v-if="qrForm.previewDataUrl"
+            :src="qrForm.previewDataUrl"
+            alt="收款码预览"
+            style="max-height: 150px; width: auto; align-self: flex-start; border-radius: 6px; border: 1px solid var(--border)"
+          />
           <div class="row-gap">
             <button type="submit" class="button" :disabled="saving || props.maintenanceMode">
               上传二维码
