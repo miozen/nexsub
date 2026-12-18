@@ -45,10 +45,11 @@ const globalLedger = ref<AccountLedgerItem[]>([]);
 const qrAssets = ref<QrAssetItem[]>([]);
 
 const showInactive = ref(false);
-const showQrSection = ref(false);
+const showQrSection = ref(true);
 const ledgerFilterAccountId = ref("");
 
-// --- 新建账户表单 ---
+// --- 居中弹窗状态 ---
+const showCreateAccountModal = ref(false);
 const accountForm = reactive({
   name: "",
   accountKind: "wallet" as AccountKind,
@@ -59,7 +60,7 @@ const accountForm = reactive({
   notes: "",
 });
 
-// --- 居中弹窗状态 ---
+const showUploadQrModal = ref(false);
 const rechargeModalAccount = ref<PaymentAccountItem | null>(null);
 const rechargeForm = reactive({
   amountInput: "",
@@ -205,12 +206,26 @@ const rechargeCostPreview = computed<string | null>(() => {
 });
 
 function closeAllModals(): void {
+  showCreateAccountModal.value = false;
+  showUploadQrModal.value = false;
   rechargeModalAccount.value = null;
   calibrateModalAccount.value = null;
   editingAccount.value = null;
   ledgerModalAccount.value = null;
   forecastModalAccount.value = null;
   forecastData.value = null;
+}
+
+function openCreateAccountModal(): void {
+  errorMessage.value = null;
+  notice.value = null;
+  showCreateAccountModal.value = true;
+}
+
+function openUploadQrModal(): void {
+  errorMessage.value = null;
+  notice.value = null;
+  showUploadQrModal.value = true;
 }
 
 function handleWindowKeydown(ev: KeyboardEvent): void {
@@ -299,6 +314,7 @@ async function handleCreateAccount(): Promise<void> {
       safetyMarginMinor,
       notes: accountForm.notes.trim(),
     });
+    showCreateAccountModal.value = false;
     notice.value = `已创建账户「${trimmedName}」。`;
     accountForm.name = "";
     accountForm.initialBalanceInput = "0";
@@ -593,6 +609,7 @@ async function handleUploadQr(): Promise<void> {
       contentType: qrForm.contentType,
       imageBase64: qrForm.imageBase64,
     });
+    showUploadQrModal.value = false;
     notice.value = `已上传收款二维码「${label}」。`;
     qrForm.label = "";
     qrForm.imageBase64 = "";
@@ -636,91 +653,105 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
       @clear-notice="notice = null"
     />
 
-    <!-- 新建账户 -->
+    <!-- 收款二维码（置顶，列表结构统一） -->
     <section class="card stack">
       <div class="card-header">
-        <h2 class="card-title">新建账户</h2>
-        <span class="muted small">收款与付款通用账户，支持按需启用余额管理与充值成本记录</span>
-      </div>
-      <form class="stack" @submit.prevent="handleCreateAccount">
-        <div class="form-grid">
-          <label class="field">
-            <span>账户名称 *</span>
-            <input
-              v-model="accountForm.name"
-              placeholder="例如：Maya 钱包 / Apple 土耳其 / 微信"
-              required
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-          <label class="field">
-            <span>账户类型</span>
-            <select v-model="accountForm.accountKind" :disabled="props.maintenanceMode">
-              <option value="wallet">电子钱包 / 平台余额</option>
-              <option value="bank_card">银行卡</option>
-              <option value="gift_card">礼品卡账户</option>
-              <option value="other">其他账户</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>账户币种</span>
-            <select v-model="accountForm.currencyCode" :disabled="props.maintenanceMode">
-              <option v-for="c in activeCurrencies" :key="c.code" :value="c.code">
-                {{ c.symbol }} {{ c.name }} ({{ c.code }})
-              </option>
-            </select>
-          </label>
-          <label class="checkbox-row">
-            <input
-              v-model="accountForm.balanceEnabled"
-              type="checkbox"
-              :disabled="props.maintenanceMode"
-            />
-            <span>启用余额追踪与充值管理</span>
-          </label>
-
-          <template v-if="accountForm.balanceEnabled">
-            <label class="field">
-              <span>期初余额（{{ accountForm.currencyCode }}）</span>
-              <input
-                v-model="accountForm.initialBalanceInput"
-                placeholder="0 或 500"
-                :disabled="props.maintenanceMode"
-              />
-            </label>
-            <label class="field">
-              <span>安全警戒余额（选填，{{ accountForm.currencyCode }}）</span>
-              <input
-                v-model="accountForm.safetyMarginInput"
-                placeholder="0 或 50"
-                :disabled="props.maintenanceMode"
-              />
-            </label>
-          </template>
-
-          <label class="field full-span">
-            <span>备注（选填）</span>
-            <input
-              v-model="accountForm.notes"
-              placeholder="例如：用于土耳其区或菲律宾区订阅扣款 / 合租收款"
-              :disabled="props.maintenanceMode"
-            />
-          </label>
+        <div class="row-gap" style="flex-wrap: wrap">
+          <h2 class="card-title">收款二维码（{{ qrAssets.length }}）</h2>
+          <span class="muted small">供 Telegram 群收款通知附带</span>
         </div>
-
         <div class="row-gap">
-          <button type="submit" class="button" :disabled="saving || props.maintenanceMode">
-            创建账户
+          <button
+            type="button"
+            class="button button-small"
+            :disabled="saving || props.maintenanceMode"
+            @click="openUploadQrModal"
+          >
+            + 上传二维码
+          </button>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            @click="showQrSection = !showQrSection"
+          >
+            {{ showQrSection ? "收起" : "展开" }}
           </button>
         </div>
-      </form>
+      </div>
+
+      <template v-if="showQrSection">
+        <p v-if="!qrAssets.length" class="notice">
+          暂未上传收款二维码，请点击右上角「+ 上传二维码」添加。
+        </p>
+        <div v-else class="stack">
+          <div v-for="qr in qrAssets" :key="qr.id" class="list-item">
+            <div class="row-gap" style="min-width: 0; flex: 1; gap: 0.7rem">
+              <img
+                :src="`/api/v1/qr-assets/${qr.id}/image`"
+                :alt="qr.label"
+                style="
+                  width: 44px;
+                  height: 44px;
+                  object-fit: contain;
+                  border-radius: 0.35rem;
+                  border: 1px solid var(--border);
+                  background: var(--bg);
+                  flex-shrink: 0;
+                "
+              />
+              <div style="min-width: 0; flex: 1">
+                <div class="row-gap" style="flex-wrap: wrap">
+                  <strong>{{ qr.label }}</strong>
+                  <span class="badge badge-muted">
+                    {{ qr.contentType.replace("image/", "").toUpperCase() }}
+                  </span>
+                </div>
+                <div class="small muted">
+                  {{ Math.ceil(qr.byteSize / 1024) }} KB · 上传于 {{ qr.createdAt.slice(0, 10) }}
+                </div>
+              </div>
+            </div>
+
+            <div class="actions-row">
+              <a
+                class="button button-ghost button-small"
+                :href="`/api/v1/qr-assets/${qr.id}/image`"
+                target="_blank"
+                rel="noopener"
+                style="text-decoration: none"
+              >
+                查看原图
+              </a>
+              <button
+                type="button"
+                class="button button-danger button-small"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleDeleteQr(qr)"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
     </section>
 
     <!-- 支付账户与余额列表 -->
     <section class="card stack">
       <div class="card-header">
-        <h2 class="card-title">支付账户与余额（{{ visibleAccounts.length }}）</h2>
-        <div class="row-gap">
+        <div class="row-gap" style="flex-wrap: wrap">
+          <h2 class="card-title">支付账户与余额（{{ visibleAccounts.length }}）</h2>
+          <span class="muted small">收款与付款通用账户</span>
+        </div>
+        <div class="row-gap" style="flex-wrap: wrap">
+          <button
+            type="button"
+            class="button button-small"
+            :disabled="saving || props.maintenanceMode"
+            @click="openCreateAccountModal"
+          >
+            + 新建账户
+          </button>
           <label class="row-gap small muted">
             <input v-model="showInactive" type="checkbox" style="width: auto" />
             <span>显示已停用</span>
@@ -737,7 +768,7 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
       </div>
 
       <p v-if="!visibleAccounts.length" class="notice">
-        {{ showInactive ? "暂无账户，请先在上方创建账户。" : "暂无启用中的账户。" }}
+        {{ showInactive ? "暂无账户，请点击右上角「+ 新建账户」创建。" : "暂无启用中的账户。" }}
       </p>
 
       <div v-else class="stack">
@@ -900,21 +931,125 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
       </div>
     </section>
 
-    <!-- 收款二维码（默认折叠，供 Telegram 群消息附带） -->
-    <section class="card stack">
-      <div class="card-header">
-        <h2 class="card-title">收款二维码（供 Telegram 群消息附带，{{ qrAssets.length }}）</h2>
-        <button
-          type="button"
-          class="button button-ghost button-small"
-          @click="showQrSection = !showQrSection"
-        >
-          {{ showQrSection ? "收起" : "展开管理" }}
-        </button>
-      </div>
+    <!-- 弹窗 0：新建账户 -->
+    <div
+      v-if="showCreateAccountModal"
+      class="modal-backdrop"
+      @click.self="showCreateAccountModal = false"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>新建账户</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="showCreateAccountModal = false"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleCreateAccount">
+          <div class="form-grid">
+            <label class="field">
+              <span>账户名称 *</span>
+              <input
+                v-model="accountForm.name"
+                placeholder="例如：Maya 钱包 / Apple 土耳其 / 微信"
+                required
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+            <label class="field">
+              <span>账户类型</span>
+              <select v-model="accountForm.accountKind" :disabled="props.maintenanceMode">
+                <option value="wallet">电子钱包 / 平台余额</option>
+                <option value="bank_card">银行卡</option>
+                <option value="gift_card">礼品卡账户</option>
+                <option value="other">其他账户</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>账户币种</span>
+              <select v-model="accountForm.currencyCode" :disabled="props.maintenanceMode">
+                <option v-for="c in activeCurrencies" :key="c.code" :value="c.code">
+                  {{ c.symbol }} {{ c.code }} · {{ c.name }}
+                </option>
+              </select>
+            </label>
+            <label class="checkbox-row">
+              <input
+                v-model="accountForm.balanceEnabled"
+                type="checkbox"
+                :disabled="props.maintenanceMode"
+              />
+              <span>启用余额追踪与充值管理</span>
+            </label>
 
-      <template v-if="showQrSection">
-        <form class="form-grid" @submit.prevent="handleUploadQr">
+            <template v-if="accountForm.balanceEnabled">
+              <label class="field">
+                <span>期初余额（{{ accountForm.currencyCode }}）</span>
+                <input
+                  v-model="accountForm.initialBalanceInput"
+                  placeholder="0 或 500"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>安全警戒余额（选填，{{ accountForm.currencyCode }}）</span>
+                <input
+                  v-model="accountForm.safetyMarginInput"
+                  placeholder="0 或 50"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+            </template>
+
+            <label class="field full-span">
+              <span>备注（选填）</span>
+              <input
+                v-model="accountForm.notes"
+                placeholder="例如：用于土耳其区或菲律宾区订阅扣款 / 合租收款"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+          </div>
+
+          <div class="row-gap">
+            <button type="submit" class="button" :disabled="saving || props.maintenanceMode">
+              创建账户
+            </button>
+            <button
+              type="button"
+              class="button button-ghost"
+              @click="showCreateAccountModal = false"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 0B：上传收款二维码 -->
+    <div
+      v-if="showUploadQrModal"
+      class="modal-backdrop"
+      @click.self="showUploadQrModal = false"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>上传收款二维码</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="showUploadQrModal = false"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleUploadQr">
           <label class="field">
             <span>二维码名称 *</span>
             <input
@@ -934,49 +1069,22 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
               @change="handleQrFileChange"
             />
           </label>
-          <div class="full-span row-gap">
-            <button type="submit" class="button button-small" :disabled="saving || props.maintenanceMode">
+          <div v-if="qrForm.fileName" class="small muted">已选择：{{ qrForm.fileName }}</div>
+          <div class="row-gap">
+            <button type="submit" class="button" :disabled="saving || props.maintenanceMode">
               上传二维码
             </button>
-            <span v-if="qrForm.fileName" class="small muted">已选择：{{ qrForm.fileName }}</span>
+            <button
+              type="button"
+              class="button button-ghost"
+              @click="showUploadQrModal = false"
+            >
+              取消
+            </button>
           </div>
         </form>
-
-        <p v-if="!qrAssets.length" class="notice">暂未上传收款二维码。</p>
-        <div v-else class="list-grid">
-          <div v-for="qr in qrAssets" :key="qr.id" class="car-card">
-            <div class="card-header">
-              <strong>{{ qr.label }}</strong>
-              <span class="small muted">{{ Math.ceil(qr.byteSize / 1024) }} KB</span>
-            </div>
-            <img
-              :src="`/api/v1/qr-assets/${qr.id}/image`"
-              :alt="qr.label"
-              style="width: 100%; max-height: 180px; object-fit: contain; border-radius: 0.4rem; background: var(--bg)"
-            />
-            <div class="actions-row">
-              <a
-                class="button button-ghost button-small"
-                :href="`/api/v1/qr-assets/${qr.id}/image`"
-                target="_blank"
-                rel="noopener"
-                style="text-decoration: none"
-              >
-                查看原图
-              </a>
-              <button
-                type="button"
-                class="button button-danger button-small"
-                :disabled="saving || props.maintenanceMode"
-                @click="handleDeleteQr(qr)"
-              >
-                删除
-              </button>
-            </div>
-          </div>
-        </div>
-      </template>
-    </section>
+      </div>
+    </div>
 
     <!-- 弹窗 1：充值 -->
     <div
