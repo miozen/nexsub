@@ -757,6 +757,7 @@ export async function submitPaymentClaim(params: {
   memberId?: string | null;
   actorTgUserId?: string | null;
   source?: "member_self_report" | "web_manual";
+  forceReviewMode?: boolean;
   commandKey: string;
   requestId: string;
 }): Promise<
@@ -810,8 +811,8 @@ export async function submitPaymentClaim(params: {
   }
 
   // Determine trust vs review mode from car override or system default
-  let trustMode: "trust" | "review" = "trust";
-  if (bill.car_id) {
+  let trustMode: "trust" | "review" = params.forceReviewMode ? "review" : "trust";
+  if (!params.forceReviewMode && bill.car_id) {
     const row = await params.db
       .prepare(
         `SELECT COALESCE(c.trust_mode_override, p.default_trust_mode) AS effective_mode
@@ -1107,6 +1108,8 @@ export async function reviewPaymentClaim(params: {
     .first<{
       id: string;
       bill_id: string;
+      member_id: string | null;
+      actor_tg_user_id: string | null;
       claimed_amount_minor: number;
       currency_code: string;
       status: "pending" | "accepted" | "rejected";
@@ -1221,6 +1224,20 @@ export async function reviewPaymentClaim(params: {
   const settlementId = `stl_${crypto.randomUUID().slice(0, 8)}`;
   const resultJson = JSON.stringify({ settlementId });
   const ledgerStmts: D1PreparedStatement[] = [];
+  if (claim.member_id && claim.actor_tg_user_id) {
+    // Atomically bind first-time unbound TG claimer to the member on admin acceptance
+    ledgerStmts.push(
+      params.db
+        .prepare(
+          `UPDATE tg_identities
+           SET member_id = ?, updated_at = ?
+           WHERE tg_user_id = ?
+             AND member_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM tg_identities WHERE member_id = ?)`,
+        )
+        .bind(claim.member_id, nowIso, claim.actor_tg_user_id, claim.member_id),
+    );
+  }
   if (account && account.balance_enabled === 1 && resolvedAccountMinor !== null) {
     ledgerStmts.push(
       params.db

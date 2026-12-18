@@ -338,17 +338,23 @@ async function dispatchSingleOutboxRow(params: {
     const claimId = typeof payload.claimId === "string" ? payload.claimId : row.target_id;
     const claim = await db
       .prepare(
-        `SELECT pc.id, pc.bill_id, pc.claimed_amount_minor, pc.currency_code, pc.status,
-                b.title_snapshot, b.subject_name_snapshot, b.batch_id, COALESCE(rc.minor_units, 2) AS minor_units
+        `SELECT pc.id, pc.bill_id, pc.member_id, pc.actor_tg_user_id, pc.claimed_amount_minor,
+                pc.currency_code, pc.status, b.title_snapshot, b.subject_name_snapshot,
+                b.batch_id, COALESCE(rc.minor_units, 2) AS minor_units,
+                ti.tg_display_name AS actor_display_name, ti.tg_username AS actor_username,
+                ti.member_id AS actor_bound_member_id
          FROM payment_claims pc
          INNER JOIN bills b ON b.id = pc.bill_id
          LEFT JOIN reference_currencies rc ON rc.code = pc.currency_code
+         LEFT JOIN tg_identities ti ON ti.tg_user_id = pc.actor_tg_user_id
          WHERE pc.id = ? LIMIT 1`,
       )
       .bind(claimId)
       .first<{
         id: string;
         bill_id: string;
+        member_id: string | null;
+        actor_tg_user_id: string | null;
         claimed_amount_minor: number;
         currency_code: string;
         status: string;
@@ -356,6 +362,9 @@ async function dispatchSingleOutboxRow(params: {
         subject_name_snapshot: string;
         batch_id: string | null;
         minor_units: number;
+        actor_display_name: string | null;
+        actor_username: string | null;
+        actor_bound_member_id: string | null;
       }>();
 
     if (!claim) {
@@ -382,38 +391,64 @@ async function dispatchSingleOutboxRow(params: {
       return { status: "skipped", detail: "未绑定管理员私聊，待审核申报保留在 Web 待办。" };
     }
 
-    const acceptToken = await issueCallbackToken({
-      db,
-      action: "claim_accept",
-      targetKind: "claim",
-      targetId: claim.id,
-      billBatchId: claim.batch_id,
-      runtimeEpoch: params.runtimeEpoch,
-    });
-    const rejectToken = await issueCallbackToken({
-      db,
-      action: "claim_reject",
-      targetKind: "claim",
-      targetId: claim.id,
-      billBatchId: claim.batch_id,
-      runtimeEpoch: params.runtimeEpoch,
-    });
+    const isFirstTimeBindClaim = Boolean(
+      claim.member_id && claim.actor_tg_user_id && !claim.actor_bound_member_id,
+    );
+
+    const [acceptToken, rejectToken] = await Promise.all([
+      issueCallbackToken({
+        db,
+        action: "claim_accept",
+        targetKind: "claim",
+        targetId: claim.id,
+        billBatchId: claim.batch_id,
+        runtimeEpoch: params.runtimeEpoch,
+      }),
+      issueCallbackToken({
+        db,
+        action: "claim_reject",
+        targetKind: "claim",
+        targetId: claim.id,
+        billBatchId: claim.batch_id,
+        runtimeEpoch: params.runtimeEpoch,
+      }),
+    ]);
 
     const markup: InlineKeyboardMarkup = {
       inline_keyboard: [
         [
-          { text: "✅ 确认收款", callback_data: acceptToken },
+          {
+            text: isFirstTimeBindClaim ? "✅ 绑定身份并确认收款" : "✅ 确认收款",
+            callback_data: acceptToken,
+          },
           { text: "❌ 驳回申报", callback_data: rejectToken },
         ],
       ],
     };
 
-    const text = [
-      "🔔 <b>付款待审核通知</b>",
+    const actorLabel = claim.actor_tg_user_id
+      ? [
+          claim.actor_display_name || "未命名用户",
+          claim.actor_username ? `@${claim.actor_username}` : null,
+          `ID: ${claim.actor_tg_user_id}`,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : null;
+
+    const textLines = [
+      isFirstTimeBindClaim
+        ? "🔔 <b>付款待审核通知（首次认领并绑定身份）</b>"
+        : "🔔 <b>付款待审核通知</b>",
       `成员：<b>${escapeTgHtml(claim.subject_name_snapshot)}</b>`,
       `账单：${escapeTgHtml(claim.title_snapshot)}`,
       `申报金额：<b>${escapeTgHtml(formatMinorAmount(claim.claimed_amount_minor, claim.currency_code, claim.minor_units))}</b>`,
-    ].join("\n");
+    ];
+    if (isFirstTimeBindClaim && actorLabel) {
+      textLines.push(`点击人：${escapeTgHtml(actorLabel)}`);
+      textLines.push("确认收款后将自动把该 Telegram 身份绑定到上述成员。");
+    }
+    const text = textLines.join("\n");
 
     const dmRes = await client.sendMessage({
       chatId: adminChatId,

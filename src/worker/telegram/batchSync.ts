@@ -85,22 +85,43 @@ export async function syncBillBatchToTelegram(params: {
   forceTemplateRefresh?: boolean;
   skipQrResendOnNew?: boolean;
 }): Promise<SyncBatchTelegramResult> {
-  const batch = await params.db
-    .prepare(
-      `SELECT bb.id AS batch_id, bb.car_id, c.title AS car_title, bb.start_date,
-              bb.due_date, bb.currency_code, COALESCE(rc.minor_units, 2) AS minor_units,
-              bb.status AS batch_status, bb.version AS batch_version
-       FROM bill_batches bb
-       INNER JOIN cars c ON c.id = bb.car_id
-       LEFT JOIN reference_currencies rc ON rc.code = bb.currency_code
-       WHERE bb.id = ?
-       LIMIT 1`,
-    )
-    .bind(params.batchId)
-    .first<BatchContextRow>();
+  // Parallelize batch metadata, bills, template & global TG config (cuts ~5 sequential D1 RTTs)
+  const [batch, billRows, globalTemplate, tgConfig] = await Promise.all([
+    params.db
+      .prepare(
+        `SELECT bb.id AS batch_id, bb.car_id, c.title AS car_title, bb.start_date,
+                bb.due_date, bb.currency_code, COALESCE(rc.minor_units, 2) AS minor_units,
+                bb.status AS batch_status, bb.version AS batch_version
+         FROM bill_batches bb
+         INNER JOIN cars c ON c.id = bb.car_id
+         LEFT JOIN reference_currencies rc ON rc.code = bb.currency_code
+         WHERE bb.id = ?
+         LIMIT 1`,
+      )
+      .bind(params.batchId)
+      .first<BatchContextRow>(),
+    params.db
+      .prepare(
+        `SELECT b.id AS bill_id, b.subject_id, mship.member_id, b.subject_name_snapshot AS member_display_name,
+                b.service_start_date, b.service_end_date, b.final_amount_minor,
+                b.net_settled_minor, b.remaining_minor, b.status, b.version,
+                EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
+         FROM bills b
+         LEFT JOIN memberships mship ON b.subject_type = 'membership' AND mship.id = b.subject_id
+         WHERE b.batch_id = ?
+         ORDER BY b.subject_name_snapshot ASC, b.created_at ASC`,
+      )
+      .bind(params.batchId)
+      .all<BatchBillJoinRow>(),
+    readMessageTemplate(params.db),
+    readTelegramConfig(params.db, {}),
+  ]);
 
   if (!batch) {
     return { status: "permanent", detail: "合租账单批次不存在。" };
+  }
+  if (billRows.results.length === 0) {
+    return { status: "skipped", detail: "批次内无账单明细。" };
   }
 
   const carConfig = await readCarNotificationConfig(params.db, batch.car_id);
@@ -108,47 +129,37 @@ export async function syncBillBatchToTelegram(params: {
     return { status: "skipped", detail: "该车未绑定群通知目标或已关闭群通知。" };
   }
 
-  const target = await params.db
-    .prepare(
-      `SELECT id, chat_id, topic_id, bot_can_send, bot_can_pin, is_active
-       FROM telegram_targets WHERE id = ? LIMIT 1`,
-    )
-    .bind(carConfig.targetId)
-    .first<TargetDbRow>();
+  const primaryQrId = carConfig.qrAssetIds[0] ?? null;
+  const [target, existingBinding, qrRow] = await Promise.all([
+    params.db
+      .prepare(
+        `SELECT id, chat_id, topic_id, bot_can_send, bot_can_pin, is_active
+         FROM telegram_targets WHERE id = ? LIMIT 1`,
+      )
+      .bind(carConfig.targetId)
+      .first<TargetDbRow>(),
+    params.db
+      .prepare(
+        `SELECT * FROM telegram_message_bindings
+         WHERE bill_batch_id = ? AND target_id = ?
+         LIMIT 1`,
+      )
+      .bind(batch.batch_id, carConfig.targetId)
+      .first<MessageBindingRow>(),
+    primaryQrId
+      ? params.db
+          .prepare(
+            `SELECT id, content_type, telegram_file_id
+             FROM qr_assets WHERE id = ? AND is_active = 1 LIMIT 1`,
+          )
+          .bind(primaryQrId)
+          .first<{ id: string; content_type: string; telegram_file_id: string | null }>()
+      : Promise.resolve(null),
+  ]);
 
   if (!target || target.is_active !== 1 || target.bot_can_send !== 1) {
     return { status: "skipped", detail: "目标群/Topic 未激活或 Bot 无发送权限。" };
   }
-
-  const billRows = await params.db
-    .prepare(
-      `SELECT b.id AS bill_id, b.subject_id, mship.member_id, b.subject_name_snapshot AS member_display_name,
-              b.service_start_date, b.service_end_date, b.final_amount_minor,
-              b.net_settled_minor, b.remaining_minor, b.status, b.version,
-              EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
-       FROM bills b
-       LEFT JOIN memberships mship ON b.subject_type = 'membership' AND mship.id = b.subject_id
-       WHERE b.batch_id = ?
-       ORDER BY b.subject_name_snapshot ASC, b.created_at ASC`,
-    )
-    .bind(batch.batch_id)
-    .all<BatchBillJoinRow>();
-
-  if (billRows.results.length === 0) {
-    return { status: "skipped", detail: "批次内无账单明细。" };
-  }
-
-  const existingBinding = await params.db
-    .prepare(
-      `SELECT * FROM telegram_message_bindings
-       WHERE bill_batch_id = ? AND target_id = ?
-       LIMIT 1`,
-    )
-    .bind(batch.batch_id, target.id)
-    .first<MessageBindingRow>();
-
-  const globalTemplate = await readMessageTemplate(params.db);
-  const tgConfig = await readTelegramConfig(params.db, {});
 
   let theme: MessageTheme = carConfig.themeOverride ?? globalTemplate.defaultTheme;
   let templateSnapshot = {
@@ -195,18 +206,6 @@ export async function syncBillBatchToTelegram(params: {
     };
   });
 
-  // Check active QR asset (first selected QR asset — browser merges multi-QR into one image beforehand per D139/D272)
-  const primaryQrId = carConfig.qrAssetIds[0] ?? null;
-  const qrRow = primaryQrId
-    ? await params.db
-        .prepare(
-          `SELECT id, content_type, telegram_file_id
-           FROM qr_assets WHERE id = ? AND is_active = 1 LIMIT 1`,
-        )
-        .bind(primaryQrId)
-        .first<{ id: string; content_type: string; telegram_file_id: string | null }>()
-    : null;
-
   const rendered = renderGroupBatchMessage({
     carTitle: batch.car_title,
     startDate: batch.start_date,
@@ -220,30 +219,32 @@ export async function syncBillBatchToTelegram(params: {
     hasQr: Boolean(qrRow),
   });
 
-  // Build compact inline keyboard (1..64 byte opaque tokens only per D69/D263)
-  const keyboardRows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  // Build compact inline keyboard in parallel (1..64 byte opaque tokens only per D69/D263)
+  let keyboardRows: InlineKeyboardMarkup["inline_keyboard"] = [];
   if (!rendered.buttonsRemoved) {
-    for (const b of billRows.results) {
-      if (b.status !== "pending" || b.remaining_minor <= 0 || b.has_pending_claim === 1) {
-        continue;
-      }
-      const token = await issueCallbackToken({
-        db: params.db,
-        action: "pay_bill",
-        targetKind: "bill",
-        targetId: b.bill_id,
-        billBatchId: batch.batch_id,
-        memberId: b.member_id,
-        expectedVersion: b.version,
-        runtimeEpoch: params.runtimeEpoch,
-      });
-      keyboardRows.push([
-        {
-          text: `✅ 我已付款 · ${b.member_display_name.slice(0, 18)}`,
-          callback_data: token,
-        },
-      ]);
-    }
+    const actionableBills = billRows.results.filter(
+      (b) => b.status === "pending" && b.remaining_minor > 0 && b.has_pending_claim !== 1,
+    );
+    const tokens = await Promise.all(
+      actionableBills.map((b) =>
+        issueCallbackToken({
+          db: params.db,
+          action: "pay_bill",
+          targetKind: "bill",
+          targetId: b.bill_id,
+          billBatchId: batch.batch_id,
+          memberId: b.member_id,
+          expectedVersion: b.version,
+          runtimeEpoch: params.runtimeEpoch,
+        }),
+      ),
+    );
+    keyboardRows = actionableBills.map((b, idx) => [
+      {
+        text: `✅ 我已付款 · ${b.member_display_name.slice(0, 18)}`,
+        callback_data: tokens[idx]!,
+      },
+    ]);
   }
   const replyMarkup: InlineKeyboardMarkup = { inline_keyboard: keyboardRows };
 
@@ -719,16 +720,24 @@ export async function sendCarNotificationTestToAdmin(params: {
   const fullPreviewText = `${banner}\n\n${rendered.text}`;
   const nowIso = new Date().toISOString();
 
+  const testPingMarkup: InlineKeyboardMarkup = {
+    inline_keyboard: [
+      [{ text: "⚡ 测试回调响应（不写入账单）", callback_data: "ping_test" }],
+    ],
+  };
+
   const sendPhotoToAdmin = async (
     qrId: string,
     caption?: string,
     replyToMessageId?: string,
+    replyMarkup?: InlineKeyboardMarkup,
   ): Promise<{ ok: true; messageId: string } | { ok: false; description: string }> => {
     if (qrRow?.telegram_file_id) {
       const byFileId = await params.client.sendPhotoByFileId({
         chatId: params.adminPrivateChatId,
         fileId: qrRow.telegram_file_id,
         caption,
+        replyMarkup,
         replyToMessageId,
       });
       if (byFileId.ok) {
@@ -754,6 +763,7 @@ export async function sendCarNotificationTestToAdmin(params: {
       contentType: binary.contentType,
       filename: `qr.${ext}`,
       caption,
+      replyMarkup,
       replyToMessageId,
     });
     if (!byBytes.ok) {
@@ -770,7 +780,7 @@ export async function sendCarNotificationTestToAdmin(params: {
   };
 
   if (qrRow && fullPreviewText.length <= 1000) {
-    const res = await sendPhotoToAdmin(qrRow.id, fullPreviewText);
+    const res = await sendPhotoToAdmin(qrRow.id, fullPreviewText, undefined, testPingMarkup);
     if (!res.ok) {
       return { ok: false, code: "TELEGRAM_API_ERROR", message: res.description };
     }
@@ -780,6 +790,7 @@ export async function sendCarNotificationTestToAdmin(params: {
   const sentText = await params.client.sendMessage({
     chatId: params.adminPrivateChatId,
     text: fullPreviewText,
+    replyMarkup: testPingMarkup,
   });
   if (!sentText.ok) {
     return { ok: false, code: "TELEGRAM_API_ERROR", message: sentText.description };

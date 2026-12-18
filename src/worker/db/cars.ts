@@ -705,9 +705,12 @@ export async function deleteCar(params: {
     return { ok: false, code: "CONFLICT", message: "合租车版本冲突，请刷新重试。" };
   }
 
-  const [mshipCount, batchCount, billCount] = await Promise.all([
+  const [activeMshipCount, batchCount, billCount] = await Promise.all([
     params.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM memberships WHERE car_id = ?`)
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM memberships
+         WHERE car_id = ? AND status IN ('active', 'leaving_planned')`,
+      )
       .bind(params.id)
       .first<{ cnt: number }>(),
     params.db
@@ -720,11 +723,11 @@ export async function deleteCar(params: {
       .first<{ cnt: number }>(),
   ]);
 
-  if ((mshipCount?.cnt ?? 0) > 0) {
+  if ((activeMshipCount?.cnt ?? 0) > 0) {
     return {
       ok: false,
       code: "UNPROCESSABLE_ENTITY",
-      message: "该合租车已有成员上下车记录，不可直接删除。",
+      message: "该合租车仍有在车成员，请先办理下车后再删除。",
     };
   }
   if ((batchCount?.cnt ?? 0) > 0 || (billCount?.cnt ?? 0) > 0) {
@@ -745,6 +748,16 @@ export async function deleteCar(params: {
            SELECT ?, CASE WHEN (SELECT version FROM cars WHERE id = ?) = ? THEN 1 ELSE 0 END`,
         )
         .bind(guardId, params.id, params.expectedVersion),
+      params.db
+        .prepare(
+          `DELETE FROM cycle_schedules
+           WHERE subject_type = 'membership'
+             AND subject_id IN (SELECT id FROM memberships WHERE car_id = ?)`,
+        )
+        .bind(params.id),
+      params.db
+        .prepare(`DELETE FROM memberships WHERE car_id = ? AND status = 'ended'`)
+        .bind(params.id),
       params.db
         .prepare(`DELETE FROM car_notification_configs WHERE car_id = ?`)
         .bind(params.id),
