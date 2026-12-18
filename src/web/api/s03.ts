@@ -208,7 +208,13 @@ export function reviewClaimApi(
 
 export function reconcileSettlementApi(
   settlementId: string,
-  payload: { accountId: string; accountMinor?: number | null; commandKey: string },
+  payload: {
+    accountId: string;
+    accountMinor?: number | null;
+    baseCostMinor?: number | null;
+    baseCostCurrencyCode?: string | null;
+    commandKey: string;
+  },
 ): Promise<{ ok: boolean }> {
   return requestJson(
     `/api/v1/payments/${encodeURIComponent(settlementId)}/reconcile`,

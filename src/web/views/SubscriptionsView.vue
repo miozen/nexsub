@@ -418,7 +418,7 @@ async function handleSaveEdit(): Promise<void> {
 async function handleDelete(sub: SubscriptionItem): Promise<void> {
   if (
     !window.confirm(
-      `确定彻底删除订阅「${sub.name}」吗？\n删除后不可恢复；若已有历史账单或合租车请改用「归档」。`,
+      `确定彻底删除订阅「${sub.name}」吗？\n删除后不可恢复；若仍有未作废账单或关联合租车，请先在「账单」页作废对应账单或改用「归档」。`,
     )
   ) {
     return;

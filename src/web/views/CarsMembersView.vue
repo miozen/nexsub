@@ -1110,7 +1110,7 @@ async function handleUnarchiveJoined(sub: SubscriptionItem): Promise<void> {
 }
 
 async function handleDeleteJoined(sub: SubscriptionItem): Promise<void> {
-  if (!window.confirm(`确定彻底删除「${sub.name}」吗？\n删除后不可恢复；已有历史账单请改用「归档」。`)) {
+  if (!window.confirm(`确定彻底删除「${sub.name}」吗？\n删除后不可恢复；若仍有未作废账单，请先在「账单」页作废后再删，或改用「归档」。`)) {
     return;
   }
   saving.value = true;

@@ -1240,17 +1240,21 @@ export async function deleteSubscription(params: {
     return { ok: false, code: "CONFLICT", message: "订阅版本冲突，请刷新重试。" };
   }
 
-  const [carRow, billCountRow] = await Promise.all([
+  const [carRow, billSummaryRow] = await Promise.all([
     params.db
       .prepare(`SELECT id FROM cars WHERE subscription_id = ? LIMIT 1`)
       .bind(params.id)
       .first<{ id: string }>(),
     params.db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM bills WHERE subject_type = 'subscription' AND subject_id = ?`,
+        `SELECT
+           COUNT(CASE WHEN status <> 'voided' OR net_settled_minor <> 0 THEN 1 END) AS blocking_cnt,
+           COUNT(CASE WHEN EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = bills.id AND pc.status = 'pending') THEN 1 END) AS pending_claim_cnt
+         FROM bills
+         WHERE subject_type = 'subscription' AND subject_id = ?`,
       )
       .bind(params.id)
-      .first<{ cnt: number }>(),
+      .first<{ blocking_cnt: number; pending_claim_cnt: number }>(),
   ]);
 
   if (carRow) {
@@ -1260,12 +1264,13 @@ export async function deleteSubscription(params: {
       message: "该订阅已关联合租车，无法直接删除；请先处理合租车，或改用「归档」。",
     };
   }
-  const billCount = billCountRow?.cnt ?? 0;
-  if (billCount > 0) {
+  const blockingCount = billSummaryRow?.blocking_cnt ?? 0;
+  const pendingClaimCount = billSummaryRow?.pending_claim_cnt ?? 0;
+  if (blockingCount > 0 || pendingClaimCount > 0) {
     return {
       ok: false,
       code: "UNPROCESSABLE_ENTITY",
-      message: `该订阅已有 ${billCount} 笔历史账单，为保护账务记录不可直接删除，请改用「归档」。`,
+      message: `该订阅仍有 ${blockingCount} 笔未作废或已结算的历史账单，不可直接删除；请先在「账单」页作废对应账单（已产生收付款需先冲销退款），或改用「归档」。`,
     };
   }
 
@@ -1276,9 +1281,16 @@ export async function deleteSubscription(params: {
       params.db
         .prepare(
           `INSERT INTO _d1_guards (id, must_be_one)
-           SELECT ?, CASE WHEN (SELECT version FROM subscriptions WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+           SELECT ?, CASE
+             WHEN (SELECT version FROM subscriptions WHERE id = ?) = ?
+              AND (
+                SELECT COUNT(*) FROM bills
+                WHERE subject_type = 'subscription' AND subject_id = ?
+                  AND (status <> 'voided' OR net_settled_minor <> 0)
+              ) = 0
+             THEN 1 ELSE 0 END`,
         )
-        .bind(guardId, params.id, params.expectedVersion),
+        .bind(guardId, params.id, params.expectedVersion, params.id),
       params.db
         .prepare(
           `DELETE FROM cycle_revisions

@@ -498,6 +498,38 @@ describe("S02 Subscriptions, Billing Modes, Cycles, Pause/Resume, and Overdue (A
       client.env,
     );
     expect(safeBasicPatch.status).toBe(200);
+
+    // Void the pending bill, then deleting the miscreated subscription succeeds while voided bill snapshot remains preserved (D281)
+    const sub2Bills = await listBills(testEnv.DB, { subjectId: sub2Id });
+    expect(sub2Bills).toHaveLength(1);
+    const voidResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/bills/${sub2Bills[0]!.id}/void`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          reason: "误建订阅先作废",
+          expectedBillVersion: sub2Bills[0]!.version,
+          commandKey: "cmd_void_sub2_for_delete",
+        }),
+      }),
+      client.env,
+    );
+    expect(voidResp.status).toBe(200);
+
+    const deleteAfterVoid = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/subscriptions/${sub2Id}`, {
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }),
+      client.env,
+    );
+    expect(deleteAfterVoid.status).toBe(200);
+
+    const preservedBills = await listBills(testEnv.DB, { subjectId: sub2Id });
+    expect(preservedBills).toHaveLength(1);
+    expect(preservedBills[0]?.status).toBe("voided");
+    expect(preservedBills[0]?.titleSnapshot).toContain("Spotify PH");
   });
 
   it("advances past bill dates when advancePastPeriods is true and recomputes cleanly when cycle changes 2m -> 1m", async () => {
