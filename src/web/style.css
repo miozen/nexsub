@@ -94,11 +94,15 @@ body {
 }
 
 .topbar {
+  position: sticky;
+  top: 0;
+  z-index: 600;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
 }
 
 .brand {

@@ -648,4 +648,121 @@ describe("S02 Cars, Concurrent Seats, Join/Leave, Batches, and Global Members (A
     expect(mships[0]?.schedule?.cycleInterval).toBe(1);
     expect(mships[0]?.schedule?.nextStartDate).toBe("2027-03-07");
   });
+
+  it("aligns all car members to car defaultAnchorDate independent of subscription anchorDate", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    // Subscription renews on the 7th (2026-12-07)
+    const subResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "iCloud+ 2TB",
+          businessType: "personal",
+          billingMode: "recurring",
+          amountMinor: 6800,
+          currencyCode: "CNY",
+          anchorDate: "2026-12-07",
+          cycleUnit: "month",
+          cycleInterval: 1,
+        }),
+      }),
+      client.env,
+    );
+    const subId = ((await subResp.json()) as ApiSuccess<{ subscriptionId: string }>).data
+      .subscriptionId;
+
+    // Car collects from co-riders on a completely independent date: future 2027-02-01 monthly
+    const carResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/cars", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          subscriptionId: subId,
+          title: "iCloud 统一收款车",
+          totalCapacity: 6,
+          reservedOwnerSeats: 1,
+          reservedPendingSeats: 0,
+          disabledSeats: 0,
+          defaultAmountMinor: 1500,
+          currencyCode: "CNY",
+          defaultCycleUnit: "month",
+          defaultCycleInterval: 1,
+          defaultAnchorDate: "2027-02-01",
+        }),
+      }),
+      client.env,
+    );
+    expect(carResp.status).toBe(201);
+    const carId = ((await carResp.json()) as ApiSuccess<{ carId: string }>).data.carId;
+
+    const mkMember = async (name: string) => {
+      const r = await app.fetch(
+        new Request("https://nexsub.local/api/v1/members", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ displayName: name, note: "" }),
+        }),
+        client.env,
+      );
+      return ((await r.json()) as ApiSuccess<MemberItem>).data.id;
+    };
+    const m1 = await mkMember("Rider One");
+    const m2 = await mkMember("Rider Two");
+
+    // Rider 1 joins 2027-01-10 (next_cycle), Rider 2 joins 2027-01-15 (custom first bill)
+    const join1 = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          memberId: m1,
+          startDate: "2027-01-10",
+          joinChargeMode: "next_cycle",
+          expectedCarVersion: 1,
+        }),
+      }),
+      client.env,
+    );
+    expect(join1.status).toBe(201);
+
+    const join2 = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          memberId: m2,
+          startDate: "2027-01-15",
+          joinChargeMode: "custom",
+          joinCustomAmountMinor: 800,
+          expectedCarVersion: 2,
+        }),
+      }),
+      client.env,
+    );
+    expect(join2.status).toBe(201);
+
+    const mshipResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/memberships?carId=${carId}`, {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const mships = (
+      (await mshipResp.json()) as ApiSuccess<
+        Array<{ schedule: { nextStartDate: string | null } | null }>
+      >
+    ).data;
+    expect(mships).toHaveLength(2);
+    expect(mships[0]?.schedule?.nextStartDate).toBe("2027-02-01");
+    expect(mships[1]?.schedule?.nextStartDate).toBe("2027-02-01");
+  });
 });

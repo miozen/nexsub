@@ -1,5 +1,6 @@
 import {
   computeCyclePeriod,
+  computeInitialScheduleIndex,
   computeOccurrenceStart,
   getLocalDateInTimezone,
   isValidIsoDate,
@@ -41,6 +42,7 @@ interface CarRow {
   currency_code: string;
   default_cycle_unit: CycleUnit;
   default_cycle_interval: number;
+  default_anchor_date: string | null;
   trust_mode_override: TrustModePreference | null;
   lead_days_override: number | null;
   due_offset_days_override: number | null;
@@ -95,6 +97,7 @@ interface MembershipRow {
 
 export async function listCars(db: D1Database): Promise<CarItem[]> {
   const prefs = await readPreferences(db);
+  const localToday = getLocalDateInTimezone(prefs.timezone);
   const rows = await db
     .prepare(
       `SELECT c.*,
@@ -152,6 +155,16 @@ export async function listCars(db: D1Database): Promise<CarItem[]> {
       currencyCode: r.currency_code,
       defaultCycleUnit: r.default_cycle_unit ?? "month",
       defaultCycleInterval: Number(r.default_cycle_interval ?? 1),
+      defaultAnchorDate: r.default_anchor_date ?? null,
+      defaultNextBillDate: r.default_anchor_date
+        ? computeInitialScheduleIndex({
+            anchorDate: r.default_anchor_date,
+            unit: r.default_cycle_unit ?? "month",
+            interval: Number(r.default_cycle_interval ?? 1),
+            referenceToday: localToday,
+            advancePastPeriods: true,
+          }).nextStartDate
+        : null,
       trustModeOverride: r.trust_mode_override,
       effectiveTrustMode: r.trust_mode_override ?? prefs.defaultTrustMode,
       leadDaysOverride: r.lead_days_override,
@@ -297,6 +310,7 @@ export async function createCar(params: {
   currencyCode: string;
   defaultCycleUnit?: string;
   defaultCycleInterval?: number;
+  defaultAnchorDate?: string | null;
   trustModeOverride?: TrustModePreference | null;
   leadDaysOverride?: number | null;
   dueOffsetDaysOverride?: number | null;
@@ -351,6 +365,10 @@ export async function createCar(params: {
   const defaultCycleInterval = params.defaultCycleInterval ?? 1;
   if (!Number.isInteger(defaultCycleInterval) || defaultCycleInterval < 1 || defaultCycleInterval > 120) {
     return { ok: false, code: "BAD_INPUT", message: "续费间隔须为 1–120 的正整数。" };
+  }
+  const defaultAnchorDate = params.defaultAnchorDate?.trim() || null;
+  if (defaultAnchorDate !== null && !isValidIsoDate(defaultAnchorDate)) {
+    return { ok: false, code: "BAD_INPUT", message: "合租车账单日期必须为 yyyy-MM-dd。" };
   }
 
   const capCheck = validateCarCapacity(
@@ -408,10 +426,10 @@ export async function createCar(params: {
         `INSERT INTO cars (
            id, subscription_id, title, total_capacity, reserved_owner_seats,
            reserved_pending_seats, disabled_seats, default_amount_minor, currency_code,
-           default_cycle_unit, default_cycle_interval,
+           default_cycle_unit, default_cycle_interval, default_anchor_date,
            trust_mode_override, lead_days_override, due_offset_days_override,
            notify_time_override, notes, version, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       )
       .bind(
         carId,
@@ -425,6 +443,7 @@ export async function createCar(params: {
         currencyCode,
         defaultCycleUnit,
         defaultCycleInterval,
+        defaultAnchorDate,
         params.trustModeOverride ?? null,
         params.leadDaysOverride ?? null,
         params.dueOffsetDaysOverride ?? null,
@@ -483,6 +502,7 @@ export async function updateCar(params: {
   currencyCode?: string;
   defaultCycleUnit?: string;
   defaultCycleInterval?: number;
+  defaultAnchorDate?: string | null;
   trustModeOverride?: TrustModePreference | null;
   leadDaysOverride?: number | null;
   dueOffsetDaysOverride?: number | null;
@@ -551,6 +571,13 @@ export async function updateCar(params: {
   ) {
     return { ok: false, code: "BAD_INPUT", message: "续费间隔须为 1–120 的正整数。" };
   }
+  const defaultAnchorDate =
+    params.defaultAnchorDate !== undefined
+      ? params.defaultAnchorDate?.trim() || null
+      : existing.default_anchor_date;
+  if (defaultAnchorDate !== null && !isValidIsoDate(defaultAnchorDate)) {
+    return { ok: false, code: "BAD_INPUT", message: "合租车账单日期必须为 yyyy-MM-dd。" };
+  }
 
   const leadDaysOverride =
     params.leadDaysOverride !== undefined
@@ -604,6 +631,7 @@ export async function updateCar(params: {
            SET title = ?, total_capacity = ?, reserved_owner_seats = ?,
                reserved_pending_seats = ?, disabled_seats = ?, default_amount_minor = ?,
                currency_code = ?, default_cycle_unit = ?, default_cycle_interval = ?,
+               default_anchor_date = ?,
                trust_mode_override = ?, lead_days_override = ?,
                due_offset_days_override = ?, notify_time_override = ?, notes = ?,
                version = version + 1, updated_at = ?
@@ -619,6 +647,7 @@ export async function updateCar(params: {
           params.currencyCode?.trim().toUpperCase() ?? existing.currency_code,
           defaultCycleUnit,
           defaultCycleInterval,
+          defaultAnchorDate,
           params.trustModeOverride !== undefined
             ? params.trustModeOverride
             : existing.trust_mode_override,
@@ -900,11 +929,48 @@ export async function joinCarMember(params: {
   const effectiveCurrency =
     params.currencyOverride?.trim().toUpperCase() || car.currency_code;
 
-  const anchorDate =
-    params.anchorDate?.trim() ||
-    (joinChargeMode === "next_cycle" || joinChargeMode === "custom"
-      ? computeOccurrenceStart(params.startDate, cycleUnit, cycleInterval, 1)
-      : params.startDate);
+  const localToday = getLocalDateInTimezone(prefs.timezone);
+  let anchorDate: string;
+  let initialNextIndex = joinChargeMode === "full_current" ? 1 : 0;
+  let customEndDate: string | null = null;
+
+  if (params.anchorDate?.trim()) {
+    anchorDate = params.anchorDate.trim();
+  } else if (car.default_anchor_date) {
+    const carSched = computeInitialScheduleIndex({
+      anchorDate: car.default_anchor_date,
+      unit: cycleUnit,
+      interval: cycleInterval,
+      referenceToday: localToday,
+      advancePastPeriods: true,
+    });
+    if (joinChargeMode === "full_current") {
+      anchorDate =
+        carSched.nextIndex > 0
+          ? computeOccurrenceStart(
+              car.default_anchor_date,
+              cycleUnit,
+              cycleInterval,
+              carSched.nextIndex - 1,
+            )
+          : car.default_anchor_date;
+      initialNextIndex = 1;
+    } else {
+      let alignedNext = carSched.nextStartDate;
+      if (joinChargeMode === "custom" && alignedNext <= params.startDate) {
+        alignedNext = computeOccurrenceStart(alignedNext, cycleUnit, cycleInterval, 1);
+      }
+      anchorDate = alignedNext;
+      customEndDate = alignedNext;
+      initialNextIndex = 0;
+    }
+  } else {
+    anchorDate =
+      joinChargeMode === "next_cycle" || joinChargeMode === "custom"
+        ? computeOccurrenceStart(params.startDate, cycleUnit, cycleInterval, 1)
+        : params.startDate;
+  }
+
   if (!isValidIsoDate(anchorDate)) {
     return { ok: false, code: "BAD_INPUT", message: "成员账期锚点必须为 yyyy-MM-dd。" };
   }
@@ -915,7 +981,6 @@ export async function joinCarMember(params: {
   const nowIso = new Date().toISOString();
   const notifyTime = car.notify_time_override ?? prefs.defaultDailyNotifyTime;
 
-  const initialNextIndex = joinChargeMode === "full_current" ? 1 : 0;
   let lastIssuedStartDate: string | null = null;
   const extraStatements: D1PreparedStatement[] = [];
 
@@ -933,7 +998,7 @@ export async function joinCarMember(params: {
         : {
             index: 0,
             startDate: params.startDate,
-            endDate: anchorDate,
+            endDate: customEndDate ?? anchorDate,
             issueDate: params.startDate,
             dueDate: params.startDate,
             occurrenceKey: `join:${params.startDate}`,

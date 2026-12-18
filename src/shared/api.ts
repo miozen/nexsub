@@ -273,6 +273,8 @@ export interface CarItem {
   currencyCode: string;
   defaultCycleUnit: CycleUnit;
   defaultCycleInterval: number;
+  defaultAnchorDate: string | null;
+  defaultNextBillDate: string | null;
   trustModeOverride: TrustModePreference | null;
   effectiveTrustMode: TrustModePreference;
   leadDaysOverride: number | null;

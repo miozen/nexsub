@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import {
   computeInitialScheduleIndex,
   isValidIsoDate,
@@ -507,8 +507,19 @@ async function handleUnarchive(sub: SubscriptionItem): Promise<void> {
   }
 }
 
+function handleEscKey(e: KeyboardEvent): void {
+  if (e.key === "Escape" && editingSubId.value) {
+    closeEdit();
+  }
+}
+
 onMounted(() => {
+  window.addEventListener("keydown", handleEscKey);
   void loadAll();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleEscKey);
 });
 </script>
 
@@ -758,9 +769,9 @@ onMounted(() => {
                 class="button button-small button-ghost"
                 type="button"
                 :disabled="saving || props.maintenanceMode"
-                @click="editingSubId === sub.id ? closeEdit() : openEdit(sub)"
+                @click="openEdit(sub)"
               >
-                {{ editingSubId === sub.id ? "收起编辑" : "编辑" }}
+                编辑
               </button>
               <button
                 v-if="sub.status === 'active'"
@@ -816,172 +827,188 @@ onMounted(() => {
               </button>
             </div>
           </article>
-
-          <!-- 内联编辑面板 -->
-          <form
-            v-if="editingSubId === sub.id"
-            class="edit-panel"
-            @submit.prevent="handleSaveEdit"
-          >
-            <div class="row-between">
-              <strong>编辑订阅：{{ sub.name }}</strong>
-              <span v-if="sub.billCount > 0" class="muted small">
-                已有 {{ sub.billCount }} 笔历史账单，费用/周期调整将从生效日期起对未来生效
-              </span>
-            </div>
-
-            <div class="form-section">
-              <h4 class="form-section-title">基本信息</h4>
-              <div class="form-grid">
-                <label class="field">
-                  <span>订阅名称</span>
-                  <input v-model="editForm.name" required :disabled="props.maintenanceMode" />
-                </label>
-                <label class="field">
-                  <span>所属平台</span>
-                  <select v-model="editForm.platformId" :disabled="props.maintenanceMode">
-                    <option value="">自定义</option>
-                    <option
-                      v-for="p in (refData?.platforms ?? []).filter((x) => x.isActive)"
-                      :key="p.id"
-                      :value="p.id"
-                    >
-                      {{ p.name }}
-                    </option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>订阅地区</span>
-                  <select v-model="editForm.regionCode" :disabled="props.maintenanceMode">
-                    <option value="">未指定</option>
-                    <option
-                      v-for="r in (refData?.regions ?? []).filter((x) => x.isActive)"
-                      :key="r.id"
-                      :value="r.code"
-                    >
-                      {{ r.code }} · {{ r.name }}
-                    </option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>套餐名称</span>
-                  <input v-model="editForm.planName" :disabled="props.maintenanceMode" />
-                </label>
-                <label class="field">
-                  <span>关联账号</span>
-                  <input v-model="editForm.accountIdentifier" :disabled="props.maintenanceMode" />
-                </label>
-              </div>
-            </div>
-
-            <div class="form-section">
-              <h4 class="form-section-title">费用信息</h4>
-              <div class="form-grid">
-                <label class="field">
-                  <span>计费方式</span>
-                  <select
-                    v-model="editForm.billingMode"
-                    :disabled="props.maintenanceMode || sub.billCount > 0"
-                  >
-                    <option value="recurring">周期续费</option>
-                    <option value="free">免费</option>
-                    <option value="one_time">一次性购买</option>
-                    <option value="lifetime">永久授权</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>金额</span>
-                  <input
-                    v-model="editForm.amountInput"
-                    type="text"
-                    inputmode="decimal"
-                    :required="editForm.billingMode !== 'free'"
-                    :disabled="props.maintenanceMode || editForm.billingMode === 'free'"
-                  />
-                </label>
-                <label class="field">
-                  <span>币种</span>
-                  <select v-model="editForm.currencyCode" :disabled="props.maintenanceMode">
-                    <option
-                      v-for="c in editCurrencyOptions"
-                      :key="c.code"
-                      :value="c.code"
-                    >
-                      {{ c.symbol }} {{ c.code }} · {{ c.name }}
-                    </option>
-                  </select>
-                </label>
-                <label v-if="sub.billCount === 0" class="field">
-                  <span>账单日期</span>
-                  <input
-                    v-model="editForm.anchorDate"
-                    type="date"
-                    required
-                    :disabled="props.maintenanceMode"
-                  />
-                </label>
-                <label v-else class="field">
-                  <span>调价改期生效日期</span>
-                  <input
-                    v-model="editForm.effectiveFrom"
-                    type="date"
-                    required
-                    :disabled="props.maintenanceMode"
-                  />
-                </label>
-                <label class="field">
-                  <span>周期单位</span>
-                  <select
-                    v-model="editForm.cycleUnit"
-                    :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
-                  >
-                    <option value="day">天</option>
-                    <option value="week">周</option>
-                    <option value="month">月</option>
-                    <option value="quarter">季</option>
-                    <option value="year">年</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>续费间隔（每 {{ editForm.cycleInterval }} {{ formatCycleUnit(editForm.cycleUnit) }}）</span>
-                  <input
-                    v-model.number="editForm.cycleInterval"
-                    type="number"
-                    min="1"
-                    max="120"
-                    :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
-                  />
-                </label>
-                <div class="field">
-                  <span>预计下次账单日</span>
-                  <div class="field-static">{{ editNextBillPreview }}</div>
-                </div>
-              </div>
-            </div>
-
-            <div class="form-section">
-              <h4 class="form-section-title">备注信息</h4>
-              <label class="field">
-                <span>备注</span>
-                <input v-model="editForm.notes" :disabled="props.maintenanceMode" />
-              </label>
-            </div>
-
-            <div class="actions-row">
-              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
-                {{ saving ? "保存中..." : "保存修改" }}
-              </button>
-              <button
-                class="button button-small button-ghost"
-                type="button"
-                @click="closeEdit"
-              >
-                取消
-              </button>
-            </div>
-          </form>
         </template>
       </div>
     </section>
+
+    <!-- 页面内居中弹窗：编辑订阅 -->
+    <div
+      v-if="editingSub"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="closeEdit"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div class="row-gap" style="flex-wrap: wrap">
+            <h3 class="card-title">编辑订阅：{{ editingSub.name }}</h3>
+            <span v-if="editingSub.billCount > 0" class="muted small">
+              已有 {{ editingSub.billCount }} 笔历史账单，费用/周期调整将从生效日期起对未来生效
+            </span>
+          </div>
+          <button
+            class="floating-toast-close"
+            type="button"
+            aria-label="关闭编辑订阅弹窗"
+            @click="closeEdit"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form class="modal-body" @submit.prevent="handleSaveEdit">
+          <div class="form-section">
+            <h4 class="form-section-title">基本信息</h4>
+            <div class="form-grid">
+              <label class="field">
+                <span>订阅名称</span>
+                <input v-model="editForm.name" required :disabled="props.maintenanceMode" />
+              </label>
+              <label class="field">
+                <span>所属平台</span>
+                <select v-model="editForm.platformId" :disabled="props.maintenanceMode">
+                  <option value="">自定义</option>
+                  <option
+                    v-for="p in (refData?.platforms ?? []).filter((x) => x.isActive)"
+                    :key="p.id"
+                    :value="p.id"
+                  >
+                    {{ p.name }}
+                  </option>
+                </select>
+              </label>
+              <label class="field">
+                <span>订阅地区</span>
+                <select v-model="editForm.regionCode" :disabled="props.maintenanceMode">
+                  <option value="">未指定</option>
+                  <option
+                    v-for="r in (refData?.regions ?? []).filter((x) => x.isActive)"
+                    :key="r.id"
+                    :value="r.code"
+                  >
+                    {{ r.code }} · {{ r.name }}
+                  </option>
+                </select>
+              </label>
+              <label class="field">
+                <span>套餐名称</span>
+                <input v-model="editForm.planName" :disabled="props.maintenanceMode" />
+              </label>
+              <label class="field">
+                <span>关联账号</span>
+                <input v-model="editForm.accountIdentifier" :disabled="props.maintenanceMode" />
+              </label>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h4 class="form-section-title">费用信息</h4>
+            <div class="form-grid">
+              <label class="field">
+                <span>计费方式</span>
+                <select
+                  v-model="editForm.billingMode"
+                  :disabled="props.maintenanceMode || editingSub.billCount > 0"
+                >
+                  <option value="recurring">周期续费</option>
+                  <option value="free">免费</option>
+                  <option value="one_time">一次性购买</option>
+                  <option value="lifetime">永久授权</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>金额</span>
+                <input
+                  v-model="editForm.amountInput"
+                  type="text"
+                  inputmode="decimal"
+                  :required="editForm.billingMode !== 'free'"
+                  :disabled="props.maintenanceMode || editForm.billingMode === 'free'"
+                />
+              </label>
+              <label class="field">
+                <span>币种</span>
+                <select v-model="editForm.currencyCode" :disabled="props.maintenanceMode">
+                  <option
+                    v-for="c in editCurrencyOptions"
+                    :key="c.code"
+                    :value="c.code"
+                  >
+                    {{ c.symbol }} {{ c.code }} · {{ c.name }}
+                  </option>
+                </select>
+              </label>
+              <label v-if="editingSub.billCount === 0" class="field">
+                <span>账单日期</span>
+                <input
+                  v-model="editForm.anchorDate"
+                  type="date"
+                  required
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label v-else class="field">
+                <span>调价改期生效日期</span>
+                <input
+                  v-model="editForm.effectiveFrom"
+                  type="date"
+                  required
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>周期单位</span>
+                <select
+                  v-model="editForm.cycleUnit"
+                  :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
+                >
+                  <option value="day">天</option>
+                  <option value="week">周</option>
+                  <option value="month">月</option>
+                  <option value="quarter">季</option>
+                  <option value="year">年</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>续费间隔（每 {{ editForm.cycleInterval }} {{ formatCycleUnit(editForm.cycleUnit) }}）</span>
+                <input
+                  v-model.number="editForm.cycleInterval"
+                  type="number"
+                  min="1"
+                  max="120"
+                  :disabled="props.maintenanceMode || editForm.billingMode !== 'recurring'"
+                />
+              </label>
+              <div class="field">
+                <span>预计下次账单日</span>
+                <div class="field-static">{{ editNextBillPreview }}</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h4 class="form-section-title">备注信息</h4>
+            <label class="field">
+              <span>备注</span>
+              <input v-model="editForm.notes" :disabled="props.maintenanceMode" />
+            </label>
+          </div>
+
+          <div class="actions-row">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+              {{ saving ? "保存中..." : "保存修改" }}
+            </button>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              @click="closeEdit"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   </div>
 </template>

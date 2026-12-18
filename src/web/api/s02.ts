@@ -236,6 +236,7 @@ export function createCarApi(payload: {
   currencyCode: string;
   defaultCycleUnit?: string;
   defaultCycleInterval?: number;
+  defaultAnchorDate?: string | null;
   notes?: string;
 }): Promise<{ carId: string }> {
   return requestJson<{ carId: string }>("/api/v1/cars", {
@@ -257,6 +258,7 @@ export function updateCarApi(
     currencyCode?: string;
     defaultCycleUnit?: string;
     defaultCycleInterval?: number;
+    defaultAnchorDate?: string | null;
     trustModeOverride?: "trust" | "review" | null;
     notes?: string;
   },

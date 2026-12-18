@@ -239,6 +239,7 @@ export function registerCarsAndMembersRoutes(app: NexSubHonoApp): void {
       currencyCode: readRequiredString(body, "currencyCode", "currencyCode"),
       defaultCycleUnit: readOptionalString(body, "defaultCycleUnit"),
       defaultCycleInterval: readOptionalInt(body, "defaultCycleInterval"),
+      defaultAnchorDate: readOptionalNullableString(body, "defaultAnchorDate"),
       trustModeOverride: readOptionalNullableString(
         body,
         "trustModeOverride",
@@ -289,6 +290,7 @@ export function registerCarsAndMembersRoutes(app: NexSubHonoApp): void {
       currencyCode: readOptionalString(body, "currencyCode"),
       defaultCycleUnit: readOptionalString(body, "defaultCycleUnit"),
       defaultCycleInterval: readOptionalInt(body, "defaultCycleInterval"),
+      defaultAnchorDate: readOptionalNullableString(body, "defaultAnchorDate"),
       trustModeOverride: readOptionalNullableString(
         body,
         "trustModeOverride",
