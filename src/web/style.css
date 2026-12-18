@@ -119,7 +119,7 @@ body {
 
 .app-shell {
   display: grid;
-  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
   gap: var(--space-lg);
   align-items: start;
 }
@@ -128,6 +128,7 @@ body {
   position: sticky;
   top: var(--space-md);
   height: calc(100vh - 2 * var(--space-md));
+  min-width: 152px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -184,7 +185,7 @@ body {
   font-size: 0.72rem;
   font-weight: 600;
   color: var(--muted);
-  padding: 0 0.55rem 0.15rem;
+  padding: 0 0.7rem 0.15rem;
   letter-spacing: 0.03em;
 }
 
@@ -195,9 +196,10 @@ body {
   background: transparent;
   color: var(--text);
   border-radius: var(--radius-sm);
-  padding: 0.45rem 0.6rem;
+  padding: 0.45rem 0.7rem;
   font-size: 0.88rem;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -269,6 +271,7 @@ body {
     position: sticky;
     top: 0;
     z-index: 600;
+    min-height: 2.85rem;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -278,6 +281,10 @@ body {
     border-radius: var(--radius-md);
     padding: 0.55rem 0.75rem;
     box-shadow: var(--shadow-sm);
+  }
+
+  .bill-ticker {
+    top: calc(2.85rem + var(--space-xs));
   }
 
   .drawer-backdrop {
@@ -295,7 +302,7 @@ body {
     bottom: 0;
     z-index: 750;
     height: 100vh;
-    width: min(260px, 82vw);
+    width: min(220px, 78vw);
     border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
     transform: translateX(-105%);
     transition: transform 0.18s ease;
@@ -760,6 +767,9 @@ textarea {
 }
 
 .bill-ticker {
+  position: sticky;
+  top: var(--space-md);
+  z-index: 500;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -768,6 +778,7 @@ textarea {
   border: 1px solid var(--border);
   border-radius: 0.55rem;
   background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  box-shadow: var(--shadow-sm);
   font-size: 0.84rem;
 }
 
@@ -958,4 +969,44 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 0.7rem;
+}
+
+.checkbox-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.85rem;
+  align-items: center;
+}
+
+.checkbox-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+  cursor: pointer;
+  padding: 0.24rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.checkbox-chip input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+
+.info-box {
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 0.85rem;
+}
+
+.preview-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  line-height: 1.5;
 }

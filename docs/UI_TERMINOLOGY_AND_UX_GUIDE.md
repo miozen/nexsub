@@ -75,5 +75,6 @@
    - 全局导航升级为 **左侧边栏分组导航**（配内置轻量 SVG 图标 + 极简棱镜 N 品牌 SVG 图标 [favicon.svg](file:///home/mio/projects/nexsub/public/favicon.svg)，移动端收为抽屉）与独立退出登录底部栏；统一浅灰底/白卡片/圆角/间距/深色模式 CSS 变量与等宽数字 `tabular-nums`。
    - 导航栏「系统概览」简化为 **概览**；概览页采用「顶部真实数据 KPI 小卡片 + 左栏按日期分组日程 + 右栏按紧急度排序待办」，紧急待办配主色实心按钮；顶部账单横幅仅展示最紧急项（已逾期或今明两天到期），避免三处重复。
    - 概览与财务页均接入 `FloatingNotice`、加载骨架屏、`{ showCode: true }` 金额格式化与统一 `.field > span` 表单样式；移除概览中旧版「待移除平台账号」待办，修复财务预测表原始 JSON 直出与趋势英文粒度显示，并补齐维度统计缺汇率原币明细展示。
-6. **通知与调度 & 系统设置页（待梳理改造）**：`NotificationsView.vue`、[SettingsView.vue](file:///home/mio/projects/nexsub/src/web/views/SettingsView.vue)
-   - `SettingsView` 已完善「全站币种清单」（支持新增、弹窗编辑名称/符号/排序、停用/启用、安全删除未引用币种）；下一步按本规范完成这两页文案梳理、`FloatingNotice` 接入与紧凑排版。
+6. **通知与调度 & 系统设置页（已完成改造）**：[NotificationsView.vue](../src/web/views/NotificationsView.vue)、[SettingsView.vue](../src/web/views/SettingsView.vue)
+   - 通知与调度页：拆分为「机器人与群组」「车通知与模板」「发送队列与调度」三页签，顶部展示 4 项运行状态 KPI，接入 `FloatingNotice` 与加载骨架屏；收口「+ 添加群目标」弹窗，全面中文化队列状态/事件类型/发现来源/调度结果/预览模式，清理 D280 遗留的下车移除提醒开关并修复多选框拉伸样式。
+   - 系统设置页：整合为「一般与默认规则」「基础资料」「参考汇率」「导入导出与备份」「安全与审计」五页签（不再在页面底部平铺超长卡片），接入 `FloatingNotice` 并修复详细成功提示被覆盖的问题；基础资料与参考汇率全面采用列表优先 + 右上角 `+ 新增...` 弹窗，映射中文图标名与全站标准币种下拉，替换恢复预览中的原始 `JSON.stringify` 输出并补充最近备份记录表。
