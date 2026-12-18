@@ -108,9 +108,12 @@ describe("S04 Templates, Safe Escaping, Splitting & Reminder Logic (AC-M01, AC-M
 
     expect(rendered.mode).toBe("text_plus_photo_reply");
     expect(rendered.text).not.toContain("本批应收");
-    // Mandatory status + due date + every single member line preserved intact
+    // Mandatory status + due date + unified period + every single member line preserved intact
     expect(rendered.text).toContain("状态：");
-    expect(rendered.text).toContain("合租成员编号_28");
+    expect(rendered.text).toContain("周期：<code>2026-12-15 ~ 2027-01-15</code>");
+    // Period should appear once in header, not repeated on every uniform member line
+    expect(rendered.text.split("2026-12-15 ~ 2027-01-15").length - 1).toBe(1);
+    expect(rendered.text).toContain("⬜ 待付款 ｜ <code>18.50 CNY</code> ｜ <b>合租成员编号_28</b>");
     const chunks = splitMessageWithoutTruncation(rendered.text, 500);
     expect(chunks.length).toBeGreaterThan(1);
     expect(chunks.join("\n")).toBe(rendered.text);

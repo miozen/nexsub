@@ -91,8 +91,35 @@ function memberStatusLabel(line: BatchMemberRenderLine): string {
   if (line.displayStatus === "voided") return "🚫 已作废";
   if (line.displayStatus === "settled") return "✅ 已结清";
   if (line.hasPendingClaim) return "⏳ 待审核";
-  if (line.displayStatus === "partial") return "🟡 部分付款";
+  if (line.displayStatus === "partial") return "🟡 部分付";
   return "⬜ 待付款";
+}
+
+function formatMemberPeriod(line: BatchMemberRenderLine): string {
+  return line.serviceEndDate
+    ? `${line.serviceStartDate} ~ ${line.serviceEndDate}`
+    : line.serviceStartDate;
+}
+
+function resolvePrimaryPeriod(members: BatchMemberRenderLine[]): string | null {
+  const active = members.filter((m) => m.displayStatus !== "voided");
+  const pool = active.length > 0 ? active : members;
+  if (pool.length === 0) return null;
+
+  const counts = new Map<string, number>();
+  for (const m of pool) {
+    const p = formatMemberPeriod(m);
+    counts.set(p, (counts.get(p) ?? 0) + 1);
+  }
+  let best: string | null = null;
+  let bestCount = -1;
+  for (const [period, count] of counts.entries()) {
+    if (count > bestCount) {
+      best = period;
+      bestCount = count;
+    }
+  }
+  return best;
 }
 
 function batchStatusText(status: "open" | "settled" | "voided"): string {
@@ -155,11 +182,16 @@ export function renderGroupBatchMessage(
     lines.push(opening);
   }
 
+  const primaryPeriod = resolvePrimaryPeriod(input.members);
+
   lines.push("");
   // Mandatory non-hideable schedule & summary block (D170/D171)
   lines.push(
     `状态：<b>${escapeTgHtml(batchStatusText(input.batchStatus))}</b> ｜ 截止：<code>${escapeTgHtml(input.dueDate)}</code>`,
   );
+  if (primaryPeriod) {
+    lines.push(`周期：<code>${escapeTgHtml(primaryPeriod)}</code>`);
+  }
   if (!input.template.hideOptionalSummary) {
     lines.push(
       `本批应收：<b>${escapeTgHtml(formatMinorAmount(totalFinalMinor, input.currencyCode, minorUnits))}</b> ｜ 剩余待收：<b>${escapeTgHtml(formatMinorAmount(totalRemainingMinor, input.currencyCode, minorUnits))}</b>`,
@@ -168,18 +200,28 @@ export function renderGroupBatchMessage(
 
   lines.push("");
   lines.push("<b>成员明细：</b>");
-  for (const m of input.members) {
-    const period = m.serviceEndDate
-      ? `${m.serviceStartDate} ~ ${m.serviceEndDate}`
-      : m.serviceStartDate;
+  const formattedAmounts = input.members.map((m) =>
+    formatMinorAmount(m.finalAmountMinor, input.currencyCode, minorUnits),
+  );
+  const maxAmountLen = formattedAmounts.reduce((max, s) => Math.max(max, s.length), 0);
+
+  for (let i = 0; i < input.members.length; i += 1) {
+    const m = input.members[i]!;
+    const period = formatMemberPeriod(m);
     const statusLabel = memberStatusLabel(m);
-    const amountInfo =
-      m.displayStatus === "partial" || m.remainingMinor !== m.finalAmountMinor
-        ? `${formatMinorAmount(m.finalAmountMinor, input.currencyCode, minorUnits)}（待付 ${formatMinorAmount(m.remainingMinor, input.currencyCode, minorUnits)}）`
-        : formatMinorAmount(m.finalAmountMinor, input.currencyCode, minorUnits);
+    const paddedAmount = formattedAmounts[i]!.padStart(maxAmountLen, " ");
+
+    const extras: string[] = [];
+    if (m.displayStatus === "partial" || (m.remainingMinor !== m.finalAmountMinor && m.remainingMinor > 0)) {
+      extras.push(`待付 ${formatMinorAmount(m.remainingMinor, input.currencyCode, minorUnits)}`);
+    }
+    if (primaryPeriod && period !== primaryPeriod) {
+      extras.push(period);
+    }
+    const suffix = extras.length > 0 ? `（${escapeTgHtml(extras.join(" · "))}）` : "";
 
     lines.push(
-      `• <b>${escapeTgHtml(m.memberDisplayName)}</b>｜${escapeTgHtml(amountInfo)}｜<code>${escapeTgHtml(period)}</code>｜${statusLabel}`,
+      `${statusLabel} ｜ <code>${escapeTgHtml(paddedAmount)}</code> ｜ <b>${escapeTgHtml(m.memberDisplayName)}</b>${suffix}`,
     );
   }
 

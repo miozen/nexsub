@@ -38,6 +38,7 @@ import {
   runManualOpsJobApi,
   runTelegramDiagnosticsApi,
   saveCarNotificationConfigApi,
+  testSendCarNotificationApi,
   saveTelegramCredentialsApi,
   sendTargetRegisterPromptApi,
   testSendMessageTemplateApi,
@@ -626,6 +627,21 @@ async function handleSaveCarConfig(): Promise<void> {
     editingCar.value = null;
     notice.value = `「${car.title}」的通知配置已保存。`;
     await loadAll();
+  } catch (err) {
+    showError(err);
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function handleTestSendCar(car: CarItem): Promise<void> {
+  saving.value = true;
+  errorMessage.value = null;
+  try {
+    const res = await testSendCarNotificationApi(car.id);
+    const sourceText = res.usedRealBatch ? "使用最新真实账期" : "使用在车成员预览";
+    const qrText = res.hasQr ? "并附带收款二维码" : "未附带二维码";
+    notice.value = `「${car.title}」测试通知已发送到管理员私聊（${sourceText}，${qrText}，未发群）。`;
   } catch (err) {
     showError(err);
   } finally {
@@ -1241,6 +1257,15 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div class="actions-row">
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode || !statusData?.config.adminBound"
+                :title="statusData?.config.adminBound ? '发送到管理员私聊预览（含二维码，不发群）' : '请先绑定管理员 Telegram 私聊'"
+                @click="handleTestSendCar(car)"
+              >
+                发送测试
+              </button>
               <button
                 class="button button-small button-ghost"
                 type="button"

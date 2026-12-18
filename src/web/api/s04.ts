@@ -169,6 +169,18 @@ export function saveCarNotificationConfigApi(
   );
 }
 
+export function testSendCarNotificationApi(
+  carId: string,
+): Promise<{ messageId: string; usedRealBatch: boolean; hasQr: boolean }> {
+  return requestJson<{ messageId: string; usedRealBatch: boolean; hasQr: boolean }>(
+    `/api/v1/cars/${carId}/notification-config/test-send`,
+    {
+      method: "POST",
+      body: {},
+    },
+  );
+}
+
 export function getNotificationRulesApi(): Promise<NotificationRulesConfig> {
   return requestJson<NotificationRulesConfig>("/api/v1/notification-rules");
 }

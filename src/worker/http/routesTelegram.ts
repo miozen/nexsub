@@ -44,7 +44,10 @@ import {
 } from "../db/telegram";
 import { processOutboxQueue } from "../scheduler/outbox";
 import { runScheduledCycle } from "../scheduler/runner";
-import { syncBillBatchToTelegram } from "../telegram/batchSync";
+import {
+  sendCarNotificationTestToAdmin,
+  syncBillBatchToTelegram,
+} from "../telegram/batchSync";
 import { TelegramApiClient } from "../telegram/client";
 import { handleTelegramWebhookRequest } from "../telegram/webhook";
 import { AppHttpError, jsonErrorResponse, successEnvelope } from "./errors";
@@ -71,9 +74,19 @@ function parseThemeOrNull(raw: string | null | undefined): MessageTheme | null {
 export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   // Public Telegram Webhook (Secret-header authenticated ONLY; never accepts Web cookies)
   app.post("/telegram/webhook", async (c) => {
+    let waitUntilFn: ((promise: Promise<unknown>) => void) | undefined;
+    try {
+      const ctx = c.executionCtx;
+      if (ctx && typeof ctx.waitUntil === "function") {
+        waitUntilFn = (p) => ctx.waitUntil(p);
+      }
+    } catch {
+      // No ExecutionContext in non-Worker test invocations
+    }
     const res = await handleTelegramWebhookRequest({
       request: c.req.raw,
       env: c.env,
+      waitUntil: waitUntilFn,
     });
     if (!res.ok) {
       return jsonErrorResponse(
@@ -420,6 +433,45 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       throw new AppHttpError(mapFailureCodeToStatus(res.code), res.code, res.message);
     }
     return c.json(successEnvelope(res.config, c.get("requestId")), 200);
+  });
+
+  app.post("/api/v1/cars/:id/notification-config/test-send", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const creds = await resolveTelegramCredentials(db, c.env);
+    if (!creds.botToken) {
+      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
+    }
+    const tgConfig = await readTelegramConfig(db, c.env);
+    if (!tgConfig.adminBound || !tgConfig.adminPrivateChatId) {
+      throw new AppHttpError(422, "UNPROCESSABLE_ENTITY", "请先绑定管理员 Telegram 私聊。");
+    }
+
+    const client = new TelegramApiClient({
+      botToken: creds.botToken,
+      baseUrl: c.env.TELEGRAM_API_BASE_URL,
+    });
+    const res = await sendCarNotificationTestToAdmin({
+      db,
+      client,
+      carId: c.req.param("id"),
+      adminPrivateChatId: tgConfig.adminPrivateChatId,
+    });
+    if (!res.ok) {
+      const status = res.code === "NOT_FOUND" ? 404 : 502;
+      throw new AppHttpError(status, res.code, res.message);
+    }
+    return c.json(
+      successEnvelope(
+        {
+          messageId: res.messageId,
+          usedRealBatch: res.usedRealBatch,
+          hasQr: res.hasQr,
+        },
+        c.get("requestId"),
+      ),
+      200,
+    );
   });
 
   app.get("/api/v1/notification-rules", async (c) => {

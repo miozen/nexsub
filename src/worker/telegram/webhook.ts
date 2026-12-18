@@ -46,8 +46,17 @@ export async function handleTelegramWebhookRequest(params: {
   request: Request;
   env: WorkerBindings;
   transport?: TelegramTransport;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }): Promise<WebhookHandleResult> {
-  const { request, env, transport } = params;
+  const { request, env, transport, waitUntil } = params;
+  const runBackground = async (fn: () => Promise<void>): Promise<void> => {
+    const task = fn().catch(() => undefined);
+    if (waitUntil) {
+      waitUntil(task);
+      return;
+    }
+    await task;
+  };
 
   if (!env.DB) {
     return {
@@ -350,7 +359,7 @@ export async function handleTelegramWebhookRequest(params: {
 
       await client.answerCallbackQuery({
         callbackQueryId: query.id,
-        text: "已登记 Telegram 身份，请等待管理员在后台安排上车。",
+        text: "✅ Telegram 身份已登记成功，请等待管理员安排上车。",
         showAlert: false,
       });
       return { httpStatus: 200, ok: true, code: "CB_REGISTERED", message: "Member discovered" };
@@ -367,15 +376,22 @@ export async function handleTelegramWebhookRequest(params: {
         return { httpStatus: 200, ok: true, code: "CB_BAD_CONTEXT", message: "Missing context" };
       }
 
-      const binding = await db
-        .prepare(
-          `SELECT id, chat_id, topic_id, message_id
-           FROM telegram_message_bindings
-           WHERE bill_batch_id = ? AND chat_id = ? AND message_id = ?
-           LIMIT 1`,
-        )
-        .bind(tokenRow.bill_batch_id, msgChatId, msgId)
-        .first<{ id: string; chat_id: string; topic_id: string | null; message_id: string }>();
+      // Parallelize binding + identity lookups to minimize webhook latency
+      const [binding, identity] = await Promise.all([
+        db
+          .prepare(
+            `SELECT id, chat_id, topic_id, message_id
+             FROM telegram_message_bindings
+             WHERE bill_batch_id = ? AND chat_id = ? AND message_id = ?
+             LIMIT 1`,
+          )
+          .bind(tokenRow.bill_batch_id, msgChatId, msgId)
+          .first<{ id: string; chat_id: string; topic_id: string | null; message_id: string }>(),
+        db
+          .prepare(`SELECT member_id FROM tg_identities WHERE tg_user_id = ? LIMIT 1`)
+          .bind(actorTgUserId)
+          .first<{ member_id: string | null }>(),
+      ]);
 
       if (!binding || (binding.topic_id ?? null) !== msgTopicId) {
         await client.answerCallbackQuery({
@@ -387,11 +403,6 @@ export async function handleTelegramWebhookRequest(params: {
       }
 
       // 4b) Validate sender TG identity matches the bill's member (AC-H10 / D263)
-      const identity = await db
-        .prepare(`SELECT member_id FROM tg_identities WHERE tg_user_id = ? LIMIT 1`)
-        .bind(actorTgUserId)
-        .first<{ member_id: string | null }>();
-
       if (!identity || !identity.member_id || identity.member_id !== tokenRow.member_id) {
         await client.answerCallbackQuery({
           callbackQueryId: query.id,
@@ -400,17 +411,6 @@ export async function handleTelegramWebhookRequest(params: {
         });
         return { httpStatus: 200, ok: true, code: "CB_FORBIDDEN_ACTOR", message: "Actor mismatch" };
       }
-
-      // Update member discovery metadata lazily on interaction without overwriting member_id
-      await recordTelegramMemberDiscovery({
-        db,
-        tgUserId: actorTgUserId,
-        tgUsername: query.from.username ?? null,
-        tgDisplayName: [query.from.first_name, query.from.last_name].filter(Boolean).join(" "),
-        chatId: msgChatId,
-        topicId: msgTopicId,
-        source: "interaction",
-      });
 
       const claimRes = await submitPaymentClaim({
         db,
@@ -431,35 +431,48 @@ export async function handleTelegramWebhookRequest(params: {
         return { httpStatus: 200, ok: true, code: "CB_CLAIM_REJECTED", message: claimRes.message };
       }
 
-      await db
-        .prepare(
-          `UPDATE telegram_callback_tokens
-           SET consumed_at = COALESCE(consumed_at, ?)
-           WHERE token = ?`,
-        )
-        .bind(nowIso, token)
-        .run();
-
-      // Synchronize group message & optional admin review DM immediately via bounded Outbox dispatch
-      await processOutboxQueue({
-        db,
-        env,
-        runtimeEpoch,
-        transport,
-        limit: 10,
-      });
-
       const toast = claimRes.replayed
         ? "已收到您的确认记录，无需重复点击。"
         : claimRes.mode === "trust"
-          ? "✅ 已登记付款，账单状态已更新。"
+          ? "✅ 已登记付款，群账单正在同步更新。"
           : "⏳ 已提交付款申报，等待管理员审核确认。";
 
+      // Acknowledge Telegram callback immediately so the user never waits on outbound sync RTT
       await client.answerCallbackQuery({
         callbackQueryId: query.id,
         text: toast,
         showAlert: false,
       });
+
+      await runBackground(async () => {
+        await Promise.all([
+          db
+            .prepare(
+              `UPDATE telegram_callback_tokens
+               SET consumed_at = COALESCE(consumed_at, ?)
+               WHERE token = ?`,
+            )
+            .bind(nowIso, token)
+            .run(),
+          recordTelegramMemberDiscovery({
+            db,
+            tgUserId: actorTgUserId,
+            tgUsername: query.from.username ?? null,
+            tgDisplayName: [query.from.first_name, query.from.last_name].filter(Boolean).join(" "),
+            chatId: msgChatId,
+            topicId: msgTopicId,
+            source: "interaction",
+          }),
+        ]);
+        await processOutboxQueue({
+          db,
+          env,
+          runtimeEpoch,
+          transport,
+          limit: 10,
+        });
+      });
+
       return { httpStatus: 200, ok: true, code: "CB_PAY_OK", message: "Pay claim processed" };
     }
 
@@ -497,40 +510,44 @@ export async function handleTelegramWebhookRequest(params: {
         return { httpStatus: 200, ok: true, code: "CB_REVIEW_FAILED", message: reviewRes.message };
       }
 
-      await db
-        .prepare(
-          `UPDATE telegram_callback_tokens
-           SET consumed_at = COALESCE(consumed_at, ?)
-           WHERE token = ?`,
-        )
-        .bind(nowIso, token)
-        .run();
-
-      if (msgId) {
-        await client.editMessageText({
-          chatId: msgChatId,
-          messageId: msgId,
-          text:
-            decision === "accept"
-              ? "✅ <b>已确认收款</b>，群内账单将同步刷新。"
-              : "❌ <b>已驳回申报</b>，账单保持待付状态并已同步群消息。",
-          replyMarkup: { inline_keyboard: [] },
-        });
-      }
-
-      await processOutboxQueue({
-        db,
-        env,
-        runtimeEpoch,
-        transport,
-        limit: 10,
-      });
-
+      // Acknowledge admin callback immediately before editing DM & flushing outbox
       await client.answerCallbackQuery({
         callbackQueryId: query.id,
         text: decision === "accept" ? "✅ 已确认收款" : "❌ 已驳回申报",
         showAlert: false,
       });
+
+      await runBackground(async () => {
+        await Promise.all([
+          db
+            .prepare(
+              `UPDATE telegram_callback_tokens
+               SET consumed_at = COALESCE(consumed_at, ?)
+               WHERE token = ?`,
+            )
+            .bind(nowIso, token)
+            .run(),
+          msgId
+            ? client.editMessageText({
+                chatId: msgChatId,
+                messageId: msgId,
+                text:
+                  decision === "accept"
+                    ? "✅ <b>已确认收款</b>，群内账单将同步刷新。"
+                    : "❌ <b>已驳回申报</b>，账单保持待付状态并已同步群消息。",
+                replyMarkup: { inline_keyboard: [] },
+              })
+            : Promise.resolve(),
+        ]);
+        await processOutboxQueue({
+          db,
+          env,
+          runtimeEpoch,
+          transport,
+          limit: 10,
+        });
+      });
+
       return { httpStatus: 200, ok: true, code: "CB_REVIEW_OK", message: "Claim reviewed" };
     }
   }
