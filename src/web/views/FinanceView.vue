@@ -218,7 +218,17 @@ onMounted(() => {
       </div>
     </section>
 
-    <template v-if="report">
+    <section v-if="loading && !report" class="card stack">
+      <span class="skeleton-line" style="width: 35%"></span>
+      <span class="skeleton-line" style="width: 100%; height: 3.2rem"></span>
+      <span class="skeleton-line" style="width: 85%; height: 2.2rem"></span>
+    </section>
+
+    <section v-else-if="!report && errorMessage" class="card">
+      <p class="notice">财务统计加载失败，请点击右上角「刷新统计」重试。</p>
+    </section>
+
+    <template v-else-if="report">
       <section class="card stack">
         <div class="card-header">
           <h3 class="card-title">

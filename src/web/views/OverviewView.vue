@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { addDays } from "../../domain/cycles/calendar";
 import type {
   AgendaKindFilter,
+  AgendaTimelineItem,
   DashboardOverviewData,
   ReferenceDataBundle,
 } from "../../shared/api";
@@ -20,9 +22,20 @@ const loading = ref(false);
 const errorMessage = ref<string | null>(null);
 const data = ref<DashboardOverviewData | null>(null);
 const refData = ref<ReferenceDataBundle | null>(null);
+const nowMs = ref(Date.now());
 
 const windowDays = ref<7 | 15 | 30>(30);
 const agendaKind = ref<AgendaKindFilter>("all");
+
+let relativeTimer: ReturnType<typeof setInterval> | null = null;
+
+function localTodayStr(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(nowMs.value));
+}
 
 function fmtMoney(minor: number, cur: string): string {
   return formatMinorMoney(minor, cur, refData.value?.currencies ?? [], {
@@ -31,17 +44,100 @@ function fmtMoney(minor: number, cur: string): string {
 }
 
 function fmtBase(minor: number | null, cur: string): string {
-  if (minor === null) return "含未折算外币（见财务明细）";
+  if (minor === null) return "含未折算外币";
   return fmtMoney(minor, cur);
 }
 
-function formatUpdatedAt(iso: string): string {
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) {
-    return iso.slice(0, 16).replace("T", " ");
-  }
+const relativeUpdatedText = computed(() => {
+  if (!data.value) return "";
+  const ts = new Date(data.value.generatedAt).getTime();
+  if (Number.isNaN(ts)) return "刚刚更新";
+  const diffSec = Math.max(0, Math.floor((nowMs.value - ts) / 1000));
+  if (diffSec < 60) return "刚刚更新";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前更新`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours} 小时前更新`;
+  const dt = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())} 更新`;
+});
+
+// KPI 1: 7 天内续费 & 合租收款（仅用真实日程数据）
+const within7Stats = computed(() => {
+  const list = data.value?.agenda ?? [];
+  const today = localTodayStr();
+  const plus7 = addDays(today, 7);
+  let renewals = 0;
+  let receivables = 0;
+  for (const item of list) {
+    if (item.date > plus7) continue;
+    if (item.kind === "renewal") renewals += 1;
+    else if (item.kind === "receivable") receivables += 1;
+  }
+  return { renewals, receivables };
+});
+
+// KPI 2: 待办与紧急待办
+const highUrgencyCount = computed(
+  () => (data.value?.todos ?? []).filter((t) => t.urgency === "high").length,
+);
+
+// KPI 3: 余额缺口账户
+const shortfallAccounts = computed(() =>
+  (data.value?.accountsOverview ?? []).filter(
+    (a) => a.balanceEnabled && a.suggestedTopUpMinor > 0,
+  ),
+);
+
+const shortfallSummaryText = computed(() => {
+  const list = shortfallAccounts.value;
+  if (list.length === 0) return "启用账户余额充足";
+  if (list.length === 1) {
+    const first = list[0];
+    return first ? `建议充值 ${fmtMoney(first.suggestedTopUpMinor, first.currencyCode)}` : "";
+  }
+  const dates = list
+    .map((a) => a.firstShortfallDate)
+    .filter((d): d is string => Boolean(d))
+    .sort();
+  return dates[0] ? `最早 ${dates[0]} 出现缺口` : `共 ${list.length} 个账户需补充`;
+});
+
+// 日程按日期分组（今天 / 明天 / 具体日期），不在每行重复日期
+const agendaGroups = computed(() => {
+  const list = data.value?.agenda ?? [];
+  const today = localTodayStr();
+  const tomorrow = addDays(today, 1);
+  const map = new Map<string, AgendaTimelineItem[]>();
+  for (const item of list) {
+    const arr = map.get(item.date);
+    if (arr) {
+      arr.push(item);
+    } else {
+      map.set(item.date, [item]);
+    }
+  }
+  return Array.from(map.entries()).map(([date, items]) => {
+    const label =
+      date === today
+        ? `今天 · ${date}`
+        : date === tomorrow
+          ? `明天 · ${date}`
+          : date;
+    return { date, label, items };
+  });
+});
+
+function agendaKindLabel(kind: AgendaTimelineItem["kind"]): string {
+  switch (kind) {
+    case "renewal":
+      return "续费应付";
+    case "receivable":
+      return "合租收款";
+    case "member_change":
+      return "成员变动";
+  }
 }
 
 async function loadOverview(): Promise<void> {
@@ -57,6 +153,7 @@ async function loadOverview(): Promise<void> {
     ]);
     data.value = overview;
     refData.value = refs;
+    nowMs.value = Date.now();
   } catch (err) {
     errorMessage.value =
       err instanceof ApiClientError || err instanceof Error
@@ -68,7 +165,17 @@ async function loadOverview(): Promise<void> {
 }
 
 onMounted(() => {
+  relativeTimer = setInterval(() => {
+    nowMs.value = Date.now();
+  }, 30000);
   void loadOverview();
+});
+
+onBeforeUnmount(() => {
+  if (relativeTimer !== null) {
+    clearInterval(relativeTimer);
+    relativeTimer = null;
+  }
 });
 </script>
 
@@ -80,10 +187,11 @@ onMounted(() => {
       @clear-error="errorMessage = null"
     />
 
+    <!-- 顶部栏 -->
     <section class="card row-between">
       <div class="row-gap" style="flex-wrap: wrap">
-        <h2 class="card-title">待处理事项与近期日程</h2>
-        <span v-if="data" class="muted small">更新于 {{ formatUpdatedAt(data.generatedAt) }}</span>
+        <h2 class="card-title">概览</h2>
+        <span v-if="data" class="muted small">{{ relativeUpdatedText }}</span>
       </div>
       <div class="row-gap">
         <select v-model="windowDays" style="width: auto" @change="loadOverview">
@@ -97,79 +205,164 @@ onMounted(() => {
       </div>
     </section>
 
-    <section v-if="!data && errorMessage" class="card">
+    <!-- 加载骨架屏 -->
+    <template v-if="loading && !data">
+      <div class="kpi-grid">
+        <div v-for="n in 4" :key="n" class="kpi-card">
+          <span class="skeleton-line" style="width: 48%"></span>
+          <span class="skeleton-line" style="width: 68%; height: 1.4rem"></span>
+          <span class="skeleton-line" style="width: 55%"></span>
+        </div>
+      </div>
+      <div class="two-col">
+        <section class="card stack">
+          <span class="skeleton-line" style="width: 40%"></span>
+          <span class="skeleton-line" style="width: 100%; height: 2.2rem"></span>
+          <span class="skeleton-line" style="width: 92%; height: 2.2rem"></span>
+        </section>
+        <section class="card stack">
+          <span class="skeleton-line" style="width: 40%"></span>
+          <span class="skeleton-line" style="width: 100%; height: 2.2rem"></span>
+          <span class="skeleton-line" style="width: 88%; height: 2.2rem"></span>
+        </section>
+      </div>
+    </template>
+
+    <section v-else-if="!data && errorMessage" class="card">
       <p class="notice">概览数据加载失败，请点击右上角「刷新」重试。</p>
     </section>
 
     <template v-else-if="data">
-      <!-- 1. 待处理事项 -->
-      <section class="card stack">
-        <div class="card-header">
-          <h3 class="card-title">待处理事项（{{ data.todosTotal }}）</h3>
+      <!-- 顶部 KPI 小卡片 -->
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">7 天内续费</span>
+          <strong class="kpi-value">{{ within7Stats.renewals }} 笔</strong>
+          <span class="kpi-sub">
+            {{ within7Stats.receivables > 0 ? `另含 ${within7Stats.receivables} 笔合租收款` : "7 天内无待收合租" }}
+          </span>
         </div>
-        <p v-if="data.todos.length === 0" class="notice">暂无待处理事项。</p>
-        <div v-else class="stack">
-          <div v-for="t in data.todos" :key="t.id" class="list-item">
-            <div style="min-width: 0; flex: 1">
-              <div class="row-gap" style="flex-wrap: wrap">
-                <span
-                  class="badge"
-                  :class="t.urgency === 'high' ? 'badge-degraded' : 'badge-ok'"
-                >
-                  {{ t.urgency === "high" ? "紧急" : t.urgency === "medium" ? "待办" : "提示" }}
-                </span>
-                <strong>{{ t.title }}</strong>
+
+        <div class="kpi-card">
+          <span class="kpi-label">待处理事项</span>
+          <strong class="kpi-value">{{ data.todosTotal }} 项</strong>
+          <span class="kpi-sub">
+            <span v-if="highUrgencyCount > 0" class="badge badge-err">含 {{ highUrgencyCount }} 项紧急</span>
+            <template v-else>暂无紧急事项</template>
+          </span>
+        </div>
+
+        <div class="kpi-card">
+          <span class="kpi-label">余额缺口账户</span>
+          <strong class="kpi-value">{{ shortfallAccounts.length }} 个</strong>
+          <span class="kpi-sub">
+            <span v-if="shortfallAccounts.length > 0" class="badge badge-degraded">
+              {{ shortfallSummaryText }}
+            </span>
+            <template v-else>{{ shortfallSummaryText }}</template>
+          </span>
+        </div>
+
+        <div class="kpi-card">
+          <span class="kpi-label">本月净支出（{{ data.monthFinance.baseCurrency }}）</span>
+          <strong class="kpi-value">
+            {{ fmtBase(data.monthFinance.selfCostBaseMinor, data.monthFinance.baseCurrency) }}
+          </strong>
+          <span class="kpi-sub">
+            支出 {{ fmtBase(data.monthFinance.costBase.totalMinor, data.monthFinance.baseCurrency) }}
+            · 覆盖率
+            {{
+              data.monthFinance.coverageRatioPercent === null
+                ? "-"
+                : `${data.monthFinance.coverageRatioPercent}%`
+            }}
+          </span>
+        </div>
+      </div>
+
+      <!-- 主内容两栏：左日程（什么时候） + 右待办（要做什么） -->
+      <div class="two-col">
+        <!-- 日程：按日期分组 -->
+        <section class="card stack">
+          <div class="card-header">
+            <h3 class="card-title">近期日程（未来 {{ data.windowDays }} 天）</h3>
+            <select v-model="agendaKind" style="width: auto" @change="loadOverview">
+              <option value="all">全部事件</option>
+              <option value="renewal">续费应付</option>
+              <option value="receivable">合租收款</option>
+              <option value="member_change">成员变动</option>
+            </select>
+          </div>
+          <p v-if="agendaGroups.length === 0" class="notice">
+            未来 {{ data.windowDays }} 天内暂无日程安排。
+          </p>
+          <div v-else class="stack">
+            <div v-for="grp in agendaGroups" :key="grp.date" class="agenda-group">
+              <div class="agenda-date-header">{{ grp.label }}</div>
+              <div v-for="ag in grp.items" :key="ag.id" class="list-item">
+                <div class="row-gap" style="flex-wrap: wrap; min-width: 0; flex: 1">
+                  <span class="badge badge-muted">{{ agendaKindLabel(ag.kind) }}</span>
+                  <strong>{{ ag.title }}</strong>
+                  <span v-if="ag.amountLabel" class="muted small tabular-nums">{{ ag.amountLabel }}</span>
+                </div>
+                <div class="row-gap" style="flex-shrink: 0">
+                  <span class="badge badge-degraded">{{ ag.statusLabel }}</span>
+                  <button
+                    class="button button-small button-ghost"
+                    type="button"
+                    @click="emit('navigate', ag.targetTab)"
+                  >
+                    查看
+                  </button>
+                </div>
               </div>
-              <div class="muted small">{{ t.detail }}</div>
             </div>
-            <button
-              class="button button-small button-ghost"
-              type="button"
-              @click="emit('navigate', t.targetTab)"
-            >
-              前往处理
-            </button>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <!-- 2. 近期日程时间轴 -->
+        <!-- 待办：按紧急度排序，讲要做什么 -->
+        <section class="card stack">
+          <div class="card-header">
+            <h3 class="card-title">待处理事项（{{ data.todosTotal }}）</h3>
+          </div>
+          <p v-if="data.todos.length === 0" class="notice">暂无待处理事项。</p>
+          <div v-else class="stack">
+            <div v-for="t in data.todos" :key="t.id" class="list-item">
+              <div style="min-width: 0; flex: 1">
+                <div class="row-gap" style="flex-wrap: wrap">
+                  <span
+                    class="badge"
+                    :class="
+                      t.urgency === 'high'
+                        ? 'badge-err'
+                        : t.urgency === 'medium'
+                          ? 'badge-degraded'
+                          : 'badge-muted'
+                    "
+                  >
+                    {{ t.urgency === "high" ? "紧急" : t.urgency === "medium" ? "待办" : "提示" }}
+                  </span>
+                  <strong>{{ t.title }}</strong>
+                </div>
+                <div class="muted small tabular-nums">{{ t.detail }}</div>
+              </div>
+              <button
+                class="button button-small"
+                :class="{ 'button-ghost': t.urgency !== 'high' }"
+                type="button"
+                @click="emit('navigate', t.targetTab)"
+              >
+                {{ t.urgency === "high" ? "立即处理" : "前往处理" }}
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 订阅、合租与账户概览 -->
       <section class="card stack">
         <div class="card-header">
-          <h3 class="card-title">未来 {{ data.windowDays }} 天日程（{{ data.agenda.length }}）</h3>
-          <select v-model="agendaKind" style="width: auto" @change="loadOverview">
-            <option value="all">全部事件</option>
-            <option value="renewal">续费应付</option>
-            <option value="receivable">合租收款</option>
-            <option value="member_change">成员变动</option>
-          </select>
-        </div>
-        <p v-if="data.agenda.length === 0" class="notice">
-          未来 {{ data.windowDays }} 天内暂无待处理日程。
-        </p>
-        <div v-else class="stack">
-          <div v-for="ag in data.agenda" :key="ag.id" class="list-item">
-            <div class="row-gap" style="flex-wrap: wrap; min-width: 0; flex: 1">
-              <span class="badge badge-muted">{{ ag.date }}</span>
-              <strong>{{ ag.title }}</strong>
-              <span v-if="ag.amountLabel" class="muted small">{{ ag.amountLabel }}</span>
-              <span class="badge badge-degraded">{{ ag.statusLabel }}</span>
-            </div>
-            <button
-              class="button button-small button-ghost"
-              type="button"
-              @click="emit('navigate', ag.targetTab)"
-            >
-              前往处理
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <!-- 3. 订阅、合租与本月财务摘要 -->
-      <section class="card stack">
-        <div class="card-header">
-          <h3 class="card-title">订阅、合租与本月财务摘要（按账期分摊）</h3>
+          <h3 class="card-title">业务与财务摘要（按账期分摊）</h3>
           <button
             class="button button-small button-ghost"
             type="button"
@@ -188,24 +381,11 @@ onMounted(() => {
             </dd>
           </div>
           <div class="item">
-            <dt>本月支出 / 合租净收入 / 实际净支出 ({{ data.monthFinance.baseCurrency }})</dt>
+            <dt>本月支出 / 合租净收入 ({{ data.monthFinance.baseCurrency }})</dt>
             <dd>
-              支出 {{ fmtBase(data.monthFinance.costBase.totalMinor, data.monthFinance.baseCurrency) }}
-              <span v-if="data.monthFinance.costBase.inferredMinor > 0" class="muted small">
-                (含推定 {{ fmtBase(data.monthFinance.costBase.inferredMinor, data.monthFinance.baseCurrency) }})
-              </span>
-              · 收入 {{ fmtBase(data.monthFinance.netIncomeBase.totalMinor, data.monthFinance.baseCurrency) }}
-              · 净支出 {{ fmtBase(data.monthFinance.selfCostBaseMinor, data.monthFinance.baseCurrency) }}
-            </dd>
-          </div>
-          <div class="item">
-            <dt>成本覆盖率</dt>
-            <dd>
-              {{
-                data.monthFinance.coverageRatioPercent === null
-                  ? "不适用（支出为 0 或含未折算外币）"
-                  : `${data.monthFinance.coverageRatioPercent}%`
-              }}
+              {{ fmtBase(data.monthFinance.costBase.totalMinor, data.monthFinance.baseCurrency) }}
+              /
+              {{ fmtBase(data.monthFinance.netIncomeBase.totalMinor, data.monthFinance.baseCurrency) }}
             </dd>
           </div>
           <div class="item">
@@ -217,35 +397,32 @@ onMounted(() => {
             </dd>
           </div>
           <div class="item">
-            <dt>待收应收（按原币）</dt>
+            <dt>待收应收 / 已逾期应收（按原币）</dt>
             <dd>
               <span v-if="data.carSummary.pendingReceivableByCurrency.length === 0">暂无待收</span>
               <span
                 v-for="r in data.carSummary.pendingReceivableByCurrency"
                 :key="r.currencyCode"
-                style="margin-right: 0.75rem"
+                style="margin-right: 0.55rem"
               >
                 {{ fmtMoney(r.minor, r.currencyCode) }}
               </span>
-            </dd>
-          </div>
-          <div class="item">
-            <dt>已逾期应收（按原币）</dt>
-            <dd>
-              <span v-if="data.carSummary.overdueReceivableByCurrency.length === 0">无逾期</span>
-              <span
-                v-for="r in data.carSummary.overdueReceivableByCurrency"
-                :key="r.currencyCode"
-                style="margin-right: 0.75rem"
-              >
-                {{ fmtMoney(r.minor, r.currencyCode) }}
-              </span>
+              <template v-if="data.carSummary.overdueReceivableByCurrency.length > 0">
+                · 逾期
+                <span
+                  v-for="r in data.carSummary.overdueReceivableByCurrency"
+                  :key="r.currencyCode"
+                  class="badge badge-err"
+                  style="margin-left: 0.35rem"
+                >
+                  {{ fmtMoney(r.minor, r.currencyCode) }}
+                </span>
+              </template>
             </dd>
           </div>
         </dl>
       </section>
 
-      <!-- 4. 账户资金与缺口概览 -->
       <section class="card stack">
         <div class="card-header">
           <h3 class="card-title">账户资金与未来 {{ data.windowDays }} 天预测</h3>

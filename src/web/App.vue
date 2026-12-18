@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import type { HealthStatusData, SessionStatusData, ThemePreference } from "../shared/api";
 import {
   ApiClientError,
@@ -9,43 +9,83 @@ import {
 } from "./api/client";
 import { fetchHealthStatus } from "./api/health";
 import BillReminderTicker from "./components/BillReminderTicker.vue";
+import NavIcon from "./components/NavIcon.vue";
 import AuthGateView from "./views/AuthGateView.vue";
 import BillsView from "./views/BillsView.vue";
 import CarsMembersView from "./views/CarsMembersView.vue";
-import FundsView from "./views/FundsView.vue";
 import FinanceView from "./views/FinanceView.vue";
+import FundsView from "./views/FundsView.vue";
 import NotificationsView from "./views/NotificationsView.vue";
 import OverviewView from "./views/OverviewView.vue";
 import SettingsView from "./views/SettingsView.vue";
 import SubscriptionsView from "./views/SubscriptionsView.vue";
 
+type PageTab =
+  | "overview"
+  | "subscriptions"
+  | "cars"
+  | "bills"
+  | "funds"
+  | "finance"
+  | "notifications"
+  | "settings";
+
+const PAGE_LABELS: Record<PageTab, string> = {
+  overview: "概览",
+  subscriptions: "订阅",
+  cars: "合租",
+  bills: "账单",
+  funds: "资金",
+  finance: "财务",
+  notifications: "通知与调度",
+  settings: "系统设置",
+};
+
+const NAV_GROUPS: Array<{ title: string; items: Array<{ id: PageTab; label: string }> }> = [
+  {
+    title: "业务",
+    items: [
+      { id: "subscriptions", label: "订阅" },
+      { id: "cars", label: "合租" },
+    ],
+  },
+  {
+    title: "财务",
+    items: [
+      { id: "bills", label: "账单" },
+      { id: "funds", label: "资金" },
+      { id: "finance", label: "财务" },
+    ],
+  },
+  {
+    title: "系统",
+    items: [
+      { id: "notifications", label: "通知与调度" },
+      { id: "settings", label: "系统设置" },
+    ],
+  },
+];
+
 const loading = ref(true);
 const health = ref<HealthStatusData | null>(null);
 const session = ref<SessionStatusData | null>(null);
 const bootError = ref<string | null>(null);
-const activePage = ref<
-  "overview" | "subscriptions" | "cars" | "bills" | "funds" | "finance" | "notifications" | "settings"
->("overview");
+const activePage = ref<PageTab>("overview");
+const mobileMenuOpen = ref(false);
 const tickerRefreshKey = ref(0);
 const pendingBillFocusId = ref<string | null>(null);
+
+const activePageLabel = computed(() => PAGE_LABELS[activePage.value]);
 
 function handleOpenBillFromTicker(billId: string | null): void {
   pendingBillFocusId.value = billId;
   activePage.value = "bills";
+  mobileMenuOpen.value = false;
 }
 
-function handleSwitchPage(
-  page:
-    | "overview"
-    | "subscriptions"
-    | "cars"
-    | "bills"
-    | "funds"
-    | "finance"
-    | "notifications"
-    | "settings",
-): void {
+function handleSwitchPage(page: PageTab): void {
   activePage.value = page;
+  mobileMenuOpen.value = false;
   tickerRefreshKey.value += 1;
 }
 
@@ -106,6 +146,7 @@ function handleAuthenticated(nextSession: SessionStatusData): void {
 }
 
 async function handleLogout(): Promise<void> {
+  mobileMenuOpen.value = false;
   try {
     await submitLogout();
   } catch {
@@ -143,14 +184,28 @@ function handleMaintenanceChanged(enabled: boolean): void {
   }
 }
 
+function handleGlobalEsc(ev: KeyboardEvent): void {
+  if (ev.key === "Escape" && mobileMenuOpen.value) {
+    mobileMenuOpen.value = false;
+  }
+}
+
 onMounted(() => {
+  window.addEventListener("keydown", handleGlobalEsc);
   void bootstrap();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleGlobalEsc);
 });
 </script>
 
 <template>
-  <div class="page">
-    <div v-if="loading" class="card">正在检查 NexSub 服务与会话状态...</div>
+  <div v-if="loading || bootError || !schemaReady || !session?.authenticated" class="page">
+    <div v-if="loading" class="card stack">
+      <span class="skeleton-line" style="width: 35%"></span>
+      <span class="skeleton-line" style="width: 65%"></span>
+    </div>
 
     <div v-else-if="bootError || !schemaReady" class="card stack">
       <div class="card-header">
@@ -181,146 +236,141 @@ onMounted(() => {
     </div>
 
     <AuthGateView
-      v-else-if="!session?.authenticated"
+      v-else
       :initialized="Boolean(session?.initialized)"
       @authenticated="handleAuthenticated"
     />
+  </div>
 
-    <div v-else class="stack">
-      <header class="topbar card">
-        <div class="row-gap">
-          <strong class="brand">NexSub</strong>
-          <nav class="nav">
-            <button
-              type="button"
-              class="nav-btn"
-              :class="{ active: activePage === 'overview' }"
-              @click="handleSwitchPage('overview')"
-            >
-              概览
-            </button>
-            <button
-              type="button"
-              class="nav-btn"
-              :class="{ active: activePage === 'subscriptions' }"
-              @click="handleSwitchPage('subscriptions')"
-            >
-              订阅
-            </button>
-            <button
-              type="button"
-              class="nav-btn"
-              :class="{ active: activePage === 'cars' }"
-              @click="handleSwitchPage('cars')"
-            >
-              合租
-            </button>
-            <button
-              type="button"
-              class="nav-btn"
-              :class="{ active: activePage === 'bills' }"
-              @click="handleSwitchPage('bills')"
-            >
-              账单
-            </button>
-            <button
-              type="button"
-              class="nav-btn"
-              :class="{ active: activePage === 'funds' }"
-              @click="handleSwitchPage('funds')"
-            >
-              资金
-            </button>
-            <button
-              type="button"
-              class="nav-btn"
-              :class="{ active: activePage === 'finance' }"
-              @click="handleSwitchPage('finance')"
-            >
-              财务
-            </button>
-            <button
-              type="button"
-              class="nav-btn"
-              :class="{ active: activePage === 'notifications' }"
-              @click="handleSwitchPage('notifications')"
-            >
-              通知与调度
-            </button>
-            <button
-              type="button"
-              class="nav-btn"
-              :class="{ active: activePage === 'settings' }"
-              @click="handleSwitchPage('settings')"
-            >
-              系统设置
-            </button>
+  <div v-else class="page-wide">
+    <div class="app-shell">
+      <div
+        v-if="mobileMenuOpen"
+        class="drawer-backdrop"
+        @click="mobileMenuOpen = false"
+      />
+
+      <aside class="sidebar" :class="{ open: mobileMenuOpen }" aria-label="主导航">
+        <div class="sidebar-top">
+          <div class="sidebar-header">
+            <strong class="brand">NexSub</strong>
+            <span v-if="session.maintenanceMode" class="badge badge-degraded">维护中</span>
+          </div>
+
+          <nav class="sidebar-nav">
+            <div class="sidebar-group">
+              <button
+                type="button"
+                class="sidebar-link"
+                :class="{ active: activePage === 'overview' }"
+                @click="handleSwitchPage('overview')"
+              >
+                <NavIcon name="overview" />
+                <span>概览</span>
+              </button>
+            </div>
+
+            <div v-for="group in NAV_GROUPS" :key="group.title" class="sidebar-group">
+              <div class="sidebar-group-title">{{ group.title }}</div>
+              <button
+                v-for="item in group.items"
+                :key="item.id"
+                type="button"
+                class="sidebar-link"
+                :class="{ active: activePage === item.id }"
+                @click="handleSwitchPage(item.id)"
+              >
+                <NavIcon :name="item.id" />
+                <span>{{ item.label }}</span>
+              </button>
+            </div>
           </nav>
         </div>
-        <div class="row-gap">
-          <span v-if="session.maintenanceMode" class="badge badge-degraded">
-            只读维护模式
-          </span>
-          <button class="button button-small button-ghost" type="button" @click="handleLogout">
+
+        <div class="sidebar-footer">
+          <button
+            class="button button-small button-ghost"
+            type="button"
+            style="width: 100%"
+            @click="handleLogout"
+          >
             退出登录
           </button>
         </div>
-      </header>
+      </aside>
 
-      <BillReminderTicker
-        :refresh-key="tickerRefreshKey"
-        @open-bill="handleOpenBillFromTicker"
-      />
+      <main class="main-shell">
+        <header class="mobile-topbar">
+          <div class="row-gap">
+            <button
+              type="button"
+              class="button button-small button-ghost"
+              aria-label="打开导航菜单"
+              @click="mobileMenuOpen = !mobileMenuOpen"
+            >
+              ☰
+            </button>
+            <strong class="brand">NexSub</strong>
+            <span class="muted small">· {{ activePageLabel }}</span>
+          </div>
+          <span v-if="session.maintenanceMode" class="badge badge-degraded">只读维护</span>
+        </header>
 
-      <div v-if="session.maintenanceMode" class="warn-box">
-        当前实例处于只读维护模式：除诊断、认证与维护切换外，系统设置及后续业务写入均已暂停。
-      </div>
+        <BillReminderTicker
+          :refresh-key="tickerRefreshKey"
+          @open-bill="handleOpenBillFromTicker"
+        />
 
-      <OverviewView
-        v-if="activePage === 'overview'"
-        @navigate="(tab) => handleSwitchPage(tab)"
-      />
+        <div v-if="session.maintenanceMode" class="warn-box">
+          当前实例处于只读维护模式：除诊断、认证与维护切换外，系统设置及后续业务写入均已暂停。
+        </div>
 
-      <SubscriptionsView
-        v-else-if="activePage === 'subscriptions'"
-        :maintenance-mode="session.maintenanceMode"
-      />
+        <OverviewView
+          v-if="activePage === 'overview'"
+          @navigate="(tab) => handleSwitchPage(tab)"
+        />
 
-      <CarsMembersView
-        v-else-if="activePage === 'cars'"
-        :maintenance-mode="session.maintenanceMode"
-      />
+        <SubscriptionsView
+          v-else-if="activePage === 'subscriptions'"
+          :maintenance-mode="session.maintenanceMode"
+        />
 
-      <BillsView
-        v-else-if="activePage === 'bills'"
-        :maintenance-mode="session.maintenanceMode"
-        :focus-bill-id="pendingBillFocusId"
-        @clear-focus-bill="pendingBillFocusId = null"
-        @bills-changed="tickerRefreshKey += 1"
-      />
+        <CarsMembersView
+          v-else-if="activePage === 'cars'"
+          :maintenance-mode="session.maintenanceMode"
+        />
 
-      <FundsView
-        v-else-if="activePage === 'funds'"
-        :maintenance-mode="session.maintenanceMode"
-      />
+        <BillsView
+          v-else-if="activePage === 'bills'"
+          :maintenance-mode="session.maintenanceMode"
+          :focus-bill-id="pendingBillFocusId"
+          @clear-focus-bill="pendingBillFocusId = null"
+          @bills-changed="tickerRefreshKey += 1"
+        />
 
-      <FinanceView v-else-if="activePage === 'finance'" />
+        <FundsView
+          v-else-if="activePage === 'funds'"
+          :maintenance-mode="session.maintenanceMode"
+        />
 
-      <NotificationsView
-        v-else-if="activePage === 'notifications'"
-        :maintenance-mode="session.maintenanceMode"
-        :automation-paused="health?.checks.automationPaused ?? false"
-        @automation-changed="handleAutomationChanged"
-      />
+        <FinanceView v-else-if="activePage === 'finance'" />
 
-      <SettingsView
-        v-else
-        :maintenance-mode="session.maintenanceMode"
-        @theme-changed="applyTheme"
-        @maintenance-changed="handleMaintenanceChanged"
-        @session-updated="(next) => (session = next)"
-        @logged-out="bootstrap"
-      />
+        <NotificationsView
+          v-else-if="activePage === 'notifications'"
+          :maintenance-mode="session.maintenanceMode"
+          :automation-paused="health?.checks.automationPaused ?? false"
+          @automation-changed="handleAutomationChanged"
+        />
+
+        <SettingsView
+          v-else
+          :maintenance-mode="session.maintenanceMode"
+          @theme-changed="applyTheme"
+          @maintenance-changed="handleMaintenanceChanged"
+          @session-updated="(next) => (session = next)"
+          @logged-out="bootstrap"
+        />
+      </main>
     </div>
   </div>
 </template>
