@@ -71,7 +71,7 @@
    - 居中弹窗处理详情、高频快捷记账直出（含选填手续费）、低频调账/退款/作废按需折叠、标准面值输入、全中文状态徽章、接入分级 `FloatingNotice` 并配合全局 7 天内账单轮播条。
 4. **资金页（已完成改造）**：[FundsView.vue](file:///home/mio/projects/nexsub/src/web/views/FundsView.vue)
    - 模块顺序自上而下：**收款二维码** → **支付账户与余额** → **最近资金流水**；**收款二维码**与**支付账户**采用统一的 `.list-item` 列表结构；`+ 上传二维码`、`+ 新建账户` 及充值（按系统本位币 `baseCurrency` 计算实付成本换算）/校准/编辑/流水/30 天预测全弹窗化。
-5. **系统概览 & 财务页**：`OverviewView.vue`、`FinanceView.vue`
-   - 统一中文术语、金额格式（符号+代码）、清理技术口径描述。
+5. **概览 & 财务页（已完成改造）**：[OverviewView.vue](file:///home/mio/projects/nexsub/src/web/views/OverviewView.vue)、[FinanceView.vue](file:///home/mio/projects/nexsub/src/web/views/FinanceView.vue)、[App.vue](file:///home/mio/projects/nexsub/src/web/App.vue)
+   - 导航栏「系统概览」简化为 **概览**；两页均接入 `FloatingNotice`、全站 `{ showCode: true }` 金额格式化、统一表单 `.field > span` 样式与紧凑排版；移除概览中旧版「待移除平台账号」待办，修复财务预测表原始 JSON 直出与趋势英文粒度显示，并补齐维度统计的缺汇率原币明细展示。
 6. **通知与调度 & 系统设置页**：`NotificationsView.vue`、[SettingsView.vue](file:///home/mio/projects/nexsub/src/web/views/SettingsView.vue)
    - `SettingsView` 已完善「全站币种清单」（支持新增、弹窗编辑名称/符号/排序、停用/启用、安全删除未引用币种）；后续继续接入 `FloatingNotice` 与统一紧凑排版。

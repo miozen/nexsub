@@ -376,8 +376,8 @@ export async function computeFinancialReport(
         row.business_type === "personal"
           ? "个人订阅"
           : row.business_type === "shared_host"
-            ? "自建合租"
-            : "参与合租";
+            ? "我开的车"
+            : "我上的车";
       touchDim(
         dimBiz,
         row.business_type,
@@ -701,7 +701,6 @@ export async function getDashboardOverview(
     pendingClaimsRes,
     openBillsRes,
     accounts,
-    pendingRemovalRes,
     upcomingLeavesRes,
     heartbeat,
     outboxCounts,
@@ -766,21 +765,6 @@ export async function getDashboardOverview(
         due_date: string;
       }>(),
     listAccounts(db),
-    db
-      .prepare(
-        `SELECT mship.id, m.display_name, c.title AS car_title, mship.leave_effective_date
-         FROM memberships mship
-         INNER JOIN members m ON m.id = mship.member_id
-         INNER JOIN cars c ON c.id = mship.car_id
-         WHERE mship.platform_removal_pending = 1
-         ORDER BY mship.leave_effective_date ASC`,
-      )
-      .all<{
-        id: string;
-        display_name: string;
-        car_title: string;
-        leave_effective_date: string | null;
-      }>(),
     db
       .prepare(
         `SELECT mship.id, m.display_name, c.title AS car_title, mship.leave_effective_date
@@ -894,18 +878,6 @@ export async function getDashboardOverview(
     });
   }
 
-  for (const p of pendingRemovalRes.results) {
-    todos.push({
-      id: `todo_rem_${p.id}`,
-      kind: "platform_removal",
-      urgency: "medium",
-      dueDate: p.leave_effective_date,
-      title: `待移除平台账号：${p.display_name}`,
-      detail: `${p.car_title}${p.leave_effective_date ? ` · 离车日 ${p.leave_effective_date}` : ""}`,
-      targetTab: "cars",
-    });
-  }
-
   for (const lv of upcomingLeavesRes.results) {
     agenda.push({
       id: `ag_lv_${lv.id}`,
@@ -960,8 +932,8 @@ export async function getDashboardOverview(
       kind: "system_anomaly",
       urgency: "low",
       dueDate: null,
-      title: "调度心跳异常 / 尚未运行",
-      detail: heartbeat.heartbeatWarning ?? "请检查 Cron 或手动运行",
+      title: "定时任务尚未运行或异常",
+      detail: heartbeat.heartbeatWarning ?? "可前往「通知与调度」手动触发一次",
       targetTab: "notifications",
     });
   }
@@ -971,8 +943,8 @@ export async function getDashboardOverview(
       kind: "system_anomaly",
       urgency: "high",
       dueDate: null,
-      title: "Telegram 消息存在未解决异常",
-      detail: `结果未知 ${outboxCounts.unknown} 条 · 死信 ${outboxCounts.dead} 条`,
+      title: "Telegram 群消息推送存在异常",
+      detail: `状态待核实 ${outboxCounts.unknown} 条 · 发送失败 ${outboxCounts.dead} 条`,
       targetTab: "notifications",
     });
   }

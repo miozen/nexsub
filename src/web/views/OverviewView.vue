@@ -8,6 +8,7 @@ import type {
 import { ApiClientError, getReferenceData } from "../api/client";
 import { formatMinorMoney } from "../api/s02";
 import { getDashboardOverviewApi } from "../api/s05";
+import FloatingNotice from "../components/FloatingNotice.vue";
 
 const emit = defineEmits<{
   navigate: [
@@ -23,9 +24,24 @@ const refData = ref<ReferenceDataBundle | null>(null);
 const windowDays = ref<7 | 15 | 30>(30);
 const agendaKind = ref<AgendaKindFilter>("all");
 
+function fmtMoney(minor: number, cur: string): string {
+  return formatMinorMoney(minor, cur, refData.value?.currencies ?? [], {
+    showCode: true,
+  });
+}
+
 function fmtBase(minor: number | null, cur: string): string {
   if (minor === null) return "含未折算外币（见财务明细）";
-  return formatMinorMoney(minor, cur, refData.value?.currencies ?? []);
+  return fmtMoney(minor, cur);
+}
+
+function formatUpdatedAt(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) {
+    return iso.slice(0, 16).replace("T", " ");
+  }
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
 async function loadOverview(): Promise<void> {
@@ -45,7 +61,7 @@ async function loadOverview(): Promise<void> {
     errorMessage.value =
       err instanceof ApiClientError || err instanceof Error
         ? err.message
-        : "首页概览加载失败";
+        : "概览加载失败";
   } finally {
     loading.value = false;
   }
@@ -58,10 +74,16 @@ onMounted(() => {
 
 <template>
   <div class="stack">
+    <FloatingNotice
+      :error="errorMessage"
+      :notice="null"
+      @clear-error="errorMessage = null"
+    />
+
     <section class="card row-between">
-      <div class="row-gap">
-        <h2 class="card-title">首页待办与近期日程</h2>
-        <span v-if="data" class="muted">生成于 {{ data.generatedAt }}</span>
+      <div class="row-gap" style="flex-wrap: wrap">
+        <h2 class="card-title">待处理事项与近期日程</h2>
+        <span v-if="data" class="muted small">更新于 {{ formatUpdatedAt(data.generatedAt) }}</span>
       </div>
       <div class="row-gap">
         <select v-model="windowDays" style="width: auto" @change="loadOverview">
@@ -70,35 +92,35 @@ onMounted(() => {
           <option :value="30">未来 30 天</option>
         </select>
         <button class="button button-small button-ghost" type="button" :disabled="loading" @click="loadOverview">
-          {{ loading ? "刷新中..." : "手动刷新" }}
+          {{ loading ? "刷新中..." : "刷新" }}
         </button>
       </div>
     </section>
 
-    <div v-if="errorMessage" class="warn-box">
-      概览查询失败：{{ errorMessage }}（不会伪造零值显示）
-    </div>
+    <section v-if="!data && errorMessage" class="card">
+      <p class="notice">概览数据加载失败，请点击右上角「刷新」重试。</p>
+    </section>
 
     <template v-else-if="data">
-      <!-- 1. 待办优先 -->
+      <!-- 1. 待处理事项 -->
       <section class="card stack">
         <div class="card-header">
-          <h3 class="card-title">派生业务待办（总计 {{ data.todosTotal }} 项）</h3>
+          <h3 class="card-title">待处理事项（{{ data.todosTotal }}）</h3>
         </div>
-        <div v-if="data.todos.length === 0" class="notice">
-          当前无待办或系统异常（业务状态变更后待办会自动消失）。
-        </div>
+        <p v-if="data.todos.length === 0" class="notice">暂无待处理事项。</p>
         <div v-else class="stack">
           <div v-for="t in data.todos" :key="t.id" class="list-item">
-            <div>
-              <span
-                class="badge"
-                :class="t.urgency === 'high' ? 'badge-degraded' : 'badge-ok'"
-              >
-                {{ t.urgency === "high" ? "紧急" : t.urgency === "medium" ? "待办" : "提示" }}
-              </span>
-              <strong>{{ t.title }}</strong>
-              <div class="muted">{{ t.detail }}</div>
+            <div style="min-width: 0; flex: 1">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <span
+                  class="badge"
+                  :class="t.urgency === 'high' ? 'badge-degraded' : 'badge-ok'"
+                >
+                  {{ t.urgency === "high" ? "紧急" : t.urgency === "medium" ? "待办" : "提示" }}
+                </span>
+                <strong>{{ t.title }}</strong>
+              </div>
+              <div class="muted small">{{ t.detail }}</div>
             </div>
             <button
               class="button button-small button-ghost"
@@ -122,21 +144,23 @@ onMounted(() => {
             <option value="member_change">成员变动</option>
           </select>
         </div>
-        <div v-if="data.agenda.length === 0" class="muted">
+        <p v-if="data.agenda.length === 0" class="notice">
           未来 {{ data.windowDays }} 天内暂无待处理日程。
-        </div>
+        </p>
         <div v-else class="stack">
           <div v-for="ag in data.agenda" :key="ag.id" class="list-item">
-            <div>
-              <code>{{ ag.date }}</code> · <strong>{{ ag.title }}</strong>
-              <span v-if="ag.amountLabel" class="muted"> · {{ ag.amountLabel }}</span>
+            <div class="row-gap" style="flex-wrap: wrap; min-width: 0; flex: 1">
+              <span class="badge badge-muted">{{ ag.date }}</span>
+              <strong>{{ ag.title }}</strong>
+              <span v-if="ag.amountLabel" class="muted small">{{ ag.amountLabel }}</span>
+              <span class="badge badge-degraded">{{ ag.statusLabel }}</span>
             </div>
             <button
               class="button button-small button-ghost"
               type="button"
               @click="emit('navigate', ag.targetTab)"
             >
-              {{ ag.statusLabel }}
+              前往处理
             </button>
           </div>
         </div>
@@ -145,18 +169,18 @@ onMounted(() => {
       <!-- 3. 订阅、合租与本月财务摘要 -->
       <section class="card stack">
         <div class="card-header">
-          <h3 class="card-title">订阅、合租与本月财务摘要（账期分摊）</h3>
+          <h3 class="card-title">订阅、合租与本月财务摘要（按账期分摊）</h3>
           <button
             class="button button-small button-ghost"
             type="button"
             @click="emit('navigate', 'finance')"
           >
-            进入财务分析
+            进入财务
           </button>
         </div>
         <dl class="grid">
           <div class="item">
-            <dt>进行中订阅（个人 / 自建 / 参与）</dt>
+            <dt>进行中订阅（个人 / 我开的车 / 我上的车）</dt>
             <dd>
               {{ data.subscriptionCounts.personal }} /
               {{ data.subscriptionCounts.sharedHost }} /
@@ -164,14 +188,14 @@ onMounted(() => {
             </dd>
           </div>
           <div class="item">
-            <dt>本月成本 / 合租净收入 / 自担成本 ({{ data.monthFinance.baseCurrency }})</dt>
+            <dt>本月支出 / 合租净收入 / 实际净支出 ({{ data.monthFinance.baseCurrency }})</dt>
             <dd>
-              成本 {{ fmtBase(data.monthFinance.costBase.totalMinor, data.monthFinance.baseCurrency) }}
-              <span v-if="data.monthFinance.costBase.inferredMinor > 0" class="muted">
+              支出 {{ fmtBase(data.monthFinance.costBase.totalMinor, data.monthFinance.baseCurrency) }}
+              <span v-if="data.monthFinance.costBase.inferredMinor > 0" class="muted small">
                 (含推定 {{ fmtBase(data.monthFinance.costBase.inferredMinor, data.monthFinance.baseCurrency) }})
               </span>
               · 收入 {{ fmtBase(data.monthFinance.netIncomeBase.totalMinor, data.monthFinance.baseCurrency) }}
-              · 自担 {{ fmtBase(data.monthFinance.selfCostBaseMinor, data.monthFinance.baseCurrency) }}
+              · 净支出 {{ fmtBase(data.monthFinance.selfCostBaseMinor, data.monthFinance.baseCurrency) }}
             </dd>
           </div>
           <div class="item">
@@ -179,13 +203,13 @@ onMounted(() => {
             <dd>
               {{
                 data.monthFinance.coverageRatioPercent === null
-                  ? "不适用（成本为 0 或未完整折算）"
+                  ? "不适用（支出为 0 或含未折算外币）"
                   : `${data.monthFinance.coverageRatioPercent}%`
               }}
             </dd>
           </div>
           <div class="item">
-            <dt>活跃车 / 可用对外席位 / 待审核申报</dt>
+            <dt>合租车 / 可用席位 / 待审收款申报</dt>
             <dd>
               {{ data.carSummary.activeCars }} 辆 /
               {{ data.carSummary.availableExternalSeats }} 席 /
@@ -196,8 +220,12 @@ onMounted(() => {
             <dt>待收应收（按原币）</dt>
             <dd>
               <span v-if="data.carSummary.pendingReceivableByCurrency.length === 0">暂无待收</span>
-              <span v-for="r in data.carSummary.pendingReceivableByCurrency" :key="r.currencyCode" style="margin-right: 0.75rem">
-                {{ formatMinorMoney(r.minor, r.currencyCode, refData?.currencies ?? []) }}
+              <span
+                v-for="r in data.carSummary.pendingReceivableByCurrency"
+                :key="r.currencyCode"
+                style="margin-right: 0.75rem"
+              >
+                {{ fmtMoney(r.minor, r.currencyCode) }}
               </span>
             </dd>
           </div>
@@ -205,8 +233,12 @@ onMounted(() => {
             <dt>已逾期应收（按原币）</dt>
             <dd>
               <span v-if="data.carSummary.overdueReceivableByCurrency.length === 0">无逾期</span>
-              <span v-for="r in data.carSummary.overdueReceivableByCurrency" :key="r.currencyCode" style="margin-right: 0.75rem">
-                {{ formatMinorMoney(r.minor, r.currencyCode, refData?.currencies ?? []) }}
+              <span
+                v-for="r in data.carSummary.overdueReceivableByCurrency"
+                :key="r.currencyCode"
+                style="margin-right: 0.75rem"
+              >
+                {{ fmtMoney(r.minor, r.currencyCode) }}
               </span>
             </dd>
           </div>
@@ -216,25 +248,25 @@ onMounted(() => {
       <!-- 4. 账户资金与缺口概览 -->
       <section class="card stack">
         <div class="card-header">
-          <h3 class="card-title">账户资金与 {{ data.windowDays }} 天预测</h3>
+          <h3 class="card-title">账户资金与未来 {{ data.windowDays }} 天预测</h3>
           <button
             class="button button-small button-ghost"
             type="button"
             @click="emit('navigate', 'funds')"
           >
-            前往资金管理
+            前往资金
           </button>
         </div>
-        <div v-if="data.accountsOverview.length === 0" class="muted">暂无启用账户。</div>
+        <p v-if="data.accountsOverview.length === 0" class="notice">暂无启用中的账户。</p>
         <div v-else class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
                 <th>账户</th>
                 <th>币种</th>
-                <th>当前账面余额</th>
-                <th>预测支出</th>
-                <th>建议补充 / 首次缺口</th>
+                <th>当前余额</th>
+                <th>预计支出</th>
+                <th>余额状态 / 建议充值</th>
               </tr>
             </thead>
             <tbody>
@@ -244,22 +276,21 @@ onMounted(() => {
                 <td>
                   {{
                     a.balanceEnabled && a.currentBalanceMinor !== null
-                      ? formatMinorMoney(a.currentBalanceMinor, a.currencyCode, refData?.currencies ?? [])
-                      : "未启用余额管理"
+                      ? fmtMoney(a.currentBalanceMinor, a.currencyCode)
+                      : "未追踪余额"
                   }}
                 </td>
                 <td>
                   {{
                     a.balanceEnabled
-                      ? formatMinorMoney(a.projectedOutflowMinor, a.currencyCode, refData?.currencies ?? [])
+                      ? fmtMoney(a.projectedOutflowMinor, a.currencyCode)
                       : "-"
                   }}
                 </td>
                 <td>
                   <span v-if="!a.balanceEnabled" class="muted">-</span>
                   <span v-else-if="a.suggestedTopUpMinor > 0" class="badge badge-degraded">
-                    缺 {{ formatMinorMoney(a.suggestedTopUpMinor, a.currencyCode, refData?.currencies ?? []) }}
-                    ({{ a.firstShortfallDate }})
+                    建议充值 {{ fmtMoney(a.suggestedTopUpMinor, a.currencyCode) }}（{{ a.firstShortfallDate }}）
                   </span>
                   <span v-else class="badge badge-ok">充足</span>
                 </td>

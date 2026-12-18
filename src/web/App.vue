@@ -197,7 +197,7 @@ onMounted(() => {
               :class="{ active: activePage === 'overview' }"
               @click="handleSwitchPage('overview')"
             >
-              系统概览
+              概览
             </button>
             <button
               type="button"
