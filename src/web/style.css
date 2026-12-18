@@ -575,6 +575,8 @@ textarea {
   color: var(--accent-text);
   font-size: 0.86rem;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 

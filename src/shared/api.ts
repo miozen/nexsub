@@ -525,6 +525,8 @@ export type OutboxStatus =
 
 export interface TelegramConfigStatus {
   botTokenConfigured: boolean;
+  botTokenHint: string | null;
+  credentialsSource: "db" | "env" | "none";
   webhookSecretConfigured: boolean;
   botId: string | null;
   botUsername: string | null;
@@ -536,6 +538,13 @@ export interface TelegramConfigStatus {
   webhookVerifiedAt: string | null;
   pinBillsDefault: boolean;
   updatedAt: string;
+}
+
+export interface SaveTelegramCredentialsResult {
+  config: TelegramConfigStatus;
+  botVerified: boolean;
+  webhookRegistered: boolean;
+  warning: string | null;
 }
 
 export interface TelegramTargetItem {

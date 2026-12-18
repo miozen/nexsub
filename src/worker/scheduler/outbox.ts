@@ -11,6 +11,7 @@ import {
   readNotificationRules,
   readTelegramConfig,
   releaseJobLease,
+  resolveTelegramCredentials,
 } from "../db/telegram";
 import type { WorkerBindings } from "../env";
 import { syncBillBatchToTelegram } from "../telegram/batchSync";
@@ -56,7 +57,8 @@ export async function processOutboxQueue(params: {
     skipped: 0,
   };
 
-  const token = params.env.TELEGRAM_BOT_TOKEN?.trim();
+  const creds = await resolveTelegramCredentials(params.db, params.env);
+  const token = creds.botToken;
   if (!token) {
     return summary;
   }

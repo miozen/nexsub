@@ -183,6 +183,26 @@ export class TelegramApiClient {
     return this.invoke<WebhookInfo>("getWebhookInfo", {});
   }
 
+  setWebhook(params: {
+    url: string;
+    secretToken?: string | null;
+    allowedUpdates?: string[];
+  }): Promise<TelegramApiResponse<boolean>> {
+    const payload: Record<string, unknown> = {
+      url: params.url,
+      allowed_updates: params.allowedUpdates ?? [
+        "message",
+        "callback_query",
+        "my_chat_member",
+        "chat_member",
+      ],
+    };
+    if (params.secretToken) {
+      payload.secret_token = params.secretToken;
+    }
+    return this.invoke<boolean>("setWebhook", payload);
+  }
+
   sendMessage(params: {
     chatId: string;
     topicId?: string | null;

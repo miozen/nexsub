@@ -66,7 +66,7 @@ interface InitialMemberDraft {
   privateNote: string;
 }
 
-const activeTab = ref<"host" | "participant">("host");
+const activeTab = ref<"host" | "participant" | "directory">("host");
 const loading = ref(false);
 const saving = ref(false);
 const errorMessage = ref<string | null>(null);
@@ -79,16 +79,14 @@ const memberships = ref<MembershipItem[]>([]);
 const accounts = ref<PaymentAccountItem[]>([]);
 const refData = ref<ReferenceDataBundle | null>(null);
 
-const showEndedMemberships = ref(false);
-const showDirectory = ref(false);
 const showArchivedMembers = ref(false);
 const showArchivedJoined = ref(false);
 const showCreateCarModal = ref(false);
 const showCreateJoinedModal = ref(false);
+const showCreateMemberModal = ref(false);
 
 const todayStr = new Date().toISOString().slice(0, 10);
 const leaveDates = reactive<Record<string, string>>({});
-const bindTgIds = reactive<Record<string, string>>({});
 const joinedResumeDates = reactive<Record<string, string>>({});
 
 // --- 1. 我开的车（一步建车 + 上车）---
@@ -180,15 +178,18 @@ const carJoinForm = reactive({
   cycleInterval: 1,
 });
 
-// 成员通讯录（折叠区）
+// 成员通讯录（独立页签 + 弹窗新建/编辑）
 const memberForm = reactive({
   displayName: "",
+  tgUserId: "",
   note: "",
 });
 const editingMemberId = ref<string | null>(null);
 const editMemberForm = reactive({
   version: 1,
   displayName: "",
+  tgUserId: "",
+  originalTgUserId: "",
   note: "",
 });
 
@@ -349,14 +350,8 @@ const carEditNextPreview = computed(() => {
 
 function membershipsForCar(carId: string): MembershipItem[] {
   return memberships.value.filter(
-    (m) => m.carId === carId && (showEndedMemberships.value || m.status !== "ended"),
+    (m) => m.carId === carId && m.status !== "ended",
   );
-}
-
-function endedCountForCar(carId: string): number {
-  return memberships.value.filter(
-    (m) => m.carId === carId && m.status === "ended",
-  ).length;
 }
 
 const carJoinNextBillPreview = computed(() => {
@@ -856,19 +851,34 @@ async function handleLeave(mship: MembershipItem): Promise<void> {
   }
 }
 
-// --- 成员通讯录（折叠区）---
+// --- 成员通讯录 ---
+function openCreateMemberModal(): void {
+  errorMessage.value = null;
+  notice.value = null;
+  memberForm.displayName = "";
+  memberForm.tgUserId = "";
+  memberForm.note = "";
+  showCreateMemberModal.value = true;
+}
+
 async function handleCreateMember(): Promise<void> {
   saving.value = true;
   errorMessage.value = null;
   notice.value = null;
   try {
-    await createMemberApi({
-      displayName: memberForm.displayName,
-      note: memberForm.note,
+    const created = await createMemberApi({
+      displayName: memberForm.displayName.trim(),
+      note: memberForm.note.trim(),
     });
+    const tgId = memberForm.tgUserId.trim();
+    if (tgId) {
+      await bindTgToMemberApi(created.id, { tgUserId: tgId });
+    }
+    showCreateMemberModal.value = false;
     memberForm.displayName = "";
+    memberForm.tgUserId = "";
     memberForm.note = "";
-    notice.value = "成员已创建。";
+    notice.value = tgId ? "成员已创建并绑定 Telegram。" : "成员已创建。";
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "创建成员失败。";
@@ -883,6 +893,8 @@ function openEditMember(m: MemberItem): void {
   editingMemberId.value = m.id;
   editMemberForm.version = m.version;
   editMemberForm.displayName = m.displayName;
+  editMemberForm.tgUserId = m.tgIdentity?.tgUserId ?? "";
+  editMemberForm.originalTgUserId = m.tgIdentity?.tgUserId ?? "";
   editMemberForm.note = m.note;
 }
 
@@ -895,10 +907,22 @@ async function handleSaveMemberEdit(): Promise<void> {
   try {
     await updateMemberApi(id, {
       expectedVersion: editMemberForm.version,
-      displayName: editMemberForm.displayName,
-      note: editMemberForm.note,
+      displayName: editMemberForm.displayName.trim(),
+      note: editMemberForm.note.trim(),
     });
-    notice.value = `已更新成员「${editMemberForm.displayName}」。`;
+    const nextTg = editMemberForm.tgUserId.trim();
+    const prevTg = editMemberForm.originalTgUserId.trim();
+    if (nextTg !== prevTg) {
+      if (nextTg) {
+        if (prevTg) {
+          await unbindTgFromMemberApi(id);
+        }
+        await bindTgToMemberApi(id, { tgUserId: nextTg });
+      } else if (prevTg) {
+        await unbindTgFromMemberApi(id);
+      }
+    }
+    notice.value = `已更新成员「${editMemberForm.displayName.trim()}」。`;
     editingMemberId.value = null;
     await loadAll();
   } catch (err) {
@@ -922,39 +946,6 @@ async function handleDeleteMember(m: MemberItem): Promise<void> {
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "删除成员失败。";
-  } finally {
-    saving.value = false;
-  }
-}
-
-async function handleBindTg(memberId: string): Promise<void> {
-  const tgUserId = bindTgIds[memberId]?.trim();
-  if (!tgUserId) return;
-  saving.value = true;
-  errorMessage.value = null;
-  notice.value = null;
-  try {
-    await bindTgToMemberApi(memberId, { tgUserId });
-    bindTgIds[memberId] = "";
-    notice.value = "已绑定成员 Telegram 账号。";
-    await loadAll();
-  } catch (err) {
-    errorMessage.value = err instanceof ApiClientError ? err.message : "绑定失败。";
-  } finally {
-    saving.value = false;
-  }
-}
-
-async function handleUnbindTg(memberId: string): Promise<void> {
-  saving.value = true;
-  errorMessage.value = null;
-  notice.value = null;
-  try {
-    await unbindTgFromMemberApi(memberId);
-    notice.value = "已解除 Telegram 绑定。";
-    await loadAll();
-  } catch (err) {
-    errorMessage.value = err instanceof ApiClientError ? err.message : "解绑失败。";
   } finally {
     saving.value = false;
   }
@@ -1251,6 +1242,7 @@ function handleEscKey(e: KeyboardEvent): void {
   if (e.key !== "Escape") return;
   if (showCreateCarModal.value) showCreateCarModal.value = false;
   if (showCreateJoinedModal.value) showCreateJoinedModal.value = false;
+  if (showCreateMemberModal.value) showCreateMemberModal.value = false;
   if (addingMemberCarId.value) addingMemberCarId.value = null;
   if (editingCarId.value) editingCarId.value = null;
   if (editingMemberId.value) editingMemberId.value = null;
@@ -1294,6 +1286,14 @@ onBeforeUnmount(() => {
       >
         我上的车 ({{ visibleJoinedShares.length }})
       </button>
+      <button
+        type="button"
+        class="tab"
+        :class="{ 'tab-active': activeTab === 'directory' }"
+        @click="activeTab = 'directory'"
+      >
+        成员通讯录 ({{ activeMembers.length }})
+      </button>
     </div>
 
     <!-- ================= 页签 1：我开的车（列表优先 + 弹窗建车） ================= -->
@@ -1310,14 +1310,6 @@ onBeforeUnmount(() => {
               @click="openCreateCarModal"
             >
               + 新建合租车
-            </button>
-            <button
-              v-if="memberships.some((m) => m.status === 'ended')"
-              class="button button-small button-ghost"
-              type="button"
-              @click="showEndedMemberships = !showEndedMemberships"
-            >
-              {{ showEndedMemberships ? "隐藏已下车" : "显示已下车" }}
             </button>
             <button class="button button-small button-ghost" type="button" @click="loadAll">
               刷新
@@ -1433,138 +1425,15 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div v-else class="muted small">
-              {{ endedCountForCar(car.id) > 0 ? "当前无在车成员（可点击上方“显示已下车”查看历史）。" : "暂无合组成员，点击右侧「+ 成员上车」添加。" }}
+              当前无在车成员，点击右侧「+ 成员上车」添加。
             </div>
           </div>
         </div>
       </section>
-
-      <!-- 成员通讯录（折叠区） -->
-      <section class="card stack">
-        <div class="card-header">
-          <h2 class="card-title">成员通讯录 ({{ members.length }})</h2>
-          <div class="row-gap">
-            <button
-              v-if="showDirectory && archivedMembersCount > 0"
-              class="button button-small button-ghost"
-              type="button"
-              @click="showArchivedMembers = !showArchivedMembers"
-            >
-              {{
-                showArchivedMembers
-                  ? `隐藏已归档 (${archivedMembersCount})`
-                  : `显示已归档 (${archivedMembersCount})`
-              }}
-            </button>
-            <button
-              class="button button-small button-ghost"
-              type="button"
-              @click="showDirectory = !showDirectory"
-            >
-              {{ showDirectory ? "收起通讯录" : "展开管理 / 绑定 Telegram" }}
-            </button>
-          </div>
-        </div>
-
-        <template v-if="showDirectory">
-          <form class="inline-form" @submit.prevent="handleCreateMember">
-            <input
-              v-model="memberForm.displayName"
-              placeholder="成员名称"
-              required
-              :disabled="props.maintenanceMode"
-            />
-            <input
-              v-model="memberForm.note"
-              placeholder="备注（选填）"
-              :disabled="props.maintenanceMode"
-            />
-            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
-              新建成员
-            </button>
-          </form>
-
-          <div v-if="visibleMembers.length === 0" class="muted">暂无成员记录。</div>
-          <div v-else class="stack">
-            <template v-for="m in visibleMembers" :key="m.id">
-              <div class="list-item" :class="{ inactive: m.isArchived }">
-                <div class="stack" style="gap: 0.2rem; flex: 1">
-                  <div class="row-gap" style="flex-wrap: wrap">
-                    <strong>{{ m.displayName }}</strong>
-                    <span :class="m.isArchived ? 'badge badge-muted' : 'badge badge-ok'">
-                      {{ m.isArchived ? "已归档" : "正常" }}
-                    </span>
-                  </div>
-                  <div class="muted small">
-                    {{
-                      m.tgIdentity
-                        ? `已绑定 Telegram（ID：${m.tgIdentity.tgUserId}）`
-                        : "未绑定 Telegram"
-                    }}
-                    <template v-if="m.note"> · 备注：{{ m.note }}</template>
-                  </div>
-                </div>
-                <div class="actions-row">
-                  <button
-                    v-if="!m.isArchived"
-                    class="button button-small button-ghost"
-                    type="button"
-                    :disabled="saving || props.maintenanceMode"
-                    @click="openEditMember(m)"
-                  >
-                    编辑
-                  </button>
-                  <template v-if="!m.tgIdentity && !m.isArchived">
-                    <input
-                      v-model="bindTgIds[m.id]"
-                      placeholder="输入 Telegram 数字 ID"
-                      style="width: 165px"
-                      :disabled="props.maintenanceMode"
-                    />
-                    <button
-                      class="button button-small button-ghost"
-                      type="button"
-                      :disabled="saving || props.maintenanceMode || !bindTgIds[m.id]"
-                      @click="handleBindTg(m.id)"
-                    >
-                      绑定 TG
-                    </button>
-                  </template>
-                  <button
-                    v-else-if="m.tgIdentity"
-                    class="button button-small button-ghost"
-                    type="button"
-                    :disabled="saving || props.maintenanceMode"
-                    @click="handleUnbindTg(m.id)"
-                  >
-                    解绑 TG
-                  </button>
-                  <button
-                    class="button button-small button-ghost"
-                    type="button"
-                    :disabled="saving || props.maintenanceMode"
-                    @click="handleArchiveMember(m)"
-                  >
-                    {{ m.isArchived ? "恢复" : "归档" }}
-                  </button>
-                  <button
-                    class="button button-small button-danger"
-                    type="button"
-                    :disabled="saving || props.maintenanceMode"
-                    @click="handleDeleteMember(m)"
-                  >
-                    删除
-                  </button>
-                </div>
-              </div>
-            </template>
-          </div>
-        </template>
-      </section>
     </template>
 
     <!-- ================= 页签 2：我上的车（列表优先 + 弹窗添加） ================= -->
-    <template v-else>
+    <template v-else-if="activeTab === 'participant'">
       <section class="card stack">
         <div class="card-header">
           <h2 class="card-title">我上的车 ({{ visibleJoinedShares.length }})</h2>
@@ -1691,6 +1560,94 @@ onBeforeUnmount(() => {
               </div>
             </article>
           </template>
+        </div>
+      </section>
+    </template>
+
+    <!-- ================= 页签 3：成员通讯录（列表优先 + 弹窗新建） ================= -->
+    <template v-else>
+      <section class="card stack">
+        <div class="card-header">
+          <h2 class="card-title">成员通讯录 ({{ visibleMembers.length }})</h2>
+          <div class="row-gap">
+            <button
+              class="button button-small"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="openCreateMemberModal"
+            >
+              + 新建成员
+            </button>
+            <button
+              v-if="archivedMembersCount > 0"
+              class="button button-small button-ghost"
+              type="button"
+              @click="showArchivedMembers = !showArchivedMembers"
+            >
+              {{
+                showArchivedMembers
+                  ? `隐藏已归档 (${archivedMembersCount})`
+                  : `显示已归档 (${archivedMembersCount})`
+              }}
+            </button>
+            <button class="button button-small button-ghost" type="button" @click="loadAll">
+              刷新
+            </button>
+          </div>
+        </div>
+
+        <div v-if="loading" class="muted">加载中...</div>
+        <div v-else-if="visibleMembers.length === 0" class="muted">暂无成员记录，点击右上角「+ 新建成员」添加。</div>
+        <div v-else class="stack">
+          <div
+            v-for="m in visibleMembers"
+            :key="m.id"
+            class="list-item"
+            :class="{ inactive: m.isArchived }"
+          >
+            <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <strong>{{ m.displayName }}</strong>
+                <span :class="m.isArchived ? 'badge badge-muted' : 'badge badge-ok'">
+                  {{ m.isArchived ? "已归档" : "正常" }}
+                </span>
+                <span v-if="m.tgIdentity" class="badge badge-muted">
+                  TG: {{ m.tgIdentity.tgUserId }}
+                </span>
+              </div>
+              <div class="muted small">
+                {{ m.tgIdentity ? "已绑定 Telegram（支持群内一键确认付款）" : "未绑定 Telegram" }}
+                <template v-if="m.note"> · 备注：{{ m.note }}</template>
+              </div>
+            </div>
+            <div class="actions-row">
+              <button
+                v-if="!m.isArchived"
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="openEditMember(m)"
+              >
+                编辑
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleArchiveMember(m)"
+              >
+                {{ m.isArchived ? "恢复" : "归档" }}
+              </button>
+              <button
+                class="button button-small button-danger"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleDeleteMember(m)"
+              >
+                删除
+              </button>
+            </div>
+          </div>
         </div>
       </section>
     </template>
@@ -2459,6 +2416,70 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- 弹窗 3A：新建成员（含 Telegram ID） -->
+    <div
+      v-if="showCreateMemberModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showCreateMemberModal = false"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <h3 class="card-title">新建成员</h3>
+          <button
+            class="floating-toast-close"
+            type="button"
+            aria-label="关闭新建成员弹窗"
+            @click="showCreateMemberModal = false"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleCreateMember">
+          <div class="form-grid">
+            <label class="field">
+              <span>成员名称 *</span>
+              <input
+                v-model="memberForm.displayName"
+                placeholder="例如：张三"
+                required
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+            <label class="field">
+              <span>Telegram ID（选填，纯数字）</span>
+              <input
+                v-model="memberForm.tgUserId"
+                placeholder="例如：123456789"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+            <label class="field full-span">
+              <span>备注（选填）</span>
+              <input
+                v-model="memberForm.note"
+                placeholder="选填说明"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+          </div>
+          <div class="actions-row">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+              {{ saving ? "保存中..." : "创建成员" }}
+            </button>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              @click="showCreateMemberModal = false"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <!-- 弹窗 3：编辑成员 -->
     <div
       v-if="editingMember"
@@ -2482,7 +2503,7 @@ onBeforeUnmount(() => {
         <form class="modal-body" @submit.prevent="handleSaveMemberEdit">
           <div class="form-grid">
             <label class="field">
-              <span>成员名称</span>
+              <span>成员名称 *</span>
               <input
                 v-model="editMemberForm.displayName"
                 required
@@ -2490,7 +2511,15 @@ onBeforeUnmount(() => {
               />
             </label>
             <label class="field">
-              <span>备注</span>
+              <span>Telegram ID（选填，留空即解绑）</span>
+              <input
+                v-model="editMemberForm.tgUserId"
+                placeholder="输入纯数字 Telegram ID"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+            <label class="field full-span">
+              <span>备注（选填）</span>
               <input v-model="editMemberForm.note" :disabled="props.maintenanceMode" />
             </label>
           </div>

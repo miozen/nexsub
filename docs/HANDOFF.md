@@ -7,14 +7,14 @@
 
 ## 1. 当前项目真实状态快照
 
-- **代码阶段**：S01.1–S06 全量核心功能已开发并合入 `main` 上线实测；随后围绕真实使用反馈完成了业务精简（Schema 升至 `v9`）与全站前端 UI/术语改造（8/8 页面与全站侧边栏壳层已全部完成）。
+- **代码阶段**：S01.1–S06 全量核心功能已开发并合入 `main` 上线实测；随后围绕真实使用反馈完成了业务精简（Schema 升至 `v10`）与全站前端 UI/术语改造（8/8 页面与全站侧边栏壳层已全部完成）。
 - **分支与仓库**：
   - GitHub 仓库：`https://github.com/miozen/nexsub`（若本地 HTTPS/SSH 22 端口受限，可使用 `ssh://git@ssh.github.com:443/miozen/nexsub.git`）。
   - `dev`：日常开发分支（所有改动先在 `dev` 提交并通过检查）。
   - `main`：生产稳定分支，绑定 **Cloudflare Workers Builds GitHub 原生集成**，合入推送即在云端自动打包并部署 Worker + Static Assets。
 - **运行架构与线上资源**：
   - 单 Cloudflare Worker（`nexsub`，兼容日期 `2026-12-08`）+ Worker Static Assets + 单 D1 数据库（`nexsub-db`，`database_id`: `60cf9e6d-b511-441c-be04-dd409011d8c3`）+ 单 Cron（`0 * * * *`）。
-  - 数据库当前迁移：`migrations/0001` ～ `0009`（`EXPECTED_SCHEMA_VERSION = "9"`），配置在 [wrangler.jsonc](../wrangler.jsonc)。
+  - 数据库当前迁移：`migrations/0001` ～ `0010`（`EXPECTED_SCHEMA_VERSION = "10"`），配置在 [wrangler.jsonc](../wrangler.jsonc)。
 
 ---
 

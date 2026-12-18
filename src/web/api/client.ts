@@ -215,6 +215,13 @@ export function updateCategoryItem(
   );
 }
 
+export function deleteCategoryItem(id: string): Promise<ReferenceDataBundle> {
+  return requestJson<ReferenceDataBundle>(
+    `/api/v1/reference-data/categories/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+}
+
 export function createPlatformItem(payload: {
   name: string;
   categoryId?: string | null;
@@ -240,6 +247,13 @@ export function updatePlatformItem(
   return requestJson<ReferenceDataBundle>(
     `/api/v1/reference-data/platforms/${encodeURIComponent(id)}`,
     { method: "PATCH", body: payload },
+  );
+}
+
+export function deletePlatformItem(id: string): Promise<ReferenceDataBundle> {
+  return requestJson<ReferenceDataBundle>(
+    `/api/v1/reference-data/platforms/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
   );
 }
 
@@ -291,6 +305,13 @@ export function updateRegionItem(
   return requestJson<ReferenceDataBundle>(
     `/api/v1/reference-data/regions/${encodeURIComponent(id)}`,
     { method: "PATCH", body: payload },
+  );
+}
+
+export function deleteRegionItem(id: string): Promise<ReferenceDataBundle> {
+  return requestJson<ReferenceDataBundle>(
+    `/api/v1/reference-data/regions/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
   );
 }
 

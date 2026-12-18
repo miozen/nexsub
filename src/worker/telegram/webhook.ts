@@ -7,6 +7,7 @@ import {
   consumeAdminBindCode,
   readTelegramConfig,
   recordTelegramMemberDiscovery,
+  resolveTelegramCredentials,
   upsertTelegramTarget,
 } from "../db/telegram";
 import { resolveRuntimeConfig, type WorkerBindings } from "../env";
@@ -47,8 +48,18 @@ export async function handleTelegramWebhookRequest(params: {
 }): Promise<WebhookHandleResult> {
   const { request, env, transport } = params;
 
-  const botToken = env.TELEGRAM_BOT_TOKEN?.trim();
-  const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET?.trim();
+  if (!env.DB) {
+    return {
+      httpStatus: 503,
+      ok: false,
+      code: "MAINTENANCE_MODE",
+      message: "数据库未绑定，Webhook 暂停写入。",
+    };
+  }
+
+  const creds = await resolveTelegramCredentials(env.DB, env);
+  const botToken = creds.botToken;
+  const webhookSecret = creds.webhookSecret;
   if (!botToken || !webhookSecret) {
     return {
       httpStatus: 503,

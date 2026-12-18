@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import type {
   CarItem,
+  CarNotificationConfigItem,
   JobRunItem,
   MessageTemplateConfig,
   MessageTheme,
@@ -19,13 +20,11 @@ import { ApiClientError } from "../api/client";
 import { listCarsApi } from "../api/s02";
 import { listQrAssetsApi, uploadQrAssetApi } from "../api/s03";
 import {
-  clearTelegramAdminBindingApi,
-  createTelegramBindCodeApi,
   createTelegramTargetApi,
-  getCarNotificationConfigApi,
   getMessageTemplateApi,
   getNotificationRulesApi,
   getTelegramStatusApi,
+  listCarNotificationConfigsApi,
   listJobRunsApi,
   listOutboxEventsApi,
   listTelegramDiscoveriesApi,
@@ -37,6 +36,7 @@ import {
   runManualOpsJobApi,
   runTelegramDiagnosticsApi,
   saveCarNotificationConfigApi,
+  saveTelegramCredentialsApi,
   sendTargetRegisterPromptApi,
   testSendMessageTemplateApi,
   toggleAutomationPausedApi,
@@ -68,13 +68,20 @@ const statusData = ref<TelegramModuleStatusData | null>(null);
 const targets = ref<TelegramTargetItem[]>([]);
 const discoveries = ref<TelegramDiscoveryItem[]>([]);
 const cars = ref<CarItem[]>([]);
+const carConfigs = ref<Record<string, CarNotificationConfigItem>>({});
 const qrAssets = ref<QrAssetItem[]>([]);
 const outbox = ref<OutboxEventItem[]>([]);
 const jobRuns = ref<JobRunItem[]>([]);
 const diagnostics = ref<TelegramDiagnosticsResult | null>(null);
 
-const bindCodeResult = ref<{ code: string; expiresAt: string } | null>(null);
+// 机器人直配弹窗（输入 Bot Token + 管理员 TG ID 保存即完成绑定）
+const showBotConfigModal = ref(false);
+const botConfigForm = reactive({
+  botToken: "",
+  adminTgUserId: "",
+});
 
+// 添加合租群弹窗
 const showAddTargetModal = ref(false);
 const targetForm = reactive({
   chatId: "",
@@ -84,7 +91,8 @@ const targetForm = reactive({
   topicTitle: "",
 });
 
-const selectedCarId = ref("");
+// 配置合租车通知弹窗
+const editingCar = ref<CarItem | null>(null);
 const carConfigForm = reactive({
   targetId: "",
   qrAssetIds: [] as string[],
@@ -97,13 +105,24 @@ const carConfigForm = reactive({
   hideOptionalSummary: false,
   notifyEnabled: true,
 });
+const mergeQrLabel = ref("合租多码合并图");
+const mergePreviewUrl = ref<string | null>(null);
 
 const rulesForm = ref<NotificationRulesConfig | null>(null);
 const templateForm = ref<MessageTemplateConfig | null>(null);
 const previewResult = ref<RenderedBatchPreview | null>(null);
 
-const mergeQrLabel = ref("合租多码合并图");
-const mergePreviewUrl = ref<string | null>(null);
+const targetMap = computed(() => {
+  const m = new Map<string, TelegramTargetItem>();
+  for (const t of targets.value) m.set(t.id, t);
+  return m;
+});
+
+const carMap = computed(() => {
+  const m = new Map<string, CarItem>();
+  for (const c of cars.value) m.set(c.id, c);
+  return m;
+});
 
 const pendingQueueTotal = computed(() => {
   if (!statusData.value) return 0;
@@ -136,6 +155,12 @@ function discoverySourceLabel(source: TelegramDiscoveryItem["source"]): string {
   }
 }
 
+function themeLabel(theme: MessageTheme | null | undefined): string {
+  if (theme === "attendant") return "乘务员主题";
+  if (theme === "plain") return "普通账单主题";
+  return "跟随系统默认";
+}
+
 function outboxStatusLabel(status: OutboxStatus): string {
   switch (status) {
     case "pending":
@@ -147,7 +172,7 @@ function outboxStatusLabel(status: OutboxStatus): string {
     case "retry":
       return "待重试";
     case "unknown":
-      return "结果未知";
+      return "状态待确认";
     case "dead":
       return "发送失败";
     case "cancelled":
@@ -172,6 +197,7 @@ function outboxStatusBadgeClass(status: OutboxStatus): string {
 function outboxEventTypeLabel(eventType: string): string {
   const map: Record<string, string> = {
     bill_batch_sync: "合租账单群同步",
+    "bill_batch.manual_sync": "合租账单手动同步",
     bill_batch_created: "合租首次出账通知",
     car_bill_notify: "合租账单通知",
     bill_reminder: "合租账单催款",
@@ -180,28 +206,38 @@ function outboxEventTypeLabel(eventType: string): string {
     low_balance_alert: "账户余额缺口预警",
     claim_pending_alert: "付款待审核提醒",
     daily_digest: "每日待办摘要",
+    "admin.reminder": "管理员私聊提醒",
     admin_alert: "管理员异常提醒",
     backup_dm: "自动加密备份",
-    register_prompt: "群成员登记引导",
+    register_prompt: "群成员登记入口",
   };
   return map[eventType] ?? eventType;
+}
+
+function resolveOutboxTargetLabel(item: OutboxEventItem): string {
+  if (item.targetType === "admin") return "管理员私聊";
+  const t = targetMap.value.get(item.targetId);
+  if (t) return t.topicTitle ? `${t.title} / ${t.topicTitle}` : t.title;
+  const c = carMap.value.get(item.targetId);
+  if (c) return c.title;
+  return item.targetType === "bill_batch" ? "合租账单批次" : "通知目标";
 }
 
 function jobRunKindLabel(kind: JobRunItem["runKind"]): string {
   switch (kind) {
     case "cron":
-      return "定时调度";
+      return "自动执行";
     case "manual_cron":
-      return "手动调度";
+      return "手动执行";
     case "manual_outbox":
-      return "手动重发队列";
+      return "手动补发";
   }
 }
 
 function jobRunStatusLabel(status: string): string {
   switch (status) {
     case "running":
-      return "运行中";
+      return "执行中";
     case "succeeded":
       return "成功";
     case "partial_failed":
@@ -209,11 +245,11 @@ function jobRunStatusLabel(status: string): string {
     case "failed":
       return "失败";
     case "skipped_paused":
-      return "已跳过（自动化已暂停）";
+      return "已跳过（自动任务已暂停）";
     case "skipped_maintenance":
-      return "已跳过（只读维护）";
+      return "已跳过（维护模式）";
     case "skipped_lease":
-      return "已跳过（并发执行中）";
+      return "已跳过（任务执行中）";
     default:
       return status;
   }
@@ -244,6 +280,14 @@ function previewModeLabel(mode: RenderedBatchPreview["mode"]): string {
   }
 }
 
+function carTargetSummary(carId: string): string {
+  const cfg = carConfigs.value[carId];
+  if (!cfg || !cfg.targetId) return "未绑定合租群（仅后台管理）";
+  const t = targetMap.value.get(cfg.targetId);
+  if (!t) return "已绑定群组";
+  return t.topicTitle ? `${t.title} / ${t.topicTitle}` : t.title;
+}
+
 function showError(err: unknown): void {
   errorMessage.value =
     err instanceof ApiClientError || err instanceof Error ? err.message : "操作失败，请重试。";
@@ -253,11 +297,12 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   errorMessage.value = null;
   try {
-    const [st, tgts, disc, carList, qrs, rules, tpl, ob, runs] = await Promise.all([
+    const [st, tgts, disc, carList, cfgList, qrs, rules, tpl, ob, runs] = await Promise.all([
       getTelegramStatusApi(),
       listTelegramTargetsApi(),
       listTelegramDiscoveriesApi(),
       listCarsApi(),
+      listCarNotificationConfigsApi(),
       listQrAssetsApi(),
       getNotificationRulesApi(),
       getMessageTemplateApi(),
@@ -268,15 +313,16 @@ async function loadAll(): Promise<void> {
     targets.value = tgts;
     discoveries.value = disc;
     cars.value = carList;
+    const cfgMap: Record<string, CarNotificationConfigItem> = {};
+    for (const cfg of cfgList) {
+      cfgMap[cfg.carId] = cfg;
+    }
+    carConfigs.value = cfgMap;
     qrAssets.value = qrs;
     rulesForm.value = rules;
     templateForm.value = tpl;
     outbox.value = ob;
     jobRuns.value = runs;
-    if (!selectedCarId.value && carList.length > 0 && carList[0]) {
-      selectedCarId.value = carList[0].id;
-      await loadCarConfig(carList[0].id);
-    }
   } catch (err) {
     showError(err);
   } finally {
@@ -284,32 +330,31 @@ async function loadAll(): Promise<void> {
   }
 }
 
-async function loadCarConfig(carId: string): Promise<void> {
-  if (!carId) return;
-  try {
-    const cfg = await getCarNotificationConfigApi(carId);
-    carConfigForm.targetId = cfg.targetId ?? "";
-    carConfigForm.qrAssetIds = [...cfg.qrAssetIds];
-    carConfigForm.themeOverride = cfg.themeOverride ?? "";
-    carConfigForm.pinBillOverride =
-      cfg.pinBillOverride === null ? "" : cfg.pinBillOverride ? "true" : "false";
-    carConfigForm.customTitle = cfg.customTitle;
-    carConfigForm.customOpening = cfg.customOpening;
-    carConfigForm.customClosing = cfg.customClosing;
-    carConfigForm.customSalutation = cfg.customSalutation;
-    carConfigForm.hideOptionalSummary = cfg.hideOptionalSummary;
-    carConfigForm.notifyEnabled = cfg.notifyEnabled;
-  } catch (err) {
-    showError(err);
-  }
+function openBotConfigModal(): void {
+  errorMessage.value = null;
+  botConfigForm.botToken = "";
+  botConfigForm.adminTgUserId = statusData.value?.config.adminTgUserId ?? "";
+  showBotConfigModal.value = true;
 }
 
-async function handleGenerateBindCode(): Promise<void> {
+async function handleSaveBotCredentials(): Promise<void> {
   saving.value = true;
   errorMessage.value = null;
   try {
-    bindCodeResult.value = await createTelegramBindCodeApi();
-    notice.value = "已生成一次性管理员绑定码，请在机器人私聊中发送 /bind 绑定码。";
+    const res = await saveTelegramCredentialsApi({
+      botToken: botConfigForm.botToken.trim() || undefined,
+      adminTgUserId: botConfigForm.adminTgUserId.trim(),
+    });
+    showBotConfigModal.value = false;
+    botConfigForm.botToken = "";
+    if (res.warning) {
+      notice.value = res.warning;
+    } else if (res.botVerified && res.webhookRegistered) {
+      notice.value = `机器人配置已保存并完成绑定（@${res.config.botUsername ?? res.config.botId}），消息回调已自动就绪。`;
+    } else {
+      notice.value = "Telegram 机器人与管理员配置已保存。";
+    }
+    await loadAll();
   } catch (err) {
     showError(err);
   } finally {
@@ -317,16 +362,16 @@ async function handleGenerateBindCode(): Promise<void> {
   }
 }
 
-async function handleUnbindAdmin(): Promise<void> {
-  if (!window.confirm("确定解除管理员 Telegram 绑定吗？解除后将不再收到私聊提醒。")) {
+async function handleClearBotToken(): Promise<void> {
+  if (!window.confirm("确定清除页面保存的机器人 Token 吗？清除后将停止 Telegram 推送。")) {
     return;
   }
   saving.value = true;
   errorMessage.value = null;
   try {
-    await clearTelegramAdminBindingApi();
-    bindCodeResult.value = null;
-    notice.value = "已解除管理员 Telegram 绑定。";
+    await saveTelegramCredentialsApi({ clearToken: true });
+    showBotConfigModal.value = false;
+    notice.value = "已清除页面保存的机器人凭据。";
     await loadAll();
   } catch (err) {
     showError(err);
@@ -390,7 +435,7 @@ async function handleAddTarget(): Promise<void> {
       topicTitle: targetForm.topicTitle.trim(),
     });
     showAddTargetModal.value = false;
-    notice.value = "群组通知目标已保存。";
+    notice.value = "合租群目标已保存。";
     await loadAll();
   } catch (err) {
     showError(err);
@@ -422,7 +467,7 @@ async function handleSendRegisterPrompt(targetId: string): Promise<void> {
   errorMessage.value = null;
   try {
     await sendTargetRegisterPromptApi(targetId);
-    notice.value = "已在群内发送成员自助登记按钮消息（登记后需在后台手动上车）。";
+    notice.value = "已在群内发送成员自助登记入口（登记后需在后台手动上车）。";
   } catch (err) {
     showError(err);
   } finally {
@@ -430,12 +475,35 @@ async function handleSendRegisterPrompt(targetId: string): Promise<void> {
   }
 }
 
+function openEditCarConfig(car: CarItem): void {
+  errorMessage.value = null;
+  mergePreviewUrl.value = null;
+  editingCar.value = car;
+  const cfg = carConfigs.value[car.id];
+  carConfigForm.targetId = cfg?.targetId ?? "";
+  carConfigForm.qrAssetIds = cfg ? [...cfg.qrAssetIds] : [];
+  carConfigForm.themeOverride = cfg?.themeOverride ?? "";
+  carConfigForm.pinBillOverride =
+    cfg?.pinBillOverride === null || cfg?.pinBillOverride === undefined
+      ? ""
+      : cfg.pinBillOverride
+        ? "true"
+        : "false";
+  carConfigForm.customTitle = cfg?.customTitle ?? "";
+  carConfigForm.customOpening = cfg?.customOpening ?? "";
+  carConfigForm.customClosing = cfg?.customClosing ?? "";
+  carConfigForm.customSalutation = cfg?.customSalutation ?? "";
+  carConfigForm.hideOptionalSummary = cfg?.hideOptionalSummary ?? false;
+  carConfigForm.notifyEnabled = cfg?.notifyEnabled ?? true;
+}
+
 async function handleSaveCarConfig(): Promise<void> {
-  if (!selectedCarId.value) return;
+  const car = editingCar.value;
+  if (!car) return;
   saving.value = true;
   errorMessage.value = null;
   try {
-    await saveCarNotificationConfigApi(selectedCarId.value, {
+    await saveCarNotificationConfigApi(car.id, {
       targetId: carConfigForm.targetId || null,
       qrAssetIds: carConfigForm.qrAssetIds,
       themeOverride: carConfigForm.themeOverride || null,
@@ -450,12 +518,64 @@ async function handleSaveCarConfig(): Promise<void> {
       hideOptionalSummary: carConfigForm.hideOptionalSummary,
       notifyEnabled: carConfigForm.notifyEnabled,
     });
-    notice.value = "合租车通知与二维码配置已保存。";
-    await loadCarConfig(selectedCarId.value);
+    editingCar.value = null;
+    notice.value = `「${car.title}」的通知配置已保存。`;
+    await loadAll();
   } catch (err) {
     showError(err);
   } finally {
     saving.value = false;
+  }
+}
+
+async function handleMergeQrFiles(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const files = input.files ? Array.from(input.files) : [];
+  if (files.length === 0) return;
+
+  errorMessage.value = null;
+  try {
+    const bitmaps = await Promise.all(files.map((f) => createImageBitmap(f)));
+    const targetHeight = Math.min(640, Math.max(...bitmaps.map((b) => b.height)));
+    const padding = 24;
+    const scaledWidths = bitmaps.map((b) =>
+      Math.max(120, Math.round((b.width * targetHeight) / b.height)),
+    );
+    const totalWidth =
+      scaledWidths.reduce((s, w) => s + w, 0) + padding * (bitmaps.length + 1);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = totalWidth;
+    canvas.height = targetHeight + padding * 2;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("当前浏览器不支持画布合图");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    let x = padding;
+    bitmaps.forEach((bmp, i) => {
+      const w = scaledWidths[i] ?? bmp.width;
+      ctx.drawImage(bmp, x, padding, w, targetHeight);
+      bmp.close();
+      x += w + padding;
+    });
+
+    const dataUrl = canvas.toDataURL("image/png");
+    mergePreviewUrl.value = dataUrl;
+    const created = await uploadQrAssetApi({
+      label: mergeQrLabel.value.trim() || "合成收款二维码",
+      contentType: "image/png",
+      imageBase64: dataUrl,
+    });
+    qrAssets.value = await listQrAssetsApi();
+    if (!carConfigForm.qrAssetIds.includes(created.qrId)) {
+      carConfigForm.qrAssetIds = [created.qrId, ...carConfigForm.qrAssetIds];
+    }
+    notice.value = `已在本地合并 ${files.length} 张二维码并上传，点击下方「保存配置」生效。`;
+  } catch (err) {
+    showError(err);
+  } finally {
+    input.value = "";
   }
 }
 
@@ -476,7 +596,7 @@ async function handleSaveRules(): Promise<void> {
       adminAlertEnabled: rulesForm.value.adminAlertEnabled,
       autoInferredEnabled: rulesForm.value.autoInferredEnabled,
     });
-    notice.value = "通知规则已保存（关闭通知不影响定时出账）。";
+    notice.value = "通知规则已保存（关闭通知不影响自动出账）。";
   } catch (err) {
     showError(err);
   } finally {
@@ -557,57 +677,6 @@ async function handleTestSendTemplate(): Promise<void> {
   }
 }
 
-async function handleMergeQrFiles(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement;
-  const files = input.files ? Array.from(input.files) : [];
-  if (files.length === 0) return;
-
-  errorMessage.value = null;
-  try {
-    const bitmaps = await Promise.all(files.map((f) => createImageBitmap(f)));
-    const targetHeight = Math.min(640, Math.max(...bitmaps.map((b) => b.height)));
-    const padding = 24;
-    const scaledWidths = bitmaps.map((b) =>
-      Math.max(120, Math.round((b.width * targetHeight) / b.height)),
-    );
-    const totalWidth =
-      scaledWidths.reduce((s, w) => s + w, 0) + padding * (bitmaps.length + 1);
-
-    const canvas = document.createElement("canvas");
-    canvas.width = totalWidth;
-    canvas.height = targetHeight + padding * 2;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("当前浏览器不支持画布合图");
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    let x = padding;
-    bitmaps.forEach((bmp, i) => {
-      const w = scaledWidths[i] ?? bmp.width;
-      ctx.drawImage(bmp, x, padding, w, targetHeight);
-      bmp.close();
-      x += w + padding;
-    });
-
-    const dataUrl = canvas.toDataURL("image/png");
-    mergePreviewUrl.value = dataUrl;
-    const created = await uploadQrAssetApi({
-      label: mergeQrLabel.value.trim() || "合成收款二维码",
-      contentType: "image/png",
-      imageBase64: dataUrl,
-    });
-    qrAssets.value = await listQrAssetsApi();
-    if (!carConfigForm.qrAssetIds.includes(created.qrId)) {
-      carConfigForm.qrAssetIds = [created.qrId, ...carConfigForm.qrAssetIds];
-    }
-    notice.value = `已在本地合并 ${files.length} 张二维码并上传，请记得保存该车通知配置。`;
-  } catch (err) {
-    showError(err);
-  } finally {
-    input.value = "";
-  }
-}
-
 async function handleRetryOutbox(id: string): Promise<void> {
   saving.value = true;
   errorMessage.value = null;
@@ -646,8 +715,8 @@ async function handleToggleAutomation(): Promise<void> {
     const res = await toggleAutomationPausedApi(!props.automationPaused);
     emit("automation-changed", res.automationPaused);
     notice.value = res.automationPaused
-      ? "已暂停自动化出账与提醒调度。"
-      : "已恢复自动化出账与提醒调度。";
+      ? "已暂停自动出账与提醒任务。"
+      : "已恢复自动出账与提醒任务。";
     await loadAll();
   } catch (err) {
     showError(err);
@@ -664,7 +733,7 @@ async function handleRunJobNow(): Promise<void> {
       runKind: "manual_cron",
       forceReminders: true,
     });
-    notice.value = `调度完成（${jobRunStatusLabel(res.status)}）：出账 ${res.generatedBills}，推定 ${res.inferredPayments}，提醒 ${res.scheduledReminders}，送达 ${res.outboxSent}。`;
+    notice.value = `任务执行完成（${jobRunStatusLabel(res.status)}）：出账 ${res.generatedBills}，记账 ${res.inferredPayments}，提醒 ${res.scheduledReminders}，送达 ${res.outboxSent}。`;
     await loadAll();
   } catch (err) {
     showError(err);
@@ -674,9 +743,10 @@ async function handleRunJobNow(): Promise<void> {
 }
 
 function handleEscKey(e: KeyboardEvent): void {
-  if (e.key === "Escape" && showAddTargetModal.value) {
-    showAddTargetModal.value = false;
-  }
+  if (e.key !== "Escape") return;
+  if (showBotConfigModal.value) showBotConfigModal.value = false;
+  if (showAddTargetModal.value) showAddTargetModal.value = false;
+  if (editingCar.value) editingCar.value = null;
 }
 
 onMounted(() => {
@@ -698,7 +768,7 @@ onBeforeUnmount(() => {
       @clear-notice="notice = null"
     />
 
-    <!-- 顶部子页签 + 全局快捷操作 -->
+    <!-- 顶部子页签 + 全局任务操作 -->
     <div class="row-between">
       <div class="tabs" role="tablist">
         <button
@@ -707,7 +777,7 @@ onBeforeUnmount(() => {
           :class="{ 'tab-active': activeTab === 'bot' }"
           @click="activeTab = 'bot'"
         >
-          机器人与群组
+          机器人与合租群
         </button>
         <button
           type="button"
@@ -715,7 +785,7 @@ onBeforeUnmount(() => {
           :class="{ 'tab-active': activeTab === 'rules' }"
           @click="activeTab = 'rules'"
         >
-          车通知与模板
+          合租车通知与模板
         </button>
         <button
           type="button"
@@ -723,7 +793,7 @@ onBeforeUnmount(() => {
           :class="{ 'tab-active': activeTab === 'queue' }"
           @click="activeTab = 'queue'"
         >
-          发送队列与调度
+          推送记录与任务日志
           <span v-if="attentionQueueCount > 0" class="badge badge-err" style="margin-left: 0.35rem">
             {{ attentionQueueCount }}
           </span>
@@ -745,7 +815,7 @@ onBeforeUnmount(() => {
           :disabled="saving || props.maintenanceMode"
           @click="handleToggleAutomation"
         >
-          {{ props.automationPaused ? "恢复自动化" : "暂停自动化" }}
+          {{ props.automationPaused ? "恢复自动任务" : "暂停自动任务" }}
         </button>
         <button
           class="button button-small"
@@ -753,7 +823,7 @@ onBeforeUnmount(() => {
           :disabled="saving || props.maintenanceMode"
           @click="handleRunJobNow"
         >
-          立即运行调度
+          立即执行任务
         </button>
       </div>
     </div>
@@ -767,7 +837,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 状态摘要 KPI -->
+    <!-- 运行状态 KPI -->
     <div v-if="statusData" class="kpi-grid">
       <div class="kpi-card">
         <span class="kpi-label">Telegram 机器人</span>
@@ -781,14 +851,14 @@ onBeforeUnmount(() => {
         <span class="kpi-sub">
           {{
             statusData.config.botTokenConfigured
-              ? `Webhook 密钥：${statusData.config.webhookSecretConfigured ? "已配置" : "未配置"}`
+              ? `${statusData.config.botUsername ? "@" + statusData.config.botUsername + " · " : ""}消息回调：${statusData.config.webhookSecretConfigured ? "已就绪" : "待配置"}`
               : "未配置时仍可纯后台使用"
           }}
         </span>
       </div>
 
       <div class="kpi-card">
-        <span class="kpi-label">管理员私聊绑定</span>
+        <span class="kpi-label">管理员绑定</span>
         <div class="kpi-value">
           <span :class="statusData.config.adminBound ? 'badge badge-ok' : 'badge badge-muted'">
             {{ statusData.config.adminBound ? "已绑定" : "未绑定" }}
@@ -797,17 +867,17 @@ onBeforeUnmount(() => {
         <span class="kpi-sub">
           {{
             statusData.config.adminBound
-              ? `${statusData.config.adminTgUsername ? "@" + statusData.config.adminTgUsername + " · " : ""}ID ${statusData.config.adminTgUserId}`
-              : "用于接收提醒与审核付款"
+              ? `Telegram ID：${statusData.config.adminTgUserId}`
+              : "点击下方「配置机器人」直接填写 ID"
           }}
         </span>
       </div>
 
       <div class="kpi-card">
-        <span class="kpi-label">定时调度心跳</span>
+        <span class="kpi-label">自动任务状态</span>
         <div class="kpi-value">
           <span :class="statusData.heartbeatHealthy ? 'badge badge-ok' : 'badge badge-degraded'">
-            {{ statusData.heartbeatHealthy ? "正常" : "异常 / 未运行" }}
+            {{ statusData.heartbeatHealthy ? "正常" : "待运行 / 异常" }}
           </span>
         </div>
         <span class="kpi-sub">
@@ -815,63 +885,91 @@ onBeforeUnmount(() => {
             statusData.heartbeatWarning
               ? statusData.heartbeatWarning
               : statusData.lastJobRun
-                ? `最近运行：${formatLocalDateTime(statusData.lastJobRun.startedAt)}`
-                : "等待首次定时调度"
+                ? `最近执行：${formatLocalDateTime(statusData.lastJobRun.startedAt)}`
+                : "等待首次自动任务触发"
           }}
         </span>
       </div>
 
       <div class="kpi-card">
-        <span class="kpi-label">消息发送队列</span>
+        <span class="kpi-label">消息推送队列</span>
         <div class="kpi-value">{{ pendingQueueTotal }} 条待处理</div>
         <span class="kpi-sub">
-          已送达 {{ statusData.outboxCounts.sent }} · 重试 {{ statusData.outboxCounts.retry }} ·
-          未知 {{ statusData.outboxCounts.unknown }} · 失败 {{ statusData.outboxCounts.dead }}
+          已送达 {{ statusData.outboxCounts.sent }} · 待重试 {{ statusData.outboxCounts.retry }} ·
+          待确认 {{ statusData.outboxCounts.unknown }} · 失败 {{ statusData.outboxCounts.dead }}
         </span>
       </div>
     </div>
 
-    <!-- Tab 1: 机器人与群组 -->
+    <!-- Tab 1: 机器人与合租群 -->
     <template v-if="activeTab === 'bot'">
+      <!-- 机器人配置（列表风格） -->
       <section v-if="statusData" class="card stack">
         <div class="card-header">
-          <h2 class="card-title">管理员绑定与全局推送选项</h2>
+          <div>
+            <h2 class="card-title">通知机器人配置</h2>
+            <p class="subtitle">填写机器人 Token 与管理员 Telegram ID 保存即完成绑定，并自动注册消息回调。</p>
+          </div>
+          <div class="actions-row">
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleToggleDefaultPin"
+            >
+              默认置顶群账单：{{ statusData.config.pinBillsDefault ? "开启" : "关闭" }}
+            </button>
+            <button
+              class="button button-small"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="openBotConfigModal"
+            >
+              {{ statusData.config.botTokenConfigured ? "修改机器人配置" : "+ 配置机器人" }}
+            </button>
+          </div>
         </div>
 
-        <div class="actions-row">
-          <button
-            class="button button-small"
-            type="button"
-            :disabled="saving || props.maintenanceMode"
-            @click="handleGenerateBindCode"
-          >
-            生成一次性管理员绑定码
-          </button>
-          <button
-            v-if="statusData.config.adminBound"
-            class="button button-small button-ghost"
-            type="button"
-            :disabled="saving || props.maintenanceMode"
-            @click="handleUnbindAdmin"
-          >
-            解除管理员绑定
-          </button>
-          <button
-            class="button button-small button-ghost"
-            type="button"
-            :disabled="saving || props.maintenanceMode"
-            @click="handleToggleDefaultPin"
-          >
-            全局默认置顶群账单：{{ statusData.config.pinBillsDefault ? "开启" : "关闭" }}
-          </button>
-        </div>
-
-        <div v-if="bindCodeResult" class="info-box">
-          请使用管理员 Telegram 账号私聊机器人并发送：
-          <code>/bind {{ bindCodeResult.code }}</code>
-          <span class="muted small">
-            （有效期至 {{ formatLocalDateTime(bindCodeResult.expiresAt) }}，使用一次即失效）
-          </span>
+        <div class="list-item">
+          <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
+            <div class="row-gap" style="flex-wrap: wrap">
+              <strong>
+                {{
+                  statusData.config.botUsername
+                    ? `@${statusData.config.botUsername}`
+                    : statusData.config.botTokenConfigured
+                      ? "Telegram 通知机器人"
+                      : "尚未配置通知机器人"
+                }}
+              </strong>
+              <span :class="statusData.config.botTokenConfigured ? 'badge badge-ok' : 'badge badge-muted'">
+                {{ statusData.config.botTokenConfigured ? "已启用" : "未配置" }}
+              </span>
+              <span v-if="statusData.config.adminBound" class="badge badge-muted">
+                管理员 ID：{{ statusData.config.adminTgUserId }}
+              </span>
+            </div>
+            <div class="muted small">
+              <template v-if="statusData.config.botTokenConfigured">
+                Token：{{ statusData.config.botTokenHint ?? "已保存" }}
+                · 来源：{{ statusData.config.credentialsSource === "db" ? "后台加密保存" : "部署环境变量" }}
+                · 消息回调：{{ statusData.config.webhookSecretConfigured ? "已就绪" : "待配置" }}
+              </template>
+              <template v-else>
+                无需配置也可完整使用后台记账与到期提醒；如需自动群推送，请点击右上角「+ 配置机器人」。
+              </template>
+            </div>
+          </div>
+          <div class="actions-row">
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="openBotConfigModal"
+            >
+              编辑
+            </button>
+          </div>
         </div>
 
         <div v-if="diagnostics" class="info-box stack">
@@ -881,7 +979,7 @@ onBeforeUnmount(() => {
               机器人 {{ diagnostics.botReachable ? `@${diagnostics.botUsername ?? "正常"}` : "不可达" }}
             </span>
             <span :class="diagnostics.webhookConfigured ? 'badge badge-ok' : 'badge badge-degraded'">
-              Webhook {{ diagnostics.webhookConfigured ? "已设置" : "未设置" }}
+              消息回调 {{ diagnostics.webhookConfigured ? "已就绪" : "未就绪" }}
             </span>
             <span :class="diagnostics.adminDmReachable ? 'badge badge-ok' : 'badge badge-degraded'">
               管理员私聊 {{ diagnostics.adminDmReachable ? "可达" : "不可达" }}
@@ -893,11 +991,12 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
+      <!-- 合租群列表 -->
       <section class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">群组 / 话题目标（{{ targets.length }}）</h2>
-            <p class="subtitle">将机器人拉入合租群后会自动发现，也可手动登记。</p>
+            <h2 class="card-title">合租群管理（{{ targets.length }}）</h2>
+            <p class="subtitle">将机器人拉入合租群后会自动发现，也可手动登记群号与话题号。</p>
           </div>
           <button
             class="button button-small"
@@ -905,237 +1004,145 @@ onBeforeUnmount(() => {
             :disabled="saving || props.maintenanceMode"
             @click="openAddTargetModal"
           >
-            + 添加群目标
+            + 添加合租群
           </button>
         </div>
 
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>群组 / 话题</th>
-                <th>群 ID / 话题 ID</th>
-                <th>机器人权限</th>
-                <th>同群可见性</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="t in targets" :key="t.id">
-                <td>
-                  <strong>{{ t.title }}</strong>
-                  <span v-if="t.topicTitle" class="muted"> / {{ t.topicTitle }}</span>
-                </td>
-                <td>
-                  <code>{{ t.chatId }}</code>
-                  <span v-if="t.topicId" class="muted"> #{{ t.topicId }}</span>
-                </td>
-                <td>
-                  <span :class="t.botCanSend ? 'badge badge-ok' : 'badge badge-err'">
-                    发送 {{ t.botCanSend ? "正常" : "无权限" }}
-                  </span>
-                  <span
-                    :class="t.botCanPin ? 'badge badge-ok' : 'badge badge-muted'"
-                    style="margin-left: 0.3rem"
-                  >
-                    置顶 {{ t.botCanPin ? "正常" : "未授权" }}
-                  </span>
-                </td>
-                <td>
-                  <button
-                    class="button button-small button-ghost"
-                    type="button"
-                    :disabled="saving || props.maintenanceMode"
-                    @click="handleConfirmVisibility(t)"
-                  >
-                    {{ t.memberVisibilityConfirmed ? "已确认同群可见" : "待确认" }}
-                  </button>
-                </td>
-                <td>
-                  <button
-                    class="button button-small button-ghost"
-                    type="button"
-                    :disabled="saving || props.maintenanceMode"
-                    @click="handleSendRegisterPrompt(t.id)"
-                  >
-                    发送登记按钮
-                  </button>
-                </td>
-              </tr>
-              <tr v-if="targets.length === 0">
-                <td colspan="5" class="muted">
-                  暂无群组目标。将机器人加入合租群后会自动发现，或点击右上角「+ 添加群目标」。
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-if="targets.length === 0" class="muted">
+          暂无合租群。将机器人加入合租群后会自动发现，或点击右上角「+ 添加合租群」。
+        </div>
+        <div v-else class="stack">
+          <div v-for="t in targets" :key="t.id" class="list-item">
+            <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <strong>{{ t.title }}</strong>
+                <span v-if="t.topicTitle" class="badge badge-muted">话题：{{ t.topicTitle }}</span>
+                <span :class="t.botCanSend ? 'badge badge-ok' : 'badge badge-err'">
+                  {{ t.botCanSend ? "可发送" : "无发送权限" }}
+                </span>
+                <span :class="t.botCanPin ? 'badge badge-ok' : 'badge badge-muted'">
+                  {{ t.botCanPin ? "可置顶" : "无置顶权限" }}
+                </span>
+              </div>
+              <div class="muted small tabular-nums">
+                群号：{{ t.chatId }}<template v-if="t.topicId"> · 话题号：#{{ t.topicId }}</template>
+                · 同群成员可见性：{{ t.memberVisibilityConfirmed ? "已确认" : "待确认" }}
+              </div>
+            </div>
+            <div class="actions-row">
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleConfirmVisibility(t)"
+              >
+                {{ t.memberVisibilityConfirmed ? "取消可见确认" : "确认同群可见" }}
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleSendRegisterPrompt(t.id)"
+              >
+                发送群内登记入口
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 
+      <!-- 已发现的群成员（列表风格） -->
       <section class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">已发现的 Telegram 成员（{{ discoveries.length }}）</h2>
-            <p class="subtitle">仅记录交互或登记过的成员身份，不会自动加入任何合租车。</p>
+            <h2 class="card-title">已发现的群成员（{{ discoveries.length }}）</h2>
+            <p class="subtitle">记录在群内交互或自助登记过的 Telegram 身份，便于前往「合租 → 成员通讯录」绑定。</p>
           </div>
         </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Telegram ID</th>
-                <th>昵称 / 用户名</th>
-                <th>发现来源</th>
-                <th>后台成员绑定</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="d in discoveries" :key="d.id">
-                <td><code>{{ d.tgUserId }}</code></td>
-                <td>
-                  {{ d.tgDisplayName }}
-                  <span v-if="d.tgUsername" class="muted">@{{ d.tgUsername }}</span>
-                </td>
-                <td>
-                  <span class="badge badge-muted">{{ discoverySourceLabel(d.source) }}</span>
-                </td>
-                <td>
-                  <span v-if="d.boundMemberName" class="badge badge-ok">{{ d.boundMemberName }}</span>
-                  <span v-else class="muted">未绑定（请前往「合租」页绑定）</span>
-                </td>
-              </tr>
-              <tr v-if="discoveries.length === 0">
-                <td colspan="4" class="muted">暂无已发现的群成员身份。</td>
-              </tr>
-            </tbody>
-          </table>
+
+        <div v-if="discoveries.length === 0" class="muted">暂无已发现的群成员身份。</div>
+        <div v-else class="stack">
+          <div v-for="d in discoveries" :key="d.id" class="list-item">
+            <div class="stack" style="gap: 0.15rem; flex: 1; min-width: 0">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <strong>{{ d.tgDisplayName }}</strong>
+                <span v-if="d.tgUsername" class="muted small">@{{ d.tgUsername }}</span>
+                <span class="badge badge-muted">{{ discoverySourceLabel(d.source) }}</span>
+              </div>
+              <div class="muted small tabular-nums">
+                Telegram ID：{{ d.tgUserId }}
+              </div>
+            </div>
+            <div class="actions-row">
+              <span v-if="d.boundMemberName" class="badge badge-ok">已绑定：{{ d.boundMemberName }}</span>
+              <span v-else class="badge badge-muted">未绑定成员</span>
+            </div>
+          </div>
         </div>
       </section>
     </template>
 
-    <!-- Tab 2: 车通知与模板 -->
+    <!-- Tab 2: 合租车通知与模板 -->
     <template v-if="activeTab === 'rules'">
+      <!-- 合租车通知清单（列表优先 + 弹窗配置） -->
       <section class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">合租车通知位置与收款二维码</h2>
-            <p class="subtitle">为每辆自建合租车指定推送群组、主题风格与随账单附带的收款二维码。</p>
+            <h2 class="card-title">合租车通知清单（{{ cars.length }}）</h2>
+            <p class="subtitle">集中管理每辆自建合租车的推送群组、账单模板风格与附带收款二维码。</p>
           </div>
         </div>
 
         <div v-if="cars.length === 0" class="muted">
           暂无自建合租车，请先在「合租」页创建合租车。
         </div>
-
-        <template v-else>
-          <div class="form-grid">
-            <label class="field">
-              <span>选择合租车</span>
-              <select v-model="selectedCarId" @change="loadCarConfig(selectedCarId)">
-                <option v-for="c in cars" :key="c.id" :value="c.id">{{ c.title }}</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>发送目标群组 / 话题</span>
-              <select v-model="carConfigForm.targetId" :disabled="props.maintenanceMode">
-                <option value="">不发群（仅后台管理）</option>
-                <option v-for="t in targets" :key="t.id" :value="t.id">
-                  {{ t.title }}{{ t.topicTitle ? ` / ${t.topicTitle}` : "" }} ({{ t.chatId }}{{ t.topicId ? "#" + t.topicId : "" }})
-                </option>
-              </select>
-            </label>
-            <label class="field">
-              <span>消息主题</span>
-              <select v-model="carConfigForm.themeOverride" :disabled="props.maintenanceMode">
-                <option value="">跟随系统默认</option>
-                <option value="attendant">乘务员主题</option>
-                <option value="plain">普通账单主题</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>群账单置顶</span>
-              <select v-model="carConfigForm.pinBillOverride" :disabled="props.maintenanceMode">
-                <option value="">跟随系统默认</option>
-                <option value="true">开启置顶</option>
-                <option value="false">关闭置顶</option>
-              </select>
-            </label>
-          </div>
-
-          <div class="form-section">
-            <h3 class="form-section-title">关联收款二维码</h3>
-            <p class="muted small" style="margin: 0">
-              勾选的二维码将随群账单发送（首张作为主附图）；如需同时展示微信和支付宝，可在下方多选本地图片横向合成为一张图。
-            </p>
-            <div v-if="qrAssets.length > 0" class="checkbox-grid">
-              <label v-for="q in qrAssets" :key="q.id" class="checkbox-chip">
-                <input
-                  v-model="carConfigForm.qrAssetIds"
-                  type="checkbox"
-                  :value="q.id"
-                  :disabled="props.maintenanceMode"
-                />
-                <span>{{ q.label }}</span>
-              </label>
+        <div v-else class="stack">
+          <div v-for="car in cars" :key="car.id" class="list-item">
+            <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <strong>{{ car.title }}</strong>
+                <span
+                  :class="
+                    carConfigs[car.id]?.notifyEnabled !== false && carConfigs[car.id]?.targetId
+                      ? 'badge badge-ok'
+                      : 'badge badge-muted'
+                  "
+                >
+                  {{
+                    carConfigs[car.id]?.notifyEnabled !== false && carConfigs[car.id]?.targetId
+                      ? "群推送已启用"
+                      : "未启用群推送"
+                  }}
+                </span>
+                <span class="badge badge-muted">
+                  {{ themeLabel(carConfigs[car.id]?.themeOverride) }}
+                </span>
+              </div>
+              <div class="muted small">
+                推送群组：{{ carTargetSummary(car.id) }}
+                · 附带二维码：{{ carConfigs[car.id]?.qrAssetIds.length ?? 0 }} 张
+              </div>
             </div>
-            <div v-else class="muted small">
-              暂无已上传收款二维码，请先在「资金」页上传，或直接使用下方多图合成上传。
+            <div class="actions-row">
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="openEditCarConfig(car)"
+              >
+                配置
+              </button>
             </div>
-
-            <div class="inline-form">
-              <label class="field">
-                <span>合图名称</span>
-                <input
-                  v-model="mergeQrLabel"
-                  placeholder="例如：微信+支付宝合图"
-                  :disabled="props.maintenanceMode"
-                />
-              </label>
-              <label class="field">
-                <span>选择多张二维码横向合成并上传</span>
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  multiple
-                  :disabled="props.maintenanceMode"
-                  @change="handleMergeQrFiles"
-                />
-              </label>
-            </div>
-            <img
-              v-if="mergePreviewUrl"
-              :src="mergePreviewUrl"
-              alt="合图预览"
-              style="max-height: 140px; width: auto; align-self: flex-start; border-radius: 6px; border: 1px solid var(--border)"
-            />
           </div>
-
-          <div class="row-between">
-            <label class="checkbox-chip">
-              <input
-                v-model="carConfigForm.notifyEnabled"
-                type="checkbox"
-                :disabled="props.maintenanceMode"
-              />
-              <span>启用该合租车的群通知推送</span>
-            </label>
-            <button
-              class="button button-small"
-              type="button"
-              :disabled="saving || props.maintenanceMode || !selectedCarId"
-              @click="handleSaveCarConfig"
-            >
-              保存车通知配置
-            </button>
-          </div>
-        </template>
+        </div>
       </section>
 
+      <!-- 通知规则与群消息模板 -->
       <section v-if="rulesForm && templateForm" class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">通知规则与群消息模板</h2>
-            <p class="subtitle">关闭通知渠道不会影响系统自动出账与后台待办。</p>
+            <h2 class="card-title">全局通知开关与群账单模板</h2>
+            <p class="subtitle">关闭通知开关不会影响系统自动出账与后台待办。</p>
           </div>
         </div>
 
@@ -1176,7 +1183,7 @@ onBeforeUnmount(() => {
             </label>
             <label class="checkbox-chip">
               <input v-model="rulesForm.autoInferredEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>到期自动推定扣款</span>
+              <span>到期自动记账（可人工核正）</span>
             </label>
           </div>
           <div>
@@ -1268,120 +1275,163 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
-    <!-- Tab 3: 发送队列与调度 -->
+    <!-- Tab 3: 推送记录与任务日志（全列表化） -->
     <template v-if="activeTab === 'queue'">
       <section class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">消息发送队列与人工核对（{{ outbox.length }}）</h2>
-            <p class="subtitle">发送失败最多自动重试 5 次；网络超时导致结果未知时，请人工核对后再处理。</p>
+            <h2 class="card-title">消息推送记录与人工核对（{{ outbox.length }}）</h2>
+            <p class="subtitle">发送失败最多自动重试 5 次；因网络超时处于「状态待确认」时请人工核对后再处理。</p>
           </div>
         </div>
 
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>通知类型</th>
-                <th>状态 / 尝试次数</th>
-                <th>最近错误原因</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="o in outbox" :key="o.id">
-                <td>
-                  <strong>{{ outboxEventTypeLabel(o.eventType) }}</strong>
-                  <div class="muted small">目标：{{ o.targetId }}</div>
-                </td>
-                <td>
-                  <span :class="outboxStatusBadgeClass(o.status)">
-                    {{ outboxStatusLabel(o.status) }}
-                  </span>
-                  <span class="muted small" style="margin-left: 0.35rem">{{ o.attempts }}/5</span>
-                </td>
-                <td>{{ o.lastError ?? "-" }}</td>
-                <td>
-                  <div class="actions-row">
-                    <button
-                      v-if="o.status === 'retry' || o.status === 'dead' || o.status === 'unknown'"
-                      class="button button-small button-ghost"
-                      type="button"
-                      :disabled="saving || props.maintenanceMode"
-                      @click="handleRetryOutbox(o.id)"
-                    >
-                      手工重试
-                    </button>
-                    <button
-                      v-if="o.status === 'unknown' || o.status === 'dead'"
-                      class="button button-small button-ghost"
-                      type="button"
-                      :disabled="saving || props.maintenanceMode"
-                      @click="handleResolveOutbox(o.id, 'sent')"
-                    >
-                      标记已送达
-                    </button>
-                    <button
-                      v-if="o.status === 'unknown' || o.status === 'dead'"
-                      class="button button-small button-ghost"
-                      type="button"
-                      :disabled="saving || props.maintenanceMode"
-                      @click="handleResolveOutbox(o.id, 'cancelled')"
-                    >
-                      取消
-                    </button>
-                  </div>
-                </td>
-              </tr>
-              <tr v-if="outbox.length === 0">
-                <td colspan="4" class="muted">暂无消息队列记录。</td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-if="outbox.length === 0" class="muted">暂无消息推送记录。</div>
+        <div v-else class="stack">
+          <div v-for="o in outbox" :key="o.id" class="list-item">
+            <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <strong>{{ outboxEventTypeLabel(o.eventType) }}</strong>
+                <span :class="outboxStatusBadgeClass(o.status)">
+                  {{ outboxStatusLabel(o.status) }}
+                </span>
+                <span class="muted small tabular-nums">尝试 {{ o.attempts }}/5</span>
+              </div>
+              <div class="muted small">
+                目标：{{ resolveOutboxTargetLabel(o) }} · 更新：{{ formatLocalDateTime(o.updatedAt) }}
+                <template v-if="o.lastError"> · 原因：{{ o.lastError }}</template>
+              </div>
+            </div>
+            <div class="actions-row">
+              <button
+                v-if="o.status === 'retry' || o.status === 'dead' || o.status === 'unknown'"
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleRetryOutbox(o.id)"
+              >
+                手工重试
+              </button>
+              <button
+                v-if="o.status === 'unknown' || o.status === 'dead'"
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleResolveOutbox(o.id, 'sent')"
+              >
+                标记已送达
+              </button>
+              <button
+                v-if="o.status === 'unknown' || o.status === 'dead'"
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleResolveOutbox(o.id, 'cancelled')"
+              >
+                取消
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 
       <section class="card stack">
         <div class="card-header">
-          <h2 class="card-title">近期调度执行历史（{{ jobRuns.length }}）</h2>
+          <h2 class="card-title">自动任务执行日志（{{ jobRuns.length }}）</h2>
         </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>开始时间</th>
-                <th>触发方式</th>
-                <th>执行结果</th>
-                <th>处理统计</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="r in jobRuns" :key="r.id">
-                <td>{{ formatLocalDateTime(r.startedAt) }}</td>
-                <td>{{ jobRunKindLabel(r.runKind) }}</td>
-                <td>
-                  <span :class="jobRunStatusBadgeClass(r.status)">
-                    {{ jobRunStatusLabel(r.status) }}
-                  </span>
-                </td>
-                <td>
-                  出账 {{ r.generatedBills }} · 推定 {{ r.inferredPayments }} · 提醒 {{ r.scheduledReminders }} ·
-                  送达 {{ r.outboxSent }}
-                  <span v-if="r.outboxUnknown > 0 || r.outboxDead > 0" class="muted">
-                    （未知 {{ r.outboxUnknown }} / 失败 {{ r.outboxDead }}）
-                  </span>
-                </td>
-              </tr>
-              <tr v-if="jobRuns.length === 0">
-                <td colspan="4" class="muted">暂无调度执行记录。</td>
-              </tr>
-            </tbody>
-          </table>
+
+        <div v-if="jobRuns.length === 0" class="muted">暂无任务执行记录。</div>
+        <div v-else class="stack">
+          <div v-for="r in jobRuns" :key="r.id" class="list-item">
+            <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <strong class="tabular-nums">{{ formatLocalDateTime(r.startedAt) }}</strong>
+                <span class="badge badge-muted">{{ jobRunKindLabel(r.runKind) }}</span>
+                <span :class="jobRunStatusBadgeClass(r.status)">
+                  {{ jobRunStatusLabel(r.status) }}
+                </span>
+              </div>
+              <div class="muted small tabular-nums">
+                出账 {{ r.generatedBills }} · 自动记账 {{ r.inferredPayments }} · 提醒 {{ r.scheduledReminders }} ·
+                送达 {{ r.outboxSent }}
+                <template v-if="r.outboxUnknown > 0 || r.outboxDead > 0">
+                  （待确认 {{ r.outboxUnknown }} / 失败 {{ r.outboxDead }}）
+                </template>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </template>
 
-    <!-- 添加群目标弹窗 -->
+    <!-- 弹窗 1：配置通知机器人（Token + 管理员 ID 一步完成） -->
+    <div
+      v-if="showBotConfigModal"
+      class="modal-backdrop"
+      @click.self="showBotConfigModal = false"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>配置 Telegram 通知机器人</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="showBotConfigModal = false"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleSaveBotCredentials">
+          <p class="muted small" style="margin: 0">
+            从 @BotFather 获取机器人 Token，以及你的个人数字 Telegram ID；保存后将加密存储并自动注册消息回调，不包含在备份包中。
+          </p>
+          <label class="field">
+            <span>
+              机器人 Token{{ statusData?.config.botTokenConfigured ? "（留空则保持当前已保存的 Token）" : " *" }}
+            </span>
+            <input
+              v-model="botConfigForm.botToken"
+              type="password"
+              autocomplete="off"
+              :placeholder="statusData?.config.botTokenHint ? `当前：${statusData.config.botTokenHint}` : '例如：123456789:AAH...'"
+              :required="!statusData?.config.botTokenConfigured"
+            />
+          </label>
+          <label class="field">
+            <span>管理员 Telegram ID（纯数字，留空则解绑管理员私聊）</span>
+            <input
+              v-model="botConfigForm.adminTgUserId"
+              placeholder="例如：123456789"
+            />
+          </label>
+          <div class="row-between">
+            <button
+              v-if="statusData?.config.credentialsSource === 'db'"
+              class="button button-small button-danger"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleClearBotToken"
+            >
+              清除已保存 Token
+            </button>
+            <div class="actions-row" style="margin-left: auto">
+              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+                {{ saving ? "保存并校验中..." : "保存并绑定" }}
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="showBotConfigModal = false"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 2：添加合租群 -->
     <div
       v-if="showAddTargetModal"
       class="modal-backdrop"
@@ -1389,7 +1439,7 @@ onBeforeUnmount(() => {
     >
       <div class="modal-dialog">
         <div class="modal-header">
-          <strong>添加群组 / 话题目标</strong>
+          <strong>添加合租群</strong>
           <button
             type="button"
             class="button button-ghost button-small"
@@ -1402,19 +1452,19 @@ onBeforeUnmount(() => {
         <form class="modal-body" @submit.prevent="handleAddTarget">
           <div class="form-grid">
             <label class="field">
-              <span>群组 ID（支持负数群 ID）*</span>
+              <span>群号（支持负数群 ID）*</span>
               <input v-model="targetForm.chatId" placeholder="-1001234567890" required />
             </label>
             <label class="field">
-              <span>话题 ID（可选）</span>
+              <span>话题号（选填）</span>
               <input v-model="targetForm.topicId" placeholder="例如：42" />
             </label>
             <label class="field">
-              <span>群组名称 *</span>
+              <span>群名称 *</span>
               <input v-model="targetForm.title" placeholder="例如：家庭合租群" required />
             </label>
             <label class="field">
-              <span>话题名称（可选）</span>
+              <span>话题名称（选填）</span>
               <input v-model="targetForm.topicTitle" placeholder="例如：账单通知" />
             </label>
             <label class="field">
@@ -1428,16 +1478,131 @@ onBeforeUnmount(() => {
           </div>
           <div class="actions-row">
             <button
-              class="button"
+              class="button button-small"
               type="submit"
               :disabled="saving || props.maintenanceMode || !targetForm.chatId.trim() || !targetForm.title.trim()"
             >
-              保存目标
+              保存合租群
             </button>
             <button
-              class="button button-ghost"
+              class="button button-small button-ghost"
               type="button"
               @click="showAddTargetModal = false"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 3：配置单辆合租车的群组、模板与二维码 -->
+    <div
+      v-if="editingCar"
+      class="modal-backdrop"
+      @click.self="editingCar = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>通知配置 · {{ editingCar.title }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="editingCar = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleSaveCarConfig">
+          <div class="form-grid">
+            <label class="field">
+              <span>推送目标合租群</span>
+              <select v-model="carConfigForm.targetId" :disabled="props.maintenanceMode">
+                <option value="">不发群（仅后台管理）</option>
+                <option v-for="t in targets" :key="t.id" :value="t.id">
+                  {{ t.title }}{{ t.topicTitle ? ` / ${t.topicTitle}` : "" }} ({{ t.chatId }}{{ t.topicId ? "#" + t.topicId : "" }})
+                </option>
+              </select>
+            </label>
+            <label class="field">
+              <span>群账单模板风格</span>
+              <select v-model="carConfigForm.themeOverride" :disabled="props.maintenanceMode">
+                <option value="">跟随系统默认</option>
+                <option value="attendant">乘务员主题</option>
+                <option value="plain">普通账单主题</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>群账单置顶</span>
+              <select v-model="carConfigForm.pinBillOverride" :disabled="props.maintenanceMode">
+                <option value="">跟随系统默认</option>
+                <option value="true">开启置顶</option>
+                <option value="false">关闭置顶</option>
+              </select>
+            </label>
+            <label class="checkbox-row">
+              <input
+                v-model="carConfigForm.notifyEnabled"
+                type="checkbox"
+                :disabled="props.maintenanceMode"
+              />
+              <span>启用该车群推送</span>
+            </label>
+          </div>
+
+          <div class="form-section">
+            <h3 class="form-section-title">随账单附带的收款二维码</h3>
+            <div v-if="qrAssets.length > 0" class="checkbox-grid">
+              <label v-for="q in qrAssets" :key="q.id" class="checkbox-chip">
+                <input
+                  v-model="carConfigForm.qrAssetIds"
+                  type="checkbox"
+                  :value="q.id"
+                  :disabled="props.maintenanceMode"
+                />
+                <span>{{ q.label }}</span>
+              </label>
+            </div>
+            <div v-else class="muted small">
+              暂无已上传收款二维码，可前往「资金」页上传，或在下方多选本地图片横向合图上传。
+            </div>
+            <div class="inline-form">
+              <label class="field">
+                <span>合图名称</span>
+                <input
+                  v-model="mergeQrLabel"
+                  placeholder="例如：微信+支付宝合图"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>多选二维码横向合图上传</span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  multiple
+                  :disabled="props.maintenanceMode"
+                  @change="handleMergeQrFiles"
+                />
+              </label>
+            </div>
+            <img
+              v-if="mergePreviewUrl"
+              :src="mergePreviewUrl"
+              alt="合图预览"
+              style="max-height: 120px; width: auto; align-self: flex-start; border-radius: 6px; border: 1px solid var(--border)"
+            />
+          </div>
+
+          <div class="actions-row">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+              保存配置
+            </button>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              @click="editingCar = null"
             >
               取消
             </button>

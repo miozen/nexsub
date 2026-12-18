@@ -3,8 +3,10 @@ import {
   type BatchMemberRenderLine,
 } from "../../domain/notifications/templates";
 import type {
+  CarNotificationConfigItem,
   MessageTheme,
   OutboxStatus,
+  SaveTelegramCredentialsResult,
   TelegramDiagnosticsResult,
   TelegramModuleStatusData,
 } from "../../shared/api";
@@ -25,8 +27,10 @@ import {
   readNotificationRules,
   readTelegramConfig,
   resolveOutboxEvent,
+  resolveTelegramCredentials,
   restoreDefaultMessageTemplate,
   retryOutboxEvent,
+  saveTelegramBotCredentials,
   updateMessageTemplate,
   updateNotificationRules,
   updateTelegramBotIdentity,
@@ -101,6 +105,96 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       heartbeatWarning: heartbeat.heartbeatWarning,
     };
     return c.json(successEnvelope(data, c.get("requestId")), 200);
+  });
+
+  app.put("/api/v1/telegram/credentials", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const body = await parseJsonObject(c);
+    const botToken = readOptionalString(body, "botToken");
+    const adminTgUserId = readOptionalString(body, "adminTgUserId");
+    const clearToken = readOptionalBoolean(body, "clearToken") ?? false;
+
+    let creds;
+    try {
+      creds = await saveTelegramBotCredentials({
+        db,
+        env: c.env,
+        botToken,
+        adminTgUserId,
+        clearToken,
+        requestId: c.get("requestId"),
+      });
+    } catch (err) {
+      throw new AppHttpError(
+        400,
+        "BAD_INPUT",
+        err instanceof Error ? err.message : "Telegram 配置格式无效。",
+      );
+    }
+
+    let botVerified = false;
+    let webhookRegistered = false;
+    let warning: string | null = null;
+
+    if (creds.botToken) {
+      const client = new TelegramApiClient({
+        botToken: creds.botToken,
+        baseUrl: c.env.TELEGRAM_API_BASE_URL,
+      });
+      const me = await client.getMe();
+      if (me.ok) {
+        botVerified = true;
+        const origin = new URL(c.req.url).origin;
+        const webhookUrl = `${origin}/telegram/webhook`;
+        const wh = await client.setWebhook({
+          url: webhookUrl,
+          secretToken: creds.webhookSecret,
+        });
+        if (wh.ok) {
+          webhookRegistered = true;
+          await updateTelegramBotIdentity({
+            db,
+            botId: String(me.result.id),
+            botUsername: me.result.username ?? "",
+            webhookUrl,
+          });
+        } else {
+          await updateTelegramBotIdentity({
+            db,
+            botId: String(me.result.id),
+            botUsername: me.result.username ?? "",
+          });
+          warning = `机器人已保存并连通（@${me.result.username ?? me.result.id}），但自动注册回调未完成：${wh.description}`;
+        }
+      } else {
+        warning = `凭据已保存，但连通校验失败：${me.description}`;
+      }
+    }
+
+    const config = await readTelegramConfig(db, c.env);
+    const result: SaveTelegramCredentialsResult = {
+      config,
+      botVerified,
+      webhookRegistered,
+      warning,
+    };
+    return c.json(successEnvelope(result, c.get("requestId")), 200);
+  });
+
+  app.get("/api/v1/telegram/cars/configs", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: true });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: false });
+    const carRows = await db
+      .prepare(`SELECT id FROM cars ORDER BY created_at DESC`)
+      .all<{ id: string }>();
+    const rawConfigs = await Promise.all(
+      carRows.results.map((r) => readCarNotificationConfig(db, r.id)),
+    );
+    const configs: CarNotificationConfigItem[] = rawConfigs.filter(
+      (item): item is CarNotificationConfigItem => item !== null,
+    );
+    return c.json(successEnvelope(configs, c.get("requestId")), 200);
   });
 
   app.patch("/api/v1/telegram/settings", async (c) => {
@@ -192,9 +286,10 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   app.post("/api/v1/telegram/targets/:id/send-register", async (c) => {
     const { db, installation } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
-    const token = c.env.TELEGRAM_BOT_TOKEN?.trim();
+    const creds = await resolveTelegramCredentials(db, c.env);
+    const token = creds.botToken;
     if (!token) {
-      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 TELEGRAM_BOT_TOKEN。");
+      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
     }
     const targets = await listTelegramTargets(db);
     const target = targets.find((t) => t.id === c.req.param("id"));
@@ -402,9 +497,10 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   app.post("/api/v1/message-templates/test-send", async (c) => {
     const { db } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
-    const token = c.env.TELEGRAM_BOT_TOKEN?.trim();
+    const creds = await resolveTelegramCredentials(db, c.env);
+    const token = creds.botToken;
     if (!token) {
-      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 TELEGRAM_BOT_TOKEN。");
+      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
     }
     const tgConfig = await readTelegramConfig(db, c.env);
     if (!tgConfig.adminBound || !tgConfig.adminPrivateChatId) {
@@ -468,9 +564,10 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   app.post("/api/v1/bill-batches/:id/send-telegram", async (c) => {
     const { db, installation } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
-    const token = c.env.TELEGRAM_BOT_TOKEN?.trim();
+    const creds = await resolveTelegramCredentials(db, c.env);
+    const token = creds.botToken;
     if (!token) {
-      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 TELEGRAM_BOT_TOKEN。");
+      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
     }
     const body = await parseJsonObject(c);
     const forceTemplateRefresh = readOptionalBoolean(body, "forceTemplateRefresh") ?? false;
@@ -556,15 +653,16 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
     const { db } = await requireSchemaGate(c, { allowMaintenance: true });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
 
-    const token = c.env.TELEGRAM_BOT_TOKEN?.trim();
-    const webhookSecret = c.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+    const creds = await resolveTelegramCredentials(db, c.env);
+    const token = creds.botToken;
+    const webhookSecret = creds.webhookSecret;
     const issues: string[] = [];
 
     if (!token) {
-      issues.push("未配置 TELEGRAM_BOT_TOKEN Secret。");
+      issues.push("尚未配置机器人 Token。");
     }
     if (!webhookSecret) {
-      issues.push("未配置 TELEGRAM_WEBHOOK_SECRET Secret。");
+      issues.push("尚未生成消息回调校验密钥。");
     }
 
     let botReachable = false;

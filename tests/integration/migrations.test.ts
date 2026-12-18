@@ -75,6 +75,7 @@ describe("D1 migrations and installation metadata", () => {
       "0007_s06_backup_restore.sql",
       "0008_s07_car_default_cycle.sql",
       "0009_s07_car_anchor_date.sql",
+      "0010_s08_telegram_bot_secrets.sql",
     ]);
   });
 

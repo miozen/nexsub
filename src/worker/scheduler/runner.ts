@@ -16,6 +16,7 @@ import {
   readNotificationRules,
   readTelegramConfig,
   releaseJobLease,
+  resolveTelegramCredentials,
 } from "../db/telegram";
 import { resolveRuntimeConfig, type WorkerBindings } from "../env";
 import type { TelegramTransport } from "../telegram/client";
@@ -458,56 +459,7 @@ export async function runScheduledCycle(params: {
           }
         }
 
-        // 2d) Scheduled leave platform removal reminder (1 day ahead or today, D160)
-        if (rules.leaveReminderEnabled) {
-          const tomorrow = addDays(localToday, 1);
-          const leaveRows = await db
-            .prepare(
-              `SELECT mship.id, mship.leave_effective_date, m.display_name, c.title AS car_title
-               FROM memberships mship
-               INNER JOIN members m ON m.id = mship.member_id
-               INNER JOIN cars c ON c.id = mship.car_id
-               WHERE mship.platform_removal_pending = 1
-                 AND mship.leave_effective_date IS NOT NULL
-                 AND mship.leave_effective_date <= ?
-               LIMIT 30`,
-            )
-            .bind(tomorrow)
-            .all<{
-              id: string;
-              leave_effective_date: string;
-              display_name: string;
-              car_title: string;
-            }>();
-
-          for (const lv of leaveRows.results) {
-            todoHighlights.push(
-              `• 离车移除平台待办：${lv.car_title} / ${lv.display_name}（生效日 ${lv.leave_effective_date}）`,
-            );
-            const dKey = `leave_rem:${lv.id}:${lv.leave_effective_date}`;
-            const claimed = await tryClaimDispatch({
-              db,
-              dispatchKey: dKey,
-              ruleKind: "leave_reminder",
-              entityId: lv.id,
-              localDate: localToday,
-              outboxId: dKey,
-            });
-            if (claimed && tgConfig.adminBound) {
-              await prepareOutboxStatement(db, {
-                eventKey: dKey,
-                eventType: "admin.reminder",
-                targetType: "admin",
-                targetId: lv.id,
-                payload: {
-                  text: `🚪 <b>成员计划下车操作提醒</b>\n合租车：${escapeTgHtml(lv.car_title)}\n成员：<b>${escapeTgHtml(lv.display_name)}</b>\n生效日期：<code>${escapeTgHtml(lv.leave_effective_date)}</code>\n请按需前往平台移除账号并在 Web 后台勾选完成。`,
-                },
-                nowIso,
-              }).run();
-              scheduledReminders += 1;
-            }
-          }
-        }
+        // 2d) D280: Scheduled leave platform-removal reminders have been retired (leave completes immediately without secondary removal todo).
 
         // 2e) Optional daily digest (D161: default send only when todos exist)
         if (rules.dailyDigestEnabled && tgConfig.adminBound) {
@@ -561,10 +513,11 @@ export async function runScheduledCycle(params: {
     }
 
     // Phase 3.5: Lowest-priority optional encrypted backup to Admin DM (D207, D230)
+    const tgCreds = await resolveTelegramCredentials(db, params.env);
     if (
       params.runKind !== "manual_outbox" &&
       params.env.BACKUP_ENCRYPTION_KEY?.trim() &&
-      params.env.TELEGRAM_BOT_TOKEN?.trim()
+      tgCreds.botToken
     ) {
       const bSched = await db
         .prepare(

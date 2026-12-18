@@ -711,3 +711,126 @@ export async function deleteExchangeRate(params: {
   ]);
   return { ok: true };
 }
+
+export async function deleteCategory(params: {
+  db: D1Database;
+  id: string;
+  requestId: string;
+}): Promise<MutationSuccess | MutationFailure> {
+  const existing = await params.db
+    .prepare(`SELECT id, name FROM reference_categories WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; name: string }>();
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "分类不存在。" };
+  }
+  const [subRef, platRef] = await Promise.all([
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM subscriptions WHERE category_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM reference_platforms WHERE category_id = ?`)
+      .bind(params.id)
+      .first<{ cnt: number }>(),
+  ]);
+  if ((subRef?.cnt ?? 0) > 0 || (platRef?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      code: "CONFLICT",
+      message: `分类「${existing.name}」已被订阅或平台引用，无法删除，请改用停用。`,
+    };
+  }
+  const nowIso = new Date().toISOString();
+  await params.db.batch([
+    params.db.prepare(`DELETE FROM reference_categories WHERE id = ?`).bind(params.id),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "reference.category.delete",
+      entityType: "reference_category",
+      entityId: params.id,
+      summary: `删除未引用分类：${existing.name}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
+}
+
+export async function deletePlatform(params: {
+  db: D1Database;
+  id: string;
+  requestId: string;
+}): Promise<MutationSuccess | MutationFailure> {
+  const existing = await params.db
+    .prepare(`SELECT id, name FROM reference_platforms WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; name: string }>();
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "平台不存在。" };
+  }
+  const subRef = await params.db
+    .prepare(`SELECT COUNT(*) AS cnt FROM subscriptions WHERE platform_id = ?`)
+    .bind(params.id)
+    .first<{ cnt: number }>();
+  if ((subRef?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      code: "CONFLICT",
+      message: `平台「${existing.name}」已被订阅引用，无法删除，请改用停用。`,
+    };
+  }
+  const nowIso = new Date().toISOString();
+  await params.db.batch([
+    params.db.prepare(`DELETE FROM reference_platforms WHERE id = ?`).bind(params.id),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "reference.platform.delete",
+      entityType: "reference_platform",
+      entityId: params.id,
+      summary: `删除未引用平台：${existing.name}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
+}
+
+export async function deleteRegion(params: {
+  db: D1Database;
+  id: string;
+  requestId: string;
+}): Promise<MutationSuccess | MutationFailure> {
+  const existing = await params.db
+    .prepare(`SELECT id, code, name FROM reference_regions WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; code: string; name: string }>();
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "订阅地区不存在。" };
+  }
+  const subRef = await params.db
+    .prepare(`SELECT COUNT(*) AS cnt FROM subscriptions WHERE region_code = ?`)
+    .bind(existing.code)
+    .first<{ cnt: number }>();
+  if ((subRef?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      code: "CONFLICT",
+      message: `地区「${existing.code} · ${existing.name}」已被订阅引用，无法删除，请改用停用。`,
+    };
+  }
+  const nowIso = new Date().toISOString();
+  await params.db.batch([
+    params.db.prepare(`DELETE FROM reference_regions WHERE id = ?`).bind(params.id),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "reference.region.delete",
+      entityType: "reference_region",
+      entityId: params.id,
+      summary: `删除未引用地区：${existing.code} · ${existing.name}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
+}

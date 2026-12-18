@@ -12,8 +12,11 @@ import {
   createCurrency,
   createPlatform,
   createRegion,
+  deleteCategory,
   deleteCurrency,
   deleteExchangeRate,
+  deletePlatform,
+  deleteRegion,
   updateCategory,
   updateCurrency,
   updatePlatform,
@@ -195,6 +198,20 @@ export function registerSettingsAndOpsRoutes(app: NexSubHonoApp): void {
     return c.json(successEnvelope(bundle, c.get("requestId")), 200);
   });
 
+  app.delete("/api/v1/reference-data/categories/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    unwrapMutation(
+      await deleteCategory({
+        db,
+        id: c.req.param("id"),
+        requestId: c.get("requestId"),
+      }),
+    );
+    const bundle = await readReferenceDataBundle(db);
+    return c.json(successEnvelope(bundle, c.get("requestId")), 200);
+  });
+
   app.post("/api/v1/reference-data/platforms", async (c) => {
     const { db } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
@@ -226,6 +243,20 @@ export function registerSettingsAndOpsRoutes(app: NexSubHonoApp): void {
         iconKey: readOptionalNullableString(body, "iconKey"),
         sortOrder: readOptionalInt(body, "sortOrder"),
         isActive: readOptionalBoolean(body, "isActive"),
+        requestId: c.get("requestId"),
+      }),
+    );
+    const bundle = await readReferenceDataBundle(db);
+    return c.json(successEnvelope(bundle, c.get("requestId")), 200);
+  });
+
+  app.delete("/api/v1/reference-data/platforms/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    unwrapMutation(
+      await deletePlatform({
+        db,
+        id: c.req.param("id"),
         requestId: c.get("requestId"),
       }),
     );
@@ -314,6 +345,20 @@ export function registerSettingsAndOpsRoutes(app: NexSubHonoApp): void {
         name: readOptionalString(body, "name"),
         sortOrder: readOptionalInt(body, "sortOrder"),
         isActive: readOptionalBoolean(body, "isActive"),
+        requestId: c.get("requestId"),
+      }),
+    );
+    const bundle = await readReferenceDataBundle(db);
+    return c.json(successEnvelope(bundle, c.get("requestId")), 200);
+  });
+
+  app.delete("/api/v1/reference-data/regions/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    unwrapMutation(
+      await deleteRegion({
+        db,
+        id: c.req.param("id"),
         requestId: c.get("requestId"),
       }),
     );

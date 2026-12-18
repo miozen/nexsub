@@ -25,7 +25,7 @@ import { TelegramApiClient, type TelegramTransport } from "../telegram/client";
 import { prepareAuditStatement } from "./audit";
 import { verifyOwnerCurrentPassword } from "./auth";
 import { readInstallationState } from "./installation";
-import { readTelegramConfig } from "./telegram";
+import { readTelegramConfig, resolveTelegramCredentials } from "./telegram";
 
 /**
  * Exact parent-before-child order for portable backup & replace-restore (D204, D205).
@@ -419,8 +419,11 @@ export async function sendEncryptedBackupToAdminDm(params: {
   | { ok: true; backupId: string; messageId: string }
   | { ok: false; code: "UNPROCESSABLE_ENTITY" | "INTERNAL_ERROR"; message: string }
 > {
-  const token = params.env.TELEGRAM_BOT_TOKEN?.trim();
-  const tgCfg = await readTelegramConfig(params.db, params.env);
+  const [creds, tgCfg] = await Promise.all([
+    resolveTelegramCredentials(params.db, params.env),
+    readTelegramConfig(params.db, params.env),
+  ]);
+  const token = creds.botToken;
   if (!token || !tgCfg.adminBound || !tgCfg.adminPrivateChatId) {
     return {
       ok: false,

@@ -34,20 +34,274 @@ interface TelegramConfigRow {
   updated_at: string;
 }
 
+interface TelegramBotSecretsRow {
+  id: number;
+  bot_token_enc: string | null;
+  bot_token_hint: string | null;
+  webhook_secret_enc: string | null;
+  updated_at: string;
+}
+
+export interface ResolvedTelegramCredentials {
+  botToken: string | null;
+  webhookSecret: string | null;
+  botTokenHint: string | null;
+  source: "db" | "env" | "none";
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i] ?? 0);
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function maskBotToken(token: string): string {
+  const t = token.trim();
+  if (t.length <= 10) return "****";
+  return `${t.slice(0, 6)}…${t.slice(-4)}`;
+}
+
+async function deriveTelegramSecretKey(
+  db: D1Database,
+  env: WorkerBindings,
+): Promise<CryptoKey> {
+  const inst = await db
+    .prepare(`SELECT created_at FROM installation WHERE id = 1 LIMIT 1`)
+    .first<{ created_at: string }>();
+  const seed =
+    env.BACKUP_ENCRYPTION_KEY?.trim() ||
+    env.ADMIN_BOOTSTRAP_SECRET?.trim() ||
+    `nexsub-tg-local:${inst?.created_at ?? "v1"}`;
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`nexsub-telegram-secret-key-v1:${seed}`),
+  );
+  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+}
+
+async function encryptSecretText(
+  db: D1Database,
+  env: WorkerBindings,
+  plaintext: string,
+): Promise<string> {
+  const key = await deriveTelegramSecretKey(db, env);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      key,
+      new TextEncoder().encode(plaintext),
+    ),
+  );
+  return `v1:${bytesToBase64(iv)}:${bytesToBase64(cipher)}`;
+}
+
+async function decryptSecretText(
+  db: D1Database,
+  env: WorkerBindings,
+  encoded: string | null,
+): Promise<string | null> {
+  if (!encoded || !encoded.startsWith("v1:")) return null;
+  const parts = encoded.split(":");
+  if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
+  try {
+    const key = await deriveTelegramSecretKey(db, env);
+    const iv = base64ToBytes(parts[1]);
+    const cipher = base64ToBytes(parts[2]);
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: iv as BufferSource },
+      key,
+      cipher as BufferSource,
+    );
+    return new TextDecoder().decode(plain);
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveTelegramCredentials(
+  db: D1Database,
+  env: WorkerBindings,
+): Promise<ResolvedTelegramCredentials> {
+  let row: TelegramBotSecretsRow | null = null;
+  try {
+    row = await db
+      .prepare(`SELECT * FROM telegram_bot_secrets WHERE id = 1 LIMIT 1`)
+      .first<TelegramBotSecretsRow>();
+  } catch {
+    // Table may not exist yet before migration 0010
+  }
+
+  const dbToken = row?.bot_token_enc
+    ? await decryptSecretText(db, env, row.bot_token_enc)
+    : null;
+  const dbSecret = row?.webhook_secret_enc
+    ? await decryptSecretText(db, env, row.webhook_secret_enc)
+    : null;
+
+  const envToken = env.TELEGRAM_BOT_TOKEN?.trim() || null;
+  const envSecret = env.TELEGRAM_WEBHOOK_SECRET?.trim() || null;
+
+  const botToken = dbToken || envToken;
+  const webhookSecret = dbSecret || envSecret;
+  const source: "db" | "env" | "none" = dbToken
+    ? "db"
+    : envToken
+      ? "env"
+      : "none";
+  const botTokenHint = dbToken
+    ? row?.bot_token_hint ?? maskBotToken(dbToken)
+    : envToken
+      ? maskBotToken(envToken)
+      : null;
+
+  return { botToken, webhookSecret, botTokenHint, source };
+}
+
+export async function saveTelegramBotCredentials(params: {
+  db: D1Database;
+  env: WorkerBindings;
+  botToken?: string;
+  adminTgUserId?: string;
+  clearToken?: boolean;
+  requestId: string;
+}): Promise<ResolvedTelegramCredentials> {
+  const nowIso = new Date().toISOString();
+  const stmts: D1PreparedStatement[] = [];
+
+  if (params.clearToken) {
+    stmts.push(
+      params.db
+        .prepare(
+          `UPDATE telegram_bot_secrets
+           SET bot_token_enc = NULL,
+               bot_token_hint = NULL,
+               webhook_secret_enc = NULL,
+               updated_at = ?
+           WHERE id = 1`,
+        )
+        .bind(nowIso),
+      params.db
+        .prepare(
+          `UPDATE telegram_config
+           SET bot_id = NULL,
+               bot_username = NULL,
+               webhook_url = NULL,
+               webhook_verified_at = NULL,
+               updated_at = ?
+           WHERE id = 1`,
+        )
+        .bind(nowIso),
+    );
+  } else if (params.botToken !== undefined && params.botToken.trim().length > 0) {
+    const cleanToken = params.botToken.trim();
+    const tokenEnc = await encryptSecretText(params.db, params.env, cleanToken);
+    const hint = maskBotToken(cleanToken);
+    const existing = await resolveTelegramCredentials(params.db, params.env);
+    const nextSecret = existing.webhookSecret || generateRandomHex(24);
+    const secretEnc = await encryptSecretText(params.db, params.env, nextSecret);
+
+    stmts.push(
+      params.db
+        .prepare(
+          `INSERT INTO telegram_bot_secrets (id, bot_token_enc, bot_token_hint, webhook_secret_enc, updated_at)
+           VALUES (1, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             bot_token_enc = excluded.bot_token_enc,
+             bot_token_hint = excluded.bot_token_hint,
+             webhook_secret_enc = excluded.webhook_secret_enc,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(tokenEnc, hint, secretEnc, nowIso),
+    );
+  }
+
+  if (params.adminTgUserId !== undefined) {
+    const cleanId = params.adminTgUserId.trim();
+    if (cleanId.length === 0) {
+      stmts.push(
+        params.db
+          .prepare(
+            `UPDATE telegram_config
+             SET admin_tg_user_id = NULL,
+                 admin_tg_username = NULL,
+                 admin_private_chat_id = NULL,
+                 updated_at = ?
+             WHERE id = 1`,
+          )
+          .bind(nowIso),
+      );
+    } else {
+      if (!/^\d{4,24}$/.test(cleanId)) {
+        throw new Error("管理员 Telegram ID 必须为纯数字。");
+      }
+      stmts.push(
+        params.db
+          .prepare(
+            `UPDATE telegram_config
+             SET admin_tg_user_id = ?,
+                 admin_private_chat_id = ?,
+                 updated_at = ?
+             WHERE id = 1`,
+          )
+          .bind(cleanId, cleanId, nowIso),
+      );
+    }
+  }
+
+  if (stmts.length > 0) {
+    stmts.push(
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "telegram.credentials.update",
+        entityType: "telegram_config",
+        entityId: "1",
+        summary: params.clearToken
+          ? "已清除页面保存的 Telegram 机器人凭据"
+          : "已更新 Telegram 机器人配置与管理员绑定",
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    );
+    await params.db.batch(stmts);
+  }
+
+  return resolveTelegramCredentials(params.db, params.env);
+}
+
 export async function readTelegramConfig(
   db: D1Database,
   env: WorkerBindings,
 ): Promise<TelegramConfigStatus> {
-  const row = await db
-    .prepare(`SELECT * FROM telegram_config WHERE id = 1 LIMIT 1`)
-    .first<TelegramConfigRow>();
+  const [row, creds] = await Promise.all([
+    db
+      .prepare(`SELECT * FROM telegram_config WHERE id = 1 LIMIT 1`)
+      .first<TelegramConfigRow>(),
+    resolveTelegramCredentials(db, env),
+  ]);
 
-  const hasToken = Boolean(env.TELEGRAM_BOT_TOKEN?.trim());
-  const hasSecret = Boolean(env.TELEGRAM_WEBHOOK_SECRET?.trim());
+  const hasToken = Boolean(creds.botToken);
+  const hasSecret = Boolean(creds.webhookSecret);
 
   if (!row) {
     return {
       botTokenConfigured: hasToken,
+      botTokenHint: creds.botTokenHint,
+      credentialsSource: creds.source,
       webhookSecretConfigured: hasSecret,
       botId: null,
       botUsername: null,
@@ -64,6 +318,8 @@ export async function readTelegramConfig(
 
   return {
     botTokenConfigured: hasToken,
+    botTokenHint: creds.botTokenHint,
+    credentialsSource: creds.source,
     webhookSecretConfigured: hasSecret,
     botId: row.bot_id,
     botUsername: row.bot_username,

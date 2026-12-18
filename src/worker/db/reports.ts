@@ -883,9 +883,9 @@ export async function getDashboardOverview(
       id: `ag_lv_${lv.id}`,
       date: lv.leave_effective_date,
       kind: "member_change",
-      title: `成员计划下车：${lv.display_name} (${lv.car_title})`,
+      title: `计划下车：${lv.display_name}（${lv.car_title}）`,
       amountLabel: null,
-      statusLabel: "待移出",
+      statusLabel: "即将下车",
       targetTab: "cars",
     });
   }

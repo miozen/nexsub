@@ -7,6 +7,7 @@ import type {
   OutboxEventItem,
   OutboxStatus,
   RenderedBatchPreview,
+  SaveTelegramCredentialsResult,
   TelegramConfigStatus,
   TelegramDiagnosticsResult,
   TelegramDiscoveryItem,
@@ -26,6 +27,21 @@ export function updateTelegramSettingsApi(
     method: "PATCH",
     body: { pinBillsDefault },
   });
+}
+
+export function saveTelegramCredentialsApi(input: {
+  botToken?: string;
+  adminTgUserId?: string;
+  clearToken?: boolean;
+}): Promise<SaveTelegramCredentialsResult> {
+  return requestJson<SaveTelegramCredentialsResult>("/api/v1/telegram/credentials", {
+    method: "PUT",
+    body: input,
+  });
+}
+
+export function listCarNotificationConfigsApi(): Promise<CarNotificationConfigItem[]> {
+  return requestJson<CarNotificationConfigItem[]>("/api/v1/telegram/cars/configs");
 }
 
 export function createTelegramBindCodeApi(): Promise<{

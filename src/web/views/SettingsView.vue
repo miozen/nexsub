@@ -5,12 +5,15 @@ import type {
   AuditEventItem,
   BackupModuleStatusData,
   BackupRecordItem,
+  CategoryItem,
   CsvImportPreviewResult,
   CsvImportPreviewRow,
   CurrencyItem,
   LocalIconKey,
   OpsStatusData,
+  PlatformItem,
   ReferenceDataBundle,
+  RegionItem,
   RestorePreviewResult,
   SessionStatusData,
   SystemPreferences,
@@ -21,8 +24,11 @@ import {
   createCurrencyItem,
   createPlatformItem,
   createRegionItem,
+  deleteCategoryItem,
   deleteCurrencyItem,
   deleteExchangeRateItem,
+  deletePlatformItem,
+  deleteRegionItem,
   getCsrfToken,
   getOpsStatus,
   getReferenceData,
@@ -95,20 +101,31 @@ const prefForm = reactive({
 
 const restorePassword = ref("");
 
-// 基础资料新增 / 编辑弹窗状态
+// 新增弹窗
 const showAddPlatformModal = ref(false);
 const showAddCategoryModal = ref(false);
 const showAddCurrencyModal = ref(false);
 const showAddRegionModal = ref(false);
 const showAddRateModal = ref(false);
 
-const newCategory = reactive({ name: "", iconKey: "package" as LocalIconKey, sortOrder: 200 });
-const newPlatform = reactive({ name: "", categoryId: "", iconKey: "", sortOrder: 200 });
-const newCurrency = reactive({ code: "", name: "", symbol: "", minorUnits: 2, sortOrder: 200 });
-const editingCurrency = ref<CurrencyItem | null>(null);
-const editCurrencyForm = reactive({ name: "", symbol: "", sortOrder: 200 });
-const newRegion = reactive({ code: "", name: "", sortOrder: 200 });
+const newCategory = reactive({ name: "", iconKey: "package" as LocalIconKey });
+const newPlatform = reactive({ name: "", categoryId: "" });
+const newCurrency = reactive({ code: "", name: "", symbol: "", minorUnits: 2 });
+const newRegion = reactive({ code: "", name: "" });
 const newRate = reactive({ fromCurrency: "USD", toCurrency: "CNY", rateDecimal: "", note: "" });
+
+// 编辑弹窗（统一支持编辑与左下角安全删除）
+const editingCurrency = ref<CurrencyItem | null>(null);
+const editCurrencyForm = reactive({ name: "", symbol: "" });
+
+const editingPlatform = ref<PlatformItem | null>(null);
+const editPlatformForm = reactive({ name: "", categoryId: "" });
+
+const editingCategory = ref<CategoryItem | null>(null);
+const editCategoryForm = reactive({ name: "", iconKey: "package" as LocalIconKey });
+
+const editingRegion = ref<RegionItem | null>(null);
+const editRegionForm = reactive({ name: "" });
 
 const pwdForm = reactive({ currentPassword: "", newPassword: "", confirmPassword: "" });
 const securityActionPassword = ref("");
@@ -141,7 +158,7 @@ const ICON_LABELS: Record<LocalIconKey, string> = {
 const TABLE_COUNT_LABELS: Record<string, string> = {
   subscriptions: "订阅计划",
   cars: "合租车",
-  members: "全局成员",
+  members: "成员",
   car_memberships: "合租关系",
   memberships: "合租关系",
   bills: "账单",
@@ -154,12 +171,69 @@ const TABLE_COUNT_LABELS: Record<string, string> = {
   account_ledger: "账户流水",
   qr_assets: "收款二维码",
   exchange_rates: "参考汇率",
-  telegram_targets: "通知群组",
+  telegram_targets: "合租群",
   platforms: "平台档案",
   categories: "订阅分类",
   currencies: "币种清单",
   regions: "订阅地区",
 };
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  "auth.setup": "初始化管理员密码",
+  "auth.login": "管理员登录",
+  "auth.logout": "退出登录",
+  "auth.password.change": "修改管理员密码",
+  "auth.sessions.revoke_all": "清除全部会话",
+  "auth.recover": "恢复重置密码",
+  "installation.maintenance.toggle": "切换系统维护模式",
+  "installation.automation.toggle": "切换自动任务开关",
+  "settings.update": "更新系统默认设置",
+  "settings.restore_defaults": "恢复默认业务设置",
+  "reference.category.create": "新增订阅分类",
+  "reference.category.update": "更新订阅分类",
+  "reference.category.delete": "删除订阅分类",
+  "reference.platform.create": "新增平台档案",
+  "reference.platform.update": "更新平台档案",
+  "reference.platform.delete": "删除平台档案",
+  "reference.currency.create": "新增币种",
+  "reference.currency.update": "更新币种",
+  "reference.currency.delete": "删除币种",
+  "reference.region.create": "新增订阅地区",
+  "reference.region.update": "更新订阅地区",
+  "reference.region.delete": "删除订阅地区",
+  "reference.rate.upsert": "保存参考汇率",
+  "reference.rate.delete": "删除参考汇率",
+  "subscription.create": "新建订阅",
+  "subscription.update": "编辑订阅",
+  "subscription.pause": "暂停订阅",
+  "subscription.resume": "恢复订阅",
+  "subscription.archive": "归档订阅",
+  "subscription.delete": "删除订阅",
+  "car.create": "新建合租车",
+  "car.update": "编辑合租车",
+  "car.delete": "删除合租车",
+  "member.create": "新建成员",
+  "member.update": "编辑成员",
+  "member.delete": "删除成员",
+  "membership.join": "成员上车",
+  "membership.leave": "成员下车",
+  "bill.issue": "生成账单",
+  "bill.payment": "记录收付款",
+  "bill.refund": "登记退款",
+  "bill.correction": "账务纠错",
+  "bill.void": "作废账单",
+  "account.create": "新建支付账户",
+  "account.recharge": "账户充值",
+  "account.calibrate": "余额校准",
+  "telegram.credentials.update": "更新机器人配置",
+  "telegram.settings.update": "更新群推送设置",
+  "backup.export": "导出加密备份",
+  "backup.restore": "执行替换恢复",
+};
+
+function auditActionLabel(action: string): string {
+  return AUDIT_ACTION_LABELS[action] ?? action;
+}
 
 function iconLabel(key: LocalIconKey): string {
   return ICON_LABELS[key] ?? "默认图标";
@@ -344,7 +418,7 @@ async function handleRestoreDefaults(): Promise<void> {
     const updated = await restoreSettingsDefaults(restorePassword.value);
     restorePassword.value = "";
     syncPrefForm(updated);
-  }, "已恢复业务默认设置（历史账单、余额与安全凭据未受影响）。");
+  }, "已恢复业务默认设置（历史账单、余额与登录凭据未受影响）。");
 }
 
 async function handleSeedDefaults(): Promise<void> {
@@ -354,44 +428,7 @@ async function handleSeedDefaults(): Promise<void> {
   }, "已完成默认基础资料补缺（未覆盖任何已修改条目）。");
 }
 
-async function handleAddCategory(): Promise<void> {
-  await runAction(async () => {
-    refData.value = await createCategoryItem({
-      name: newCategory.name.trim(),
-      iconKey: newCategory.iconKey,
-      sortOrder: newCategory.sortOrder,
-    });
-    newCategory.name = "";
-    showAddCategoryModal.value = false;
-  }, "订阅分类已新增。");
-}
-
-async function handleToggleCategory(id: string, currentActive: boolean): Promise<void> {
-  await runAction(async () => {
-    refData.value = await updateCategoryItem(id, { isActive: !currentActive });
-  }, currentActive ? "分类已停用。" : "分类已启用。");
-}
-
-async function handleAddPlatform(): Promise<void> {
-  await runAction(async () => {
-    refData.value = await createPlatformItem({
-      name: newPlatform.name.trim(),
-      categoryId: newPlatform.categoryId || null,
-      iconKey: newPlatform.iconKey || null,
-      sortOrder: newPlatform.sortOrder,
-    });
-    newPlatform.name = "";
-    newPlatform.categoryId = "";
-    showAddPlatformModal.value = false;
-  }, "平台档案已新增。");
-}
-
-async function handleTogglePlatform(id: string, currentActive: boolean): Promise<void> {
-  await runAction(async () => {
-    refData.value = await updatePlatformItem(id, { isActive: !currentActive });
-  }, currentActive ? "平台已停用。" : "平台已启用。");
-}
-
+// --- 币种 CRUD ---
 async function handleAddCurrency(): Promise<void> {
   await runAction(async () => {
     refData.value = await createCurrencyItem({
@@ -399,7 +436,6 @@ async function handleAddCurrency(): Promise<void> {
       name: newCurrency.name.trim(),
       symbol: newCurrency.symbol.trim(),
       minorUnits: newCurrency.minorUnits,
-      sortOrder: newCurrency.sortOrder,
     });
     newCurrency.code = "";
     newCurrency.name = "";
@@ -409,19 +445,11 @@ async function handleAddCurrency(): Promise<void> {
   }, "币种已新增。");
 }
 
-async function handleToggleCurrency(code: string, currentActive: boolean): Promise<void> {
-  await runAction(async () => {
-    refData.value = await updateCurrencyItem(code, { isActive: !currentActive });
-  }, currentActive ? "币种已停用。" : "币种已启用。");
-}
-
 function openEditCurrency(cur: CurrencyItem): void {
   errorMessage.value = null;
-  notice.value = null;
   editingCurrency.value = cur;
   editCurrencyForm.name = cur.name;
   editCurrencyForm.symbol = cur.symbol;
-  editCurrencyForm.sortOrder = cur.sortOrder;
 }
 
 async function handleSaveCurrencyEdit(): Promise<void> {
@@ -431,10 +459,16 @@ async function handleSaveCurrencyEdit(): Promise<void> {
     refData.value = await updateCurrencyItem(cur.code, {
       name: editCurrencyForm.name.trim(),
       symbol: editCurrencyForm.symbol.trim(),
-      sortOrder: editCurrencyForm.sortOrder,
+      sortOrder: cur.sortOrder,
     });
     editingCurrency.value = null;
   }, `币种 ${cur.code} 已更新。`);
+}
+
+async function handleToggleCurrency(code: string, currentActive: boolean): Promise<void> {
+  await runAction(async () => {
+    refData.value = await updateCurrencyItem(code, { isActive: !currentActive });
+  }, currentActive ? "币种已停用。" : "币种已启用。");
 }
 
 async function handleDeleteCurrency(cur: CurrencyItem): Promise<void> {
@@ -443,23 +477,133 @@ async function handleDeleteCurrency(cur: CurrencyItem): Promise<void> {
   }
   await runAction(async () => {
     refData.value = await deleteCurrencyItem(cur.code);
-    if (editingCurrency.value?.code === cur.code) {
-      editingCurrency.value = null;
-    }
+    if (editingCurrency.value?.code === cur.code) editingCurrency.value = null;
   }, `币种 ${cur.code} 已删除。`);
 }
 
+// --- 平台 CRUD ---
+async function handleAddPlatform(): Promise<void> {
+  await runAction(async () => {
+    refData.value = await createPlatformItem({
+      name: newPlatform.name.trim(),
+      categoryId: newPlatform.categoryId || null,
+    });
+    newPlatform.name = "";
+    newPlatform.categoryId = "";
+    showAddPlatformModal.value = false;
+  }, "平台档案已新增。");
+}
+
+function openEditPlatform(p: PlatformItem): void {
+  errorMessage.value = null;
+  editingPlatform.value = p;
+  editPlatformForm.name = p.name;
+  editPlatformForm.categoryId = p.categoryId ?? "";
+}
+
+async function handleSavePlatformEdit(): Promise<void> {
+  const p = editingPlatform.value;
+  if (!p) return;
+  await runAction(async () => {
+    refData.value = await updatePlatformItem(p.id, {
+      name: editPlatformForm.name.trim(),
+      categoryId: editPlatformForm.categoryId || null,
+    });
+    editingPlatform.value = null;
+  }, `平台「${editPlatformForm.name.trim()}」已更新。`);
+}
+
+async function handleTogglePlatform(id: string, currentActive: boolean): Promise<void> {
+  await runAction(async () => {
+    refData.value = await updatePlatformItem(id, { isActive: !currentActive });
+  }, currentActive ? "平台已停用。" : "平台已启用。");
+}
+
+async function handleDeletePlatform(p: PlatformItem): Promise<void> {
+  if (!window.confirm(`确定删除平台「${p.name}」吗？已被订阅引用的平台无法删除。`)) {
+    return;
+  }
+  await runAction(async () => {
+    refData.value = await deletePlatformItem(p.id);
+    if (editingPlatform.value?.id === p.id) editingPlatform.value = null;
+  }, `平台「${p.name}」已删除。`);
+}
+
+// --- 分类 CRUD ---
+async function handleAddCategory(): Promise<void> {
+  await runAction(async () => {
+    refData.value = await createCategoryItem({
+      name: newCategory.name.trim(),
+      iconKey: newCategory.iconKey,
+    });
+    newCategory.name = "";
+    showAddCategoryModal.value = false;
+  }, "订阅分类已新增。");
+}
+
+function openEditCategory(c: CategoryItem): void {
+  errorMessage.value = null;
+  editingCategory.value = c;
+  editCategoryForm.name = c.name;
+  editCategoryForm.iconKey = c.iconKey;
+}
+
+async function handleSaveCategoryEdit(): Promise<void> {
+  const c = editingCategory.value;
+  if (!c) return;
+  await runAction(async () => {
+    refData.value = await updateCategoryItem(c.id, {
+      name: editCategoryForm.name.trim(),
+      iconKey: editCategoryForm.iconKey,
+    });
+    editingCategory.value = null;
+  }, `分类「${editCategoryForm.name.trim()}」已更新。`);
+}
+
+async function handleToggleCategory(id: string, currentActive: boolean): Promise<void> {
+  await runAction(async () => {
+    refData.value = await updateCategoryItem(id, { isActive: !currentActive });
+  }, currentActive ? "分类已停用。" : "分类已启用。");
+}
+
+async function handleDeleteCategory(c: CategoryItem): Promise<void> {
+  if (!window.confirm(`确定删除分类「${c.name}」吗？已被订阅或平台引用的分类无法删除。`)) {
+    return;
+  }
+  await runAction(async () => {
+    refData.value = await deleteCategoryItem(c.id);
+    if (editingCategory.value?.id === c.id) editingCategory.value = null;
+  }, `分类「${c.name}」已删除。`);
+}
+
+// --- 地区 CRUD ---
 async function handleAddRegion(): Promise<void> {
   await runAction(async () => {
     refData.value = await createRegionItem({
       code: newRegion.code.trim().toUpperCase(),
       name: newRegion.name.trim(),
-      sortOrder: newRegion.sortOrder,
     });
     newRegion.code = "";
     newRegion.name = "";
     showAddRegionModal.value = false;
   }, "订阅地区已新增。");
+}
+
+function openEditRegion(r: RegionItem): void {
+  errorMessage.value = null;
+  editingRegion.value = r;
+  editRegionForm.name = r.name;
+}
+
+async function handleSaveRegionEdit(): Promise<void> {
+  const r = editingRegion.value;
+  if (!r) return;
+  await runAction(async () => {
+    refData.value = await updateRegionItem(r.id, {
+      name: editRegionForm.name.trim(),
+    });
+    editingRegion.value = null;
+  }, `地区「${r.code}」已更新。`);
 }
 
 async function handleToggleRegion(id: string, currentActive: boolean): Promise<void> {
@@ -468,6 +612,17 @@ async function handleToggleRegion(id: string, currentActive: boolean): Promise<v
   }, currentActive ? "地区已停用。" : "地区已启用。");
 }
 
+async function handleDeleteRegion(r: RegionItem): Promise<void> {
+  if (!window.confirm(`确定删除地区「${r.code} · ${r.name}」吗？已被订阅引用的地区无法删除。`)) {
+    return;
+  }
+  await runAction(async () => {
+    refData.value = await deleteRegionItem(r.id);
+    if (editingRegion.value?.id === r.id) editingRegion.value = null;
+  }, `地区「${r.code} · ${r.name}」已删除。`);
+}
+
+// --- 汇率 ---
 async function handleUpsertRate(): Promise<void> {
   await runAction(async () => {
     refData.value = await upsertExchangeRateItem({
@@ -489,6 +644,7 @@ async function handleDeleteRate(id: string): Promise<void> {
   }, "参考汇率已删除。");
 }
 
+// --- 安全与维护 ---
 async function handleChangePassword(): Promise<void> {
   if (pwdForm.newPassword !== pwdForm.confirmPassword) {
     errorMessage.value = "两次输入的新密码不一致。";
@@ -523,10 +679,11 @@ async function handleToggleMaintenance(): Promise<void> {
     securityActionPassword.value = "";
     emit("maintenanceChanged", res.maintenanceMode);
     opsStatus.value = await getOpsStatus();
-    return res.maintenanceMode ? "已开启只读维护模式。" : "已退出只读维护模式。";
-  }, "维护模式已更新。");
+    return res.maintenanceMode ? "已开启系统维护模式（暂停写入）。" : "已退出系统维护模式。";
+  }, "系统维护模式已更新。");
 }
 
+// --- 导入导出与日志 ---
 const csvImportText = ref("");
 const csvFileName = ref("import.csv");
 const csvPreview = ref<CsvImportPreviewResult | null>(null);
@@ -579,7 +736,7 @@ async function handleDownloadDiagnostics(): Promise<void> {
 async function handleShortTermCleanup(): Promise<void> {
   await runAction(async () => {
     const res = await runShortTermCleanupApi();
-    return `清理完成：过期会话 ${res.deletedSessions} 条，30 天前任务记录 ${res.deletedJobRuns} 条（长期审计与防重记录已保留）。`;
+    return `清理完成：过期会话 ${res.deletedSessions} 条，30 天前任务记录 ${res.deletedJobRuns} 条（长期操作日志与防重记录已保留）。`;
   }, "短期日志清理完成。");
 }
 
@@ -600,9 +757,10 @@ async function loadAuditEvents(silent = false): Promise<void> {
       action: auditActionFilter.value.trim() || undefined,
       limit: 50,
     });
-  }, "审计记录已刷新。");
+  }, "操作日志已刷新。");
 }
 
+// --- 备份与恢复 ---
 const backupStatus = ref<BackupModuleStatusData | null>(null);
 const backupPassphrase = ref("");
 const restoreFileBase64 = ref("");
@@ -721,12 +879,15 @@ async function handleCommitRestore(): Promise<void> {
     emit("maintenanceChanged", res.maintenanceMode);
     backupStatus.value = await getBackupStatusApi();
     opsStatus.value = await getOpsStatus();
-    return `恢复完成：新运行代次 #${res.newEpoch}，已自动锁定只读维护态，核对无误后请手动解除。`;
+    return `恢复完成（批次 #${res.newEpoch}），已自动进入维护模式，核对无误后请手动退出。`;
   }, "替换式恢复已完成。");
 }
 
 function closeAllModals(): void {
   editingCurrency.value = null;
+  editingPlatform.value = null;
+  editingCategory.value = null;
+  editingRegion.value = null;
   showAddPlatformModal.value = false;
   showAddCategoryModal.value = false;
   showAddCurrencyModal.value = false;
@@ -807,7 +968,7 @@ onBeforeUnmount(() => {
         :class="{ 'tab-active': activeTab === 'security' }"
         @click="activeTab = 'security'"
       >
-        安全与审计
+        安全与日志
       </button>
     </div>
 
@@ -825,7 +986,6 @@ onBeforeUnmount(() => {
           <h2 class="card-title">一般设置与全局业务默认值</h2>
           <p class="subtitle">新建订阅与合租车默认继承以下规则；修改后仅影响未来新建或未出账期。</p>
         </div>
-        <span class="badge badge-muted">配置 v{{ prefs.version }}</span>
       </div>
 
       <form class="stack" @submit.prevent="savePreferences">
@@ -881,7 +1041,7 @@ onBeforeUnmount(() => {
           <h3 class="form-section-title">账单与合租默认</h3>
           <div class="form-grid">
             <label class="field">
-              <span>默认提前出账天数</span>
+              <span>提前出账天数</span>
               <input
                 v-model.number="prefForm.defaultLeadDays"
                 type="number"
@@ -891,7 +1051,7 @@ onBeforeUnmount(() => {
               />
             </label>
             <label class="field">
-              <span>默认提前截止天数</span>
+              <span>收款截止提前天数</span>
               <input
                 v-model.number="prefForm.defaultDueOffsetDays"
                 type="number"
@@ -956,7 +1116,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="actions-row">
-          <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+          <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
             {{ saving ? "保存中..." : "保存默认设置" }}
           </button>
         </div>
@@ -966,7 +1126,7 @@ onBeforeUnmount(() => {
 
       <form class="inline-form" @submit.prevent="handleRestoreDefaults">
         <label class="field">
-          <span>恢复业务默认设置（需验证当前管理员密码；不会清除历史账单、余额或登录凭据）</span>
+          <span>恢复业务默认设置（需验证当前管理员密码；不影响历史账单、余额或登录凭据）</span>
           <input
             v-model="restorePassword"
             type="password"
@@ -976,7 +1136,7 @@ onBeforeUnmount(() => {
           />
         </label>
         <button
-          class="button button-warn"
+          class="button button-small button-warn"
           type="submit"
           :disabled="saving || props.maintenanceMode"
         >
@@ -985,12 +1145,12 @@ onBeforeUnmount(() => {
       </form>
     </section>
 
-    <!-- Tab 2: 基础资料 -->
+    <!-- Tab 2: 基础资料（4 列统一对齐，均支持编辑 / 停用 / 弹窗内删除） -->
     <section v-if="activeTab === 'reference' && refData" class="stack">
       <div class="card row-between">
         <div>
           <h2 class="card-title">基础资料与内置图标</h2>
-          <p class="subtitle">订阅、合租、资金与汇率共用以下资料；已被业务引用的项目优先停用而非删除。</p>
+          <p class="subtitle">订阅、合租、资金与汇率共用以下资料；点击「编辑」可修改或删除未引用项。</p>
         </div>
         <button
           class="button button-small button-ghost"
@@ -1005,10 +1165,7 @@ onBeforeUnmount(() => {
       <!-- 全站币种清单 -->
       <div class="card stack">
         <div class="card-header">
-          <div>
-            <h3 class="card-title">全站币种清单（{{ refData.currencies.length }}）</h3>
-            <p class="subtitle">订阅、合租、支付账户与汇率实时共用此清单；未引用币种可安全删除。</p>
-          </div>
+          <h3 class="card-title">全站币种清单（{{ refData.currencies.length }}）</h3>
           <button
             class="button button-small"
             type="button"
@@ -1025,11 +1182,13 @@ onBeforeUnmount(() => {
             class="list-item"
             :class="{ inactive: !cur.isActive }"
           >
-            <div>
+            <div style="min-width: 0">
               <strong>{{ cur.symbol }} {{ cur.code }} · {{ cur.name }}</strong>
-              <div class="muted small">{{ cur.minorUnits }} 位小数 · 排序 {{ cur.sortOrder }}</div>
+              <div v-if="cur.minorUnits !== 2" class="muted small">
+                {{ cur.minorUnits === 0 ? "整数币种" : `${cur.minorUnits} 位小数` }}
+              </div>
             </div>
-            <div class="row-gap">
+            <div class="row-gap" style="flex-shrink: 0">
               <button
                 class="button button-small button-ghost"
                 type="button"
@@ -1045,14 +1204,6 @@ onBeforeUnmount(() => {
                 @click="handleToggleCurrency(cur.code, cur.isActive)"
               >
                 {{ cur.isActive ? "停用" : "启用" }}
-              </button>
-              <button
-                class="button button-small button-danger"
-                type="button"
-                :disabled="saving || props.maintenanceMode"
-                @click="handleDeleteCurrency(cur)"
-              >
-                删除
               </button>
             </div>
           </div>
@@ -1079,21 +1230,31 @@ onBeforeUnmount(() => {
             class="list-item"
             :class="{ inactive: !p.isActive }"
           >
-            <div class="row-gap">
+            <div class="row-gap" style="min-width: 0">
               <LocalIcon :name="p.effectiveIconKey" />
-              <div>
+              <div style="min-width: 0">
                 <strong>{{ p.name }}</strong>
                 <div class="muted small">{{ iconLabel(p.effectiveIconKey) }}</div>
               </div>
             </div>
-            <button
-              class="button button-small button-ghost"
-              type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handleTogglePlatform(p.id, p.isActive)"
-            >
-              {{ p.isActive ? "停用" : "启用" }}
-            </button>
+            <div class="row-gap" style="flex-shrink: 0">
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="openEditPlatform(p)"
+              >
+                编辑
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleTogglePlatform(p.id, p.isActive)"
+              >
+                {{ p.isActive ? "停用" : "启用" }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1118,21 +1279,31 @@ onBeforeUnmount(() => {
             class="list-item"
             :class="{ inactive: !c.isActive }"
           >
-            <div class="row-gap">
+            <div class="row-gap" style="min-width: 0">
               <LocalIcon :name="c.iconKey" />
-              <div>
+              <div style="min-width: 0">
                 <strong>{{ c.name }}</strong>
-                <div class="muted small">{{ iconLabel(c.iconKey) }}图标</div>
+                <div class="muted small">{{ iconLabel(c.iconKey) }}</div>
               </div>
             </div>
-            <button
-              class="button button-small button-ghost"
-              type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handleToggleCategory(c.id, c.isActive)"
-            >
-              {{ c.isActive ? "停用" : "启用" }}
-            </button>
+            <div class="row-gap" style="flex-shrink: 0">
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="openEditCategory(c)"
+              >
+                编辑
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleToggleCategory(c.id, c.isActive)"
+              >
+                {{ c.isActive ? "停用" : "启用" }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1157,17 +1328,27 @@ onBeforeUnmount(() => {
             class="list-item"
             :class="{ inactive: !r.isActive }"
           >
-            <div>
+            <div style="min-width: 0">
               <strong>{{ r.code }} · {{ r.name }}</strong>
             </div>
-            <button
-              class="button button-small button-ghost"
-              type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handleToggleRegion(r.id, r.isActive)"
-            >
-              {{ r.isActive ? "停用" : "启用" }}
-            </button>
+            <div class="row-gap" style="flex-shrink: 0">
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="openEditRegion(r)"
+              >
+                编辑
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="handleToggleRegion(r.id, r.isActive)"
+              >
+                {{ r.isActive ? "停用" : "启用" }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1228,7 +1409,7 @@ onBeforeUnmount(() => {
         <div class="card-header">
           <div>
             <h2 class="card-title">全量加密备份与替换式恢复</h2>
-            <p class="subtitle">备份包 (.nxbk) 独立加密，不含登录密码、会话与部署密钥。</p>
+            <p class="subtitle">备份包 (.nxbk) 独立加密，不含登录密码、会话及机器人凭据。</p>
           </div>
           <div class="actions-row">
             <button class="button button-small button-ghost" type="button" @click="loadBackupStatus(false)">
@@ -1255,7 +1436,7 @@ onBeforeUnmount(() => {
 
         <div class="form-grid">
           <label class="field">
-            <span>独立备份密钥（可选，至少 16 位；留空则使用部署密钥）</span>
+            <span>备份加密口令（选填，至少 16 位；留空使用系统默认密钥）</span>
             <input
               v-model="backupPassphrase"
               type="password"
@@ -1293,35 +1474,24 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 最近备份记录 -->
+        <!-- 最近备份记录（列表风格） -->
         <div v-if="backupStatus && backupStatus.backups.length > 0" class="stack">
           <h3 class="form-section-title">最近备份记录</h3>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>快照时间</th>
-                  <th>类型</th>
-                  <th>大小</th>
-                  <th>状态 / 投递</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="b in backupStatus.backups.slice(0, 8)" :key="b.id">
-                  <td>{{ formatLocalDateTime(b.snapshotAt) }}</td>
-                  <td>{{ backupKindLabel(b.backupKind) }}</td>
-                  <td>{{ formatBytes(b.byteSize) }}</td>
-                  <td>
-                    <span :class="b.status === 'succeeded' ? 'badge badge-ok' : 'badge badge-err'">
-                      {{ b.status === "succeeded" ? "成功" : "失败" }}
-                    </span>
-                    <span class="muted small" style="margin-left: 0.35rem">
-                      {{ backupDeliveryLabel(b.deliveryStatus) }}
-                    </span>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+          <div class="stack">
+            <div v-for="b in backupStatus.backups.slice(0, 8)" :key="b.id" class="list-item">
+              <div class="stack" style="gap: 0.15rem; flex: 1; min-width: 0">
+                <div class="row-gap" style="flex-wrap: wrap">
+                  <strong class="tabular-nums">{{ formatLocalDateTime(b.snapshotAt) }}</strong>
+                  <span class="badge badge-muted">{{ backupKindLabel(b.backupKind) }}</span>
+                  <span :class="b.status === 'succeeded' ? 'badge badge-ok' : 'badge badge-err'">
+                    {{ b.status === "succeeded" ? "成功" : "失败" }}
+                  </span>
+                </div>
+                <div class="muted small tabular-nums">
+                  大小：{{ formatBytes(b.byteSize) }} · 投递：{{ backupDeliveryLabel(b.deliveryStatus) }}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -1331,7 +1501,7 @@ onBeforeUnmount(() => {
         <div class="form-section">
           <h3 class="form-section-title">从加密备份包恢复（替换式）</h3>
           <p class="muted small" style="margin: 0">
-            恢复前会先校验格式与数据完整性；执行后将生成新运行代次并自动进入只读维护态，旧群消息按钮将失效。
+            恢复前会先校验格式与数据完整性；执行后将自动进入维护模式并使旧群账单按钮失效。
           </p>
           <div class="inline-form">
             <label class="field">
@@ -1357,7 +1527,7 @@ onBeforeUnmount(() => {
               <strong>恢复包预览</strong>
               <span class="muted small">
                 快照时间：{{ formatLocalDateTime(restorePreview.snapshotAt) }} ·
-                数据结构 v{{ restorePreview.schemaVersion }} · 原代次 #{{ restorePreview.sourceEpoch }}
+                数据库 v{{ restorePreview.schemaVersion }}
               </span>
             </div>
 
@@ -1405,8 +1575,8 @@ onBeforeUnmount(() => {
       <div class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">CSV 导出与基础订阅导入</h2>
-            <p class="subtitle">导出文件采用 UTF-8 编码并防表格公式注入；普通 CSV 导出不等同于全量加密备份。</p>
+            <h2 class="card-title">表格导出与基础订阅导入</h2>
+            <p class="subtitle">支持 Excel 直接打开；普通表格导出不等同于全量加密备份。</p>
           </div>
           <a class="button button-small button-ghost" href="/api/v1/imports/subscriptions/template">
             下载订阅 CSV 模板
@@ -1477,7 +1647,7 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- Tab 5: 安全与审计 -->
+    <!-- Tab 5: 安全与日志 -->
     <section v-if="activeTab === 'security'" class="stack">
       <div class="two-col">
         <!-- 修改密码 -->
@@ -1529,26 +1699,34 @@ onBeforeUnmount(() => {
           </form>
         </div>
 
-        <!-- 会话控制与只读维护 -->
+        <!-- 系统运行状态与维护模式 -->
         <div class="card stack">
           <div>
-            <h2 class="card-title">运行状态与维护门禁</h2>
-            <p class="subtitle">只读维护期间将暂停所有业务写入与定时调度。</p>
+            <h2 class="card-title">系统运行状态与维护模式</h2>
+            <p class="subtitle">开启维护模式后将暂停所有业务写入与自动任务。</p>
           </div>
           <dl v-if="opsStatus" class="grid">
             <div class="item">
-              <dt>应用与数据结构版本</dt>
-              <dd>{{ opsStatus.appVersion }} · v{{ opsStatus.schemaVersion }}（期望 v{{ opsStatus.expectedSchemaVersion }}）</dd>
+              <dt>系统与数据库版本</dt>
+              <dd>
+                v{{ opsStatus.appVersion }} · 数据库 v{{ opsStatus.schemaVersion }}
+                <span
+                  :class="
+                    opsStatus.schemaVersion === opsStatus.expectedSchemaVersion
+                      ? 'badge badge-ok'
+                      : 'badge badge-err'
+                  "
+                  style="margin-left: 0.35rem"
+                >
+                  {{ opsStatus.schemaVersion === opsStatus.expectedSchemaVersion ? "正常" : "待升级" }}
+                </span>
+              </dd>
             </div>
             <div class="item">
-              <dt>当前运行代次</dt>
-              <dd>#{{ opsStatus.runtimeEpoch ?? "-" }}</dd>
-            </div>
-            <div class="item">
-              <dt>只读维护状态</dt>
+              <dt>系统维护模式</dt>
               <dd>
                 <span :class="props.maintenanceMode ? 'badge badge-degraded' : 'badge badge-ok'">
-                  {{ props.maintenanceMode ? "已开启（只读）" : "正常可写" }}
+                  {{ props.maintenanceMode ? "维护中（暂停写入）" : "正常运行" }}
                 </span>
               </dd>
             </div>
@@ -1570,7 +1748,7 @@ onBeforeUnmount(() => {
               :disabled="saving || !securityActionPassword"
               @click="handleToggleMaintenance"
             >
-              {{ props.maintenanceMode ? "退出只读维护模式" : "进入只读维护模式" }}
+              {{ props.maintenanceMode ? "退出维护模式" : "开启维护模式（暂停写入）" }}
             </button>
             <button
               class="button button-small button-ghost"
@@ -1584,12 +1762,12 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 诊断与关键审计检索 -->
+      <!-- 运维诊断与操作日志（列表风格） -->
       <div class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">运维诊断与关键业务审计</h2>
-            <p class="subtitle">短期日志清理仅移除 30 天前过期会话与已完结任务，长期业务审计与防重记录永久保留。</p>
+            <h2 class="card-title">运维诊断与关键操作日志</h2>
+            <p class="subtitle">短期日志清理仅移除 30 天前过期会话与已完结任务，长期操作日志永久保留。</p>
           </div>
           <div class="actions-row">
             <button
@@ -1612,11 +1790,11 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="row-between">
-          <h3 class="form-section-title">最近关键审计记录（{{ auditEvents.length }}）</h3>
+          <h3 class="form-section-title">最近操作记录（{{ auditEvents.length }}）</h3>
           <div class="row-gap">
             <input
               v-model="auditActionFilter"
-              placeholder="按操作类型筛选..."
+              placeholder="按关键词筛选..."
               style="width: 190px"
               @keyup.enter="loadAuditEvents(false)"
             />
@@ -1625,35 +1803,23 @@ onBeforeUnmount(() => {
               type="button"
               @click="loadAuditEvents(false)"
             >
-              查询审计
+              查询日志
             </button>
           </div>
         </div>
 
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>发生时间</th>
-                <th>操作者</th>
-                <th>操作类型</th>
-                <th>摘要</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="ev in auditEvents" :key="ev.id">
-                <td>{{ formatLocalDateTime(ev.createdAt) }}</td>
-                <td>
-                  <span class="badge badge-muted">{{ auditActorLabel(ev.actor) }}</span>
-                </td>
-                <td><code>{{ ev.action }}</code></td>
-                <td>{{ ev.summary }}</td>
-              </tr>
-              <tr v-if="auditEvents.length === 0">
-                <td colspan="4" class="muted">暂无匹配的审计记录。</td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-if="auditEvents.length === 0" class="muted">暂无匹配的操作记录。</div>
+        <div v-else class="stack">
+          <div v-for="ev in auditEvents" :key="ev.id" class="list-item">
+            <div class="stack" style="gap: 0.15rem; flex: 1; min-width: 0">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <strong>{{ auditActionLabel(ev.action) }}</strong>
+                <span class="badge badge-muted">{{ auditActorLabel(ev.actor) }}</span>
+                <span class="muted small tabular-nums">{{ formatLocalDateTime(ev.createdAt) }}</span>
+              </div>
+              <div class="muted small">{{ ev.summary }}</div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -1693,18 +1859,18 @@ onBeforeUnmount(() => {
             <label class="field">
               <span>小数位数</span>
               <select v-model.number="newCurrency.minorUnits">
-                <option :value="2">2 位小数</option>
-                <option :value="0">0 位小数</option>
+                <option :value="2">2 位小数（默认）</option>
+                <option :value="0">0 位小数（整数）</option>
                 <option :value="3">3 位小数</option>
               </select>
             </label>
           </div>
           <div class="actions-row">
-            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
               保存币种
             </button>
             <button
-              class="button button-ghost"
+              class="button button-small button-ghost"
               type="button"
               @click="showAddCurrencyModal = false"
             >
@@ -1715,7 +1881,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 弹窗：编辑币种 -->
+    <!-- 弹窗：编辑币种（含左下角安全删除） -->
     <div
       v-if="editingCurrency"
       class="modal-backdrop"
@@ -1735,9 +1901,9 @@ onBeforeUnmount(() => {
         </div>
         <form class="modal-body" @submit.prevent="handleSaveCurrencyEdit">
           <div class="field">
-            <span>币种代码与小数位数（创建后不可变更）</span>
+            <span>币种代码与精度（创建后不可变更）</span>
             <div class="field-static">
-              {{ editingCurrency.code }} · {{ editingCurrency.minorUnits }} 位小数
+              {{ editingCurrency.code }} · {{ editingCurrency.minorUnits === 0 ? "整数币种" : `${editingCurrency.minorUnits} 位小数` }}
             </div>
           </div>
           <label class="field">
@@ -1748,28 +1914,27 @@ onBeforeUnmount(() => {
             <span>货币符号 *</span>
             <input v-model="editCurrencyForm.symbol" required :disabled="props.maintenanceMode" />
           </label>
-          <label class="field">
-            <span>排序权重（数字越小越靠前）</span>
-            <input
-              v-model.number="editCurrencyForm.sortOrder"
-              type="number"
-              min="0"
-              max="9999"
-              required
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-          <div class="actions-row">
-            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
-              保存修改
-            </button>
+          <div class="row-between">
             <button
-              class="button button-ghost"
+              class="button button-small button-danger"
               type="button"
-              @click="editingCurrency = null"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleDeleteCurrency(editingCurrency)"
             >
-              取消
+              删除币种
             </button>
+            <div class="actions-row">
+              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+                保存修改
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="editingCurrency = null"
+              >
+                取消
+              </button>
+            </div>
           </div>
         </form>
       </div>
@@ -1810,16 +1975,76 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <div class="actions-row">
-            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
               保存平台
             </button>
             <button
-              class="button button-ghost"
+              class="button button-small button-ghost"
               type="button"
               @click="showAddPlatformModal = false"
             >
               取消
             </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗：编辑平台（含左下角安全删除） -->
+    <div
+      v-if="editingPlatform && refData"
+      class="modal-backdrop"
+      @click.self="editingPlatform = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>编辑平台 · {{ editingPlatform.name }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="editingPlatform = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleSavePlatformEdit">
+          <div class="form-grid">
+            <label class="field">
+              <span>平台名称 *</span>
+              <input v-model="editPlatformForm.name" required :disabled="props.maintenanceMode" />
+            </label>
+            <label class="field">
+              <span>所属分类（用于默认图标）</span>
+              <select v-model="editPlatformForm.categoryId" :disabled="props.maintenanceMode">
+                <option value="">未分类（使用默认图标）</option>
+                <option v-for="c in refData.categories" :key="c.id" :value="c.id">
+                  {{ c.name }}
+                </option>
+              </select>
+            </label>
+          </div>
+          <div class="row-between">
+            <button
+              class="button button-small button-danger"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleDeletePlatform(editingPlatform)"
+            >
+              删除平台
+            </button>
+            <div class="actions-row">
+              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+                保存修改
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="editingPlatform = null"
+              >
+                取消
+              </button>
+            </div>
           </div>
         </form>
       </div>
@@ -1859,16 +2084,75 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <div class="actions-row">
-            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
               保存分类
             </button>
             <button
-              class="button button-ghost"
+              class="button button-small button-ghost"
               type="button"
               @click="showAddCategoryModal = false"
             >
               取消
             </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗：编辑分类（含左下角安全删除） -->
+    <div
+      v-if="editingCategory"
+      class="modal-backdrop"
+      @click.self="editingCategory = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>编辑分类 · {{ editingCategory.name }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="editingCategory = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleSaveCategoryEdit">
+          <div class="form-grid">
+            <label class="field">
+              <span>分类名称 *</span>
+              <input v-model="editCategoryForm.name" required :disabled="props.maintenanceMode" />
+            </label>
+            <label class="field">
+              <span>内置图标</span>
+              <select v-model="editCategoryForm.iconKey" :disabled="props.maintenanceMode">
+                <option v-for="icon in LOCAL_ICON_KEYS" :key="icon" :value="icon">
+                  {{ iconLabel(icon) }}
+                </option>
+              </select>
+            </label>
+          </div>
+          <div class="row-between">
+            <button
+              class="button button-small button-danger"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleDeleteCategory(editingCategory)"
+            >
+              删除分类
+            </button>
+            <div class="actions-row">
+              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+                保存修改
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="editingCategory = null"
+              >
+                取消
+              </button>
+            </div>
           </div>
         </form>
       </div>
@@ -1904,16 +2188,69 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <div class="actions-row">
-            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
               保存地区
             </button>
             <button
-              class="button button-ghost"
+              class="button button-small button-ghost"
               type="button"
               @click="showAddRegionModal = false"
             >
               取消
             </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗：编辑地区（含左下角安全删除） -->
+    <div
+      v-if="editingRegion"
+      class="modal-backdrop"
+      @click.self="editingRegion = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>编辑地区 · {{ editingRegion.code }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="editingRegion = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleSaveRegionEdit">
+          <div class="field">
+            <span>地区代码（创建后不可变更）</span>
+            <div class="field-static">{{ editingRegion.code }}</div>
+          </div>
+          <label class="field">
+            <span>地区名称 *</span>
+            <input v-model="editRegionForm.name" required :disabled="props.maintenanceMode" />
+          </label>
+          <div class="row-between">
+            <button
+              class="button button-small button-danger"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleDeleteRegion(editingRegion)"
+            >
+              删除地区
+            </button>
+            <div class="actions-row">
+              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+                保存修改
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="editingRegion = null"
+              >
+                取消
+              </button>
+            </div>
           </div>
         </form>
       </div>
@@ -1965,11 +2302,11 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <div class="actions-row">
-            <button class="button" type="submit" :disabled="saving || props.maintenanceMode">
+            <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
               保存汇率
             </button>
             <button
-              class="button button-ghost"
+              class="button button-small button-ghost"
               type="button"
               @click="showAddRateModal = false"
             >
