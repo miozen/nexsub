@@ -5,6 +5,7 @@ import type {
   BillItem,
   CurrencyItem,
   MembershipItem,
+  PaymentAccountItem,
   SubscriptionItem,
 } from "../../shared/api";
 import { getReferenceData } from "../api/client";
@@ -14,6 +15,7 @@ import {
   listMembershipsApi,
   listSubscriptionsApi,
 } from "../api/s02";
+import { listAccountsApi } from "../api/s03";
 
 interface BillTickerEntry {
   id: string;
@@ -23,6 +25,7 @@ interface BillTickerEntry {
   date: string;
   title: string;
   amountText: string;
+  shortfallNote: string | null;
   billId: string | null;
 }
 
@@ -83,11 +86,19 @@ function buildTickerEntries(
   bills: BillItem[],
   subs: SubscriptionItem[],
   memberships: MembershipItem[],
+  accounts: PaymentAccountItem[],
   currencies: CurrencyItem[],
 ): BillTickerEntry[] {
   const today = localTodayStr();
   const plus7 = addDays(today, 7);
   const tomorrow = addDays(today, 1);
+
+  const subById = new Map<string, SubscriptionItem>();
+  for (const s of subs) subById.set(s.id, s);
+
+  const accountById = new Map<string, PaymentAccountItem>();
+  for (const a of accounts) accountById.set(a.id, a);
+
   const sharedParticipantIds = new Set(
     subs.filter((s) => s.businessType === "shared_participant").map((s) => s.id),
   );
@@ -96,12 +107,84 @@ function buildTickerEntries(
     (b) => b.status === "pending" && b.remainingMinor > 0 && b.dueDate <= plus7,
   );
 
-  const items: BillTickerEntry[] = pendingBills.map((b) => {
+  // Precompute 7-day total payable outflow per tracked account (same currency only)
+  const account7DayOutflow = new Map<string, number>();
+  for (const b of pendingBills) {
+    if (b.direction !== "payable" || b.subjectType !== "subscription") continue;
+    const sub = subById.get(b.subjectId);
+    const acct = sub?.defaultAccountId ? accountById.get(sub.defaultAccountId) : undefined;
+    if (acct && acct.balanceEnabled && acct.currencyCode === b.currencyCode) {
+      account7DayOutflow.set(acct.id, (account7DayOutflow.get(acct.id) ?? 0) + b.remainingMinor);
+    }
+  }
+  for (const s of subs) {
+    if (s.status !== "active" || s.billingMode !== "recurring") continue;
+    const nextDate = s.schedule?.nextStartDate;
+    if (!nextDate || nextDate < today || nextDate > plus7) continue;
+    const alreadyIssued = pendingBills.some(
+      (b) =>
+        b.subjectType === "subscription" &&
+        b.subjectId === s.id &&
+        b.serviceStartDate === nextDate,
+    );
+    if (alreadyIssued) continue;
+    const acct = s.defaultAccountId ? accountById.get(s.defaultAccountId) : undefined;
+    if (acct && acct.balanceEnabled && acct.currencyCode === s.currencyCode) {
+      account7DayOutflow.set(acct.id, (account7DayOutflow.get(acct.id) ?? 0) + s.amountMinor);
+    }
+  }
+
+  function evaluateAccountBalanceCheck(
+    sub: SubscriptionItem | undefined,
+    currencyCode: string,
+  ): { tracked: boolean; sufficient: boolean; shortfallMinor: number; accountName: string } {
+    const acct = sub?.defaultAccountId ? accountById.get(sub.defaultAccountId) : undefined;
+    if (!acct || !acct.balanceEnabled || acct.currencyCode !== currencyCode) {
+      return { tracked: false, sufficient: false, shortfallMinor: 0, accountName: "" };
+    }
+    const needed = account7DayOutflow.get(acct.id) ?? 0;
+    const bal = acct.currentBalanceMinor ?? 0;
+    const shortfall = Math.max(0, needed - bal);
+    return {
+      tracked: true,
+      sufficient: shortfall === 0,
+      shortfallMinor: shortfall,
+      accountName: acct.name,
+    };
+  }
+
+  const items: BillTickerEntry[] = [];
+
+  for (const b of pendingBills) {
     const isCarPayable =
       b.direction === "payable" &&
       b.subjectType === "subscription" &&
       sharedParticipantIds.has(b.subjectId);
-    return {
+
+    if (b.direction === "payable" && b.subjectType === "subscription" && !b.isOverdue) {
+      const sub = subById.get(b.subjectId);
+      const check = evaluateAccountBalanceCheck(sub, b.currencyCode);
+      if (check.tracked) {
+        // D292: Tracked account has enough balance for all 7-day payables -> no urgent renewal alert
+        if (check.sufficient) continue;
+        items.push({
+          id: `bill:${b.id}`,
+          kindLabel: "余额不足",
+          isOverdue: false,
+          urgent: true,
+          date: b.dueDate,
+          title: `${b.titleSnapshot}（${b.subjectNameSnapshot}）`,
+          amountText: formatMinorMoney(b.remainingMinor, b.currencyCode, currencies, {
+            showCode: true,
+          }),
+          shortfallNote: `${check.accountName} 缺 ${formatMinorMoney(check.shortfallMinor, b.currencyCode, currencies, { showCode: true })}`,
+          billId: b.id,
+        });
+        continue;
+      }
+    }
+
+    items.push({
       id: `bill:${b.id}`,
       kindLabel: b.isOverdue
         ? "已逾期"
@@ -117,9 +200,10 @@ function buildTickerEntries(
       amountText: formatMinorMoney(b.remainingMinor, b.currencyCode, currencies, {
         showCode: true,
       }),
+      shortfallNote: null,
       billId: b.id,
-    };
-  });
+    });
+  }
 
   for (const s of subs) {
     if (s.status !== "active" || s.billingMode !== "recurring") continue;
@@ -133,9 +217,29 @@ function buildTickerEntries(
     );
     if (alreadyIssued) continue;
 
+    const check = evaluateAccountBalanceCheck(s, s.currencyCode);
+    if (check.tracked) {
+      // D292: Skip upcoming renewal reminder if tracked account balance covers 7-day outflow
+      if (check.sufficient) continue;
+      items.push({
+        id: `sub:${s.id}:${nextDate}`,
+        kindLabel: "余额不足",
+        isOverdue: false,
+        urgent: true,
+        date: nextDate,
+        title: s.name,
+        amountText: formatMinorMoney(s.amountMinor, s.currencyCode, currencies, {
+          showCode: true,
+        }),
+        shortfallNote: `${check.accountName} 缺 ${formatMinorMoney(check.shortfallMinor, s.currencyCode, currencies, { showCode: true })}`,
+        billId: null,
+      });
+      continue;
+    }
+
     items.push({
       id: `sub:${s.id}:${nextDate}`,
-      kindLabel: s.businessType === "shared_participant" ? "即将拼车应付" : "即将续费",
+      kindLabel: s.businessType === "shared_participant" ? "即将拼车" : "紧急续费",
       isOverdue: false,
       urgent: nextDate <= tomorrow,
       date: nextDate,
@@ -143,6 +247,7 @@ function buildTickerEntries(
       amountText: formatMinorMoney(s.amountMinor, s.currencyCode, currencies, {
         showCode: true,
       }),
+      shortfallNote: null,
       billId: null,
     });
   }
@@ -162,7 +267,7 @@ function buildTickerEntries(
 
     items.push({
       id: `ms:${ms.id}:${nextDate}`,
-      kindLabel: "即将合租收款",
+      kindLabel: "即将收款",
       isOverdue: false,
       urgent: nextDate <= tomorrow,
       date: nextDate,
@@ -173,11 +278,11 @@ function buildTickerEntries(
         currencies,
         { showCode: true },
       ),
+      shortfallNote: null,
       billId: null,
     });
   }
 
-  // 横幅仅提示最紧急项（已逾期或今明两天到期），避免与概览日程/待办三处重复
   const urgentItems = items.filter((it) => it.urgent);
   urgentItems.sort((a, b) => {
     if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
@@ -188,13 +293,20 @@ function buildTickerEntries(
 
 async function refreshEntries(): Promise<void> {
   try {
-    const [bills, subs, memberships, refData] = await Promise.all([
+    const [bills, subs, memberships, accounts, refData] = await Promise.all([
       listBillsApi(),
       listSubscriptionsApi(),
       listMembershipsApi(),
+      listAccountsApi(),
       getReferenceData(),
     ]);
-    entries.value = buildTickerEntries(bills, subs, memberships, refData.currencies);
+    entries.value = buildTickerEntries(
+      bills,
+      subs,
+      memberships,
+      accounts,
+      refData.currencies,
+    );
     if (activeIndex.value >= entries.value.length) {
       activeIndex.value = 0;
     }
@@ -245,7 +357,7 @@ onBeforeUnmount(() => {
   <aside
     v-if="isVisible && currentEntry"
     class="bill-ticker"
-    aria-label="最紧急账单提醒"
+    aria-label="紧急账单提醒"
     @mouseenter="paused = true"
     @mouseleave="paused = false"
   >
@@ -264,11 +376,11 @@ onBeforeUnmount(() => {
       </span>
       <span class="bill-ticker-text">
         <strong>{{ currentEntry.title }}</strong>
-        · {{ currentEntry.date }} 到期
+        · {{ currentEntry.date }}
         · <span class="tabular-nums">{{ currentEntry.amountText }}</span>
-      </span>
-      <span v-if="entries.length > 1" class="badge badge-muted">
-        共 {{ entries.length }} 项紧急
+        <template v-if="currentEntry.shortfallNote">
+          · <span class="tabular-nums">{{ currentEntry.shortfallNote }}</span>
+        </template>
       </span>
     </div>
 
@@ -290,10 +402,10 @@ onBeforeUnmount(() => {
         {{ currentEntry.billId ? "立即处理" : "查看账单" }}
       </button>
       <button
-        class="floating-toast-close"
+        class="floating-toast-close bill-ticker-close"
         type="button"
         title="今日收起"
-        aria-label="今日收起 7 天内账单提醒"
+        aria-label="今日收起账单提醒"
         @click="dismissForToday"
       >
         ✕

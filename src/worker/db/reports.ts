@@ -776,8 +776,9 @@ export async function getDashboardOverview(
          FROM memberships mship
          INNER JOIN members m ON m.id = mship.member_id
          INNER JOIN cars c ON c.id = mship.car_id
-         WHERE mship.leave_effective_date IS NOT NULL
-           AND mship.leave_effective_date >= ?
+         WHERE mship.status != 'ended'
+           AND mship.leave_effective_date IS NOT NULL
+           AND mship.leave_effective_date > ?
            AND mship.leave_effective_date <= ?
          ORDER BY mship.leave_effective_date ASC`,
       )
