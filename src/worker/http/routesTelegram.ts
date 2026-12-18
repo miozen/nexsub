@@ -15,6 +15,8 @@ import { prepareOutboxStatement } from "../db/settlements";
 import {
   clearAdminBinding,
   createAdminBindCode,
+  deleteTelegramDiscovery,
+  deleteTelegramTarget,
   getOutboxCounts,
   issueCallbackToken,
   listJobRuns,
@@ -34,6 +36,7 @@ import {
   updateMessageTemplate,
   updateNotificationRules,
   updateTelegramBotIdentity,
+  updateTelegramDiscovery,
   updateTelegramSettings,
   updateTelegramTarget,
   upsertCarNotificationConfig,
@@ -283,6 +286,20 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
     return c.json(successEnvelope({ updated: true }, c.get("requestId")), 200);
   });
 
+  app.delete("/api/v1/telegram/targets/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const res = await deleteTelegramTarget({
+      db,
+      targetId: c.req.param("id"),
+      requestId: c.get("requestId"),
+    });
+    if (!res.ok) {
+      throw new AppHttpError(mapFailureCodeToStatus(res.code), res.code, res.message);
+    }
+    return c.json(successEnvelope({ deleted: true }, c.get("requestId")), 200);
+  });
+
   app.post("/api/v1/telegram/targets/:id/send-register", async (c) => {
     const { db, installation } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
@@ -331,6 +348,36 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
     await requireAuthenticatedSession(c, db, { verifyCsrf: false });
     const items = await listTelegramDiscoveries(db);
     return c.json(successEnvelope(items, c.get("requestId")), 200);
+  });
+
+  app.patch("/api/v1/telegram/discoveries/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const body = await parseJsonObject(c);
+    const res = await updateTelegramDiscovery({
+      db,
+      id: c.req.param("id"),
+      displayName: readRequiredString(body, "displayName", "displayName"),
+      requestId: c.get("requestId"),
+    });
+    if (!res.ok) {
+      throw new AppHttpError(mapFailureCodeToStatus(res.code), res.code, res.message);
+    }
+    return c.json(successEnvelope({ updated: true }, c.get("requestId")), 200);
+  });
+
+  app.delete("/api/v1/telegram/discoveries/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const res = await deleteTelegramDiscovery({
+      db,
+      id: c.req.param("id"),
+      requestId: c.get("requestId"),
+    });
+    if (!res.ok) {
+      throw new AppHttpError(mapFailureCodeToStatus(res.code), res.code, res.message);
+    }
+    return c.json(successEnvelope({ deleted: true }, c.get("requestId")), 200);
   });
 
   app.get("/api/v1/cars/:id/notification-config", async (c) => {

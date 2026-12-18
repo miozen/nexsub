@@ -5,6 +5,7 @@ import { checkDatabaseWriteGate } from "../db/installation";
 import { reviewPaymentClaim, submitPaymentClaim } from "../db/settlements";
 import {
   consumeAdminBindCode,
+  migrateTelegramGroupToSupergroup,
   readTelegramConfig,
   recordTelegramMemberDiscovery,
   resolveTelegramCredentials,
@@ -162,6 +163,28 @@ export async function handleTelegramWebhookRequest(params: {
       });
     }
     return { httpStatus: 200, ok: true, code: "OK", message: "chat_member processed" };
+  }
+
+  // 2.5 Group -> Supergroup migration event: automatically merge old 10-digit chat_id into new -100 supergroup
+  if (update.message && "migrate_to_chat_id" in update.message && update.message.migrate_to_chat_id) {
+    await migrateTelegramGroupToSupergroup({
+      db,
+      oldChatId: String(update.message.chat.id),
+      newChatId: String(update.message.migrate_to_chat_id),
+    });
+    return { httpStatus: 200, ok: true, code: "OK", message: "group migration merged" };
+  }
+  if (
+    update.message &&
+    "migrate_from_chat_id" in update.message &&
+    update.message.migrate_from_chat_id
+  ) {
+    await migrateTelegramGroupToSupergroup({
+      db,
+      oldChatId: String(update.message.migrate_from_chat_id),
+      newChatId: String(update.message.chat.id),
+    });
+    return { httpStatus: 200, ok: true, code: "OK", message: "group migration merged" };
   }
 
   // 3. Commands only (/start, /bind, /help, /register) — ordinary chat ignored (D146, D147)

@@ -21,6 +21,8 @@ import { listCarsApi } from "../api/s02";
 import { listQrAssetsApi, uploadQrAssetApi } from "../api/s03";
 import {
   createTelegramTargetApi,
+  deleteTelegramDiscoveryApi,
+  deleteTelegramTargetApi,
   getMessageTemplateApi,
   getNotificationRulesApi,
   getTelegramStatusApi,
@@ -42,6 +44,7 @@ import {
   toggleAutomationPausedApi,
   updateMessageTemplateApi,
   updateNotificationRulesApi,
+  updateTelegramDiscoveryApi,
   updateTelegramSettingsApi,
   updateTelegramTargetApi,
 } from "../api/s04";
@@ -81,7 +84,7 @@ const botConfigForm = reactive({
   adminTgUserId: "",
 });
 
-// 添加合租群弹窗
+// 添加 / 编辑合租群弹窗
 const showAddTargetModal = ref(false);
 const targetForm = reactive({
   chatId: "",
@@ -90,6 +93,15 @@ const targetForm = reactive({
   title: "",
   topicTitle: "",
 });
+const editingTarget = ref<TelegramTargetItem | null>(null);
+const editTargetForm = reactive({
+  title: "",
+  topicTitle: "",
+});
+
+// 编辑已发现群成员昵称弹窗
+const editingDiscovery = ref<TelegramDiscoveryItem | null>(null);
+const editDiscoveryName = ref("");
 
 // 配置合租车通知弹窗
 const editingCar = ref<CarItem | null>(null);
@@ -452,8 +464,94 @@ async function handleConfirmVisibility(target: TelegramTargetItem): Promise<void
       memberVisibilityConfirmed: !target.memberVisibilityConfirmed,
     });
     notice.value = target.memberVisibilityConfirmed
-      ? "已取消同群成员名单可见确认。"
-      : "已确认同群成员名单可见。";
+      ? "已关闭同群成员可见。"
+      : "已开启同群成员可见。";
+    await loadAll();
+  } catch (err) {
+    showError(err);
+  } finally {
+    saving.value = false;
+  }
+}
+
+function openEditTargetModal(target: TelegramTargetItem): void {
+  errorMessage.value = null;
+  editingTarget.value = target;
+  editTargetForm.title = target.title;
+  editTargetForm.topicTitle = target.topicTitle;
+}
+
+async function handleSaveTargetEdit(): Promise<void> {
+  const target = editingTarget.value;
+  if (!target) return;
+  saving.value = true;
+  errorMessage.value = null;
+  try {
+    await updateTelegramTargetApi(target.id, {
+      title: editTargetForm.title.trim(),
+      topicTitle: editTargetForm.topicTitle.trim(),
+    });
+    editingTarget.value = null;
+    notice.value = "合租群信息已更新。";
+    await loadAll();
+  } catch (err) {
+    showError(err);
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function handleDeleteTarget(target: TelegramTargetItem): Promise<void> {
+  if (!window.confirm(`确定删除合租群「${target.title} (${target.chatId})」吗？`)) {
+    return;
+  }
+  saving.value = true;
+  errorMessage.value = null;
+  try {
+    await deleteTelegramTargetApi(target.id);
+    if (editingTarget.value?.id === target.id) editingTarget.value = null;
+    notice.value = `已删除合租群「${target.title}」。`;
+    await loadAll();
+  } catch (err) {
+    showError(err);
+  } finally {
+    saving.value = false;
+  }
+}
+
+function openEditDiscoveryModal(d: TelegramDiscoveryItem): void {
+  errorMessage.value = null;
+  editingDiscovery.value = d;
+  editDiscoveryName.value = d.tgDisplayName;
+}
+
+async function handleSaveDiscoveryEdit(): Promise<void> {
+  const d = editingDiscovery.value;
+  if (!d) return;
+  saving.value = true;
+  errorMessage.value = null;
+  try {
+    await updateTelegramDiscoveryApi(d.id, editDiscoveryName.value.trim());
+    editingDiscovery.value = null;
+    notice.value = "群成员显示昵称已更新。";
+    await loadAll();
+  } catch (err) {
+    showError(err);
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function handleDeleteDiscovery(d: TelegramDiscoveryItem): Promise<void> {
+  if (!window.confirm(`确定删除已发现的群成员「${d.tgDisplayName || d.tgUserId}」吗？（不会影响成员通讯录或历史账单）`)) {
+    return;
+  }
+  saving.value = true;
+  errorMessage.value = null;
+  try {
+    await deleteTelegramDiscoveryApi(d.id);
+    if (editingDiscovery.value?.id === d.id) editingDiscovery.value = null;
+    notice.value = "已删除该群成员发现记录。";
     await loadAll();
   } catch (err) {
     showError(err);
@@ -746,6 +844,8 @@ function handleEscKey(e: KeyboardEvent): void {
   if (e.key !== "Escape") return;
   if (showBotConfigModal.value) showBotConfigModal.value = false;
   if (showAddTargetModal.value) showAddTargetModal.value = false;
+  if (editingTarget.value) editingTarget.value = null;
+  if (editingDiscovery.value) editingDiscovery.value = null;
   if (editingCar.value) editingCar.value = null;
 }
 
@@ -1026,7 +1126,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="muted small tabular-nums">
                 群号：{{ t.chatId }}<template v-if="t.topicId"> · 话题号：#{{ t.topicId }}</template>
-                · 同群成员可见性：{{ t.memberVisibilityConfirmed ? "已确认" : "待确认" }}
+                · 同群可见：{{ t.memberVisibilityConfirmed ? "已开启" : "已关闭" }}
               </div>
             </div>
             <div class="actions-row">
@@ -1034,9 +1134,17 @@ onBeforeUnmount(() => {
                 class="button button-small button-ghost"
                 type="button"
                 :disabled="saving || props.maintenanceMode"
+                @click="openEditTargetModal(t)"
+              >
+                编辑
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
                 @click="handleConfirmVisibility(t)"
               >
-                {{ t.memberVisibilityConfirmed ? "取消可见确认" : "确认同群可见" }}
+                {{ t.memberVisibilityConfirmed ? "关闭同群可见" : "开启同群可见" }}
               </button>
               <button
                 class="button button-small button-ghost"
@@ -1074,8 +1182,16 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div class="actions-row">
-              <span v-if="d.boundMemberName" class="badge badge-ok">已绑定：{{ d.boundMemberName }}</span>
-              <span v-else class="badge badge-muted">未绑定成员</span>
+              <span v-if="d.boundMemberName" class="badge badge-ok">已关联：{{ d.boundMemberName }}</span>
+              <span v-else class="badge badge-muted">上车时可选用</span>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="saving || props.maintenanceMode"
+                @click="openEditDiscoveryModal(d)"
+              >
+                编辑
+              </button>
             </div>
           </div>
         </div>
@@ -1491,6 +1607,125 @@ onBeforeUnmount(() => {
             >
               取消
             </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 2B：编辑合租群（含左下角安全删除） -->
+    <div
+      v-if="editingTarget"
+      class="modal-backdrop"
+      @click.self="editingTarget = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>编辑合租群 · {{ editingTarget.title }}</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="editingTarget = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleSaveTargetEdit">
+          <div class="field">
+            <span>群号 / 话题号（只读）</span>
+            <div class="field-static tabular-nums">
+              {{ editingTarget.chatId }}<template v-if="editingTarget.topicId"> #{{ editingTarget.topicId }}</template>
+            </div>
+          </div>
+          <label class="field">
+            <span>群名称 *</span>
+            <input v-model="editTargetForm.title" required :disabled="props.maintenanceMode" />
+          </label>
+          <label class="field">
+            <span>话题名称（选填）</span>
+            <input v-model="editTargetForm.topicTitle" :disabled="props.maintenanceMode" />
+          </label>
+          <div class="row-between">
+            <button
+              class="button button-small button-danger"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleDeleteTarget(editingTarget)"
+            >
+              删除合租群
+            </button>
+            <div class="actions-row">
+              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+                保存修改
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="editingTarget = null"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 2C：编辑已发现群成员昵称（含左下角删除） -->
+    <div
+      v-if="editingDiscovery"
+      class="modal-backdrop"
+      @click.self="editingDiscovery = null"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>编辑群成员昵称</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="editingDiscovery = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleSaveDiscoveryEdit">
+          <div class="field">
+            <span>Telegram 身份（只读）</span>
+            <div class="field-static tabular-nums">
+              ID：{{ editingDiscovery.tgUserId }}<template v-if="editingDiscovery.tgUsername"> · @{{ editingDiscovery.tgUsername }}</template>
+            </div>
+          </div>
+          <label class="field">
+            <span>显示昵称 *</span>
+            <input
+              v-model="editDiscoveryName"
+              placeholder="输入便于辨认的成员昵称"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <div class="row-between">
+            <button
+              class="button button-small button-danger"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleDeleteDiscovery(editingDiscovery)"
+            >
+              删除记录
+            </button>
+            <div class="actions-row">
+              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+                保存昵称
+              </button>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="editingDiscovery = null"
+              >
+                取消
+              </button>
+            </div>
           </div>
         </form>
       </div>

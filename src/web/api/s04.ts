@@ -95,6 +95,32 @@ export function updateTelegramTargetApi(
   });
 }
 
+export function deleteTelegramTargetApi(
+  targetId: string,
+): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>(`/api/v1/telegram/targets/${targetId}`, {
+    method: "DELETE",
+  });
+}
+
+export function updateTelegramDiscoveryApi(
+  id: string,
+  displayName: string,
+): Promise<{ updated: boolean }> {
+  return requestJson<{ updated: boolean }>(`/api/v1/telegram/discoveries/${id}`, {
+    method: "PATCH",
+    body: { displayName },
+  });
+}
+
+export function deleteTelegramDiscoveryApi(
+  id: string,
+): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>(`/api/v1/telegram/discoveries/${id}`, {
+    method: "DELETE",
+  });
+}
+
 export function sendTargetRegisterPromptApi(
   targetId: string,
 ): Promise<{ messageId: string }> {

@@ -14,6 +14,7 @@ import type {
   PaymentAccountItem,
   ReferenceDataBundle,
   SubscriptionItem,
+  TelegramDiscoveryItem,
 } from "../../shared/api";
 import {
   formatMinorToInputString,
@@ -47,6 +48,7 @@ import {
   updateSubscriptionApi,
 } from "../api/s02";
 import { listAccountsApi } from "../api/s03";
+import { listTelegramDiscoveriesApi } from "../api/s04";
 import FloatingNotice from "../components/FloatingNotice.vue";
 import LocalIcon from "../components/LocalIcon.vue";
 
@@ -76,6 +78,7 @@ const cars = ref<CarItem[]>([]);
 const subscriptions = ref<SubscriptionItem[]>([]);
 const members = ref<MemberItem[]>([]);
 const memberships = ref<MembershipItem[]>([]);
+const tgDiscoveries = ref<TelegramDiscoveryItem[]>([]);
 const accounts = ref<PaymentAccountItem[]>([]);
 const refData = ref<ReferenceDataBundle | null>(null);
 
@@ -279,6 +282,12 @@ const availableHostSubscriptions = computed(() =>
 );
 
 const activeMembers = computed(() => members.value.filter((x) => !x.isArchived));
+const unboundTgDiscoveries = computed(() =>
+  tgDiscoveries.value.filter((d) => !d.boundMemberId),
+);
+const hasSelectableMembers = computed(
+  () => activeMembers.value.length > 0 || unboundTgDiscoveries.value.length > 0,
+);
 
 const archivedMembersCount = computed(
   () => members.value.filter((m) => m.isArchived).length,
@@ -473,13 +482,14 @@ function handleHostSubChange(): void {
 async function loadAll(): Promise<void> {
   loading.value = true;
   try {
-    const [c, s, m, ms, r, accts] = await Promise.all([
+    const [c, s, m, ms, r, accts, disc] = await Promise.all([
       listCarsApi(),
       listSubscriptionsApi(),
       listMembersApi(),
       listMembershipsApi(),
       getReferenceData(),
       listAccountsApi(),
+      listTelegramDiscoveriesApi().catch(() => [] as TelegramDiscoveryItem[]),
     ]);
     cars.value = c;
     subscriptions.value = s;
@@ -487,6 +497,7 @@ async function loadAll(): Promise<void> {
     memberships.value = ms;
     refData.value = r;
     accounts.value = accts;
+    tgDiscoveries.value = disc;
     for (const item of ms) {
       if (!leaveDates[item.id]) {
         leaveDates[item.id] = todayStr;
@@ -510,6 +521,22 @@ async function resolveMemberId(
   newName: string,
 ): Promise<string> {
   if (mode === "existing") {
+    if (existingMemberId.startsWith("tg:")) {
+      const discId = existingMemberId.slice(3);
+      const disc = tgDiscoveries.value.find((d) => d.id === discId);
+      if (!disc) {
+        throw new Error("未找到选中的 Telegram 登记成员，请刷新重试。");
+      }
+      if (disc.boundMemberId) {
+        return disc.boundMemberId;
+      }
+      const displayName =
+        disc.tgDisplayName.trim() ||
+        (disc.tgUsername ? `@${disc.tgUsername}` : `TG用户_${disc.tgUserId.slice(-4)}`);
+      const created = await createMemberApi({ displayName, note: "" });
+      await bindTgToMemberApi(created.id, { tgUserId: disc.tgUserId });
+      return created.id;
+    }
     return existingMemberId;
   }
   const cleanName = newName.trim();
@@ -759,7 +786,7 @@ function openCarJoin(car: CarItem): void {
   notice.value = null;
   editingCarId.value = null;
   addingMemberCarId.value = car.id;
-  carJoinForm.memberMode = activeMembers.value.length > 0 ? "existing" : "new";
+  carJoinForm.memberMode = hasSelectableMembers.value ? "existing" : "new";
   carJoinForm.memberId = "";
   carJoinForm.newMemberName = "";
   carJoinForm.platformAccount = "";
@@ -1838,7 +1865,7 @@ onBeforeUnmount(() => {
                 <label class="field">
                   <span>选择方式</span>
                   <select v-model="row.memberMode" :disabled="props.maintenanceMode">
-                    <option v-if="activeMembers.length > 0" value="existing">选择已有成员</option>
+                    <option v-if="hasSelectableMembers" value="existing">选择已有 / TG 登记成员</option>
                     <option value="new">直接输入新成员</option>
                   </select>
                 </label>
@@ -1846,9 +1873,16 @@ onBeforeUnmount(() => {
                   <span>成员</span>
                   <select v-model="row.memberId" required :disabled="props.maintenanceMode">
                     <option value="">请选择成员</option>
-                    <option v-for="m in activeMembers" :key="m.id" :value="m.id">
-                      {{ m.displayName }}
-                    </option>
+                    <optgroup v-if="activeMembers.length > 0" label="成员通讯录">
+                      <option v-for="m in activeMembers" :key="m.id" :value="m.id">
+                        {{ m.displayName }}{{ m.tgIdentity ? " (已绑 TG)" : "" }}
+                      </option>
+                    </optgroup>
+                    <optgroup v-if="unboundTgDiscoveries.length > 0" label="TG 自助登记成员（上车自动建档绑定）">
+                      <option v-for="d in unboundTgDiscoveries" :key="d.id" :value="`tg:${d.id}`">
+                        {{ d.tgDisplayName || d.tgUserId }}{{ d.tgUsername ? ` (@${d.tgUsername})` : "" }}
+                      </option>
+                    </optgroup>
                   </select>
                 </label>
                 <label v-else class="field">
@@ -2157,7 +2191,7 @@ onBeforeUnmount(() => {
               <label class="field">
                 <span>选择方式</span>
                 <select v-model="carJoinForm.memberMode" :disabled="props.maintenanceMode">
-                  <option v-if="activeMembers.length > 0" value="existing">选择已有成员</option>
+                  <option v-if="hasSelectableMembers" value="existing">选择已有 / TG 登记成员</option>
                   <option value="new">直接输入新成员</option>
                 </select>
               </label>
@@ -2165,9 +2199,16 @@ onBeforeUnmount(() => {
                 <span>选择成员</span>
                 <select v-model="carJoinForm.memberId" required :disabled="props.maintenanceMode">
                   <option value="">请选择成员</option>
-                  <option v-for="m in activeMembers" :key="m.id" :value="m.id">
-                    {{ m.displayName }}
-                  </option>
+                  <optgroup v-if="activeMembers.length > 0" label="成员通讯录">
+                    <option v-for="m in activeMembers" :key="m.id" :value="m.id">
+                      {{ m.displayName }}{{ m.tgIdentity ? " (已绑 TG)" : "" }}
+                    </option>
+                  </optgroup>
+                  <optgroup v-if="unboundTgDiscoveries.length > 0" label="TG 自助登记成员（上车自动建档绑定）">
+                    <option v-for="d in unboundTgDiscoveries" :key="d.id" :value="`tg:${d.id}`">
+                      {{ d.tgDisplayName || d.tgUserId }}{{ d.tgUsername ? ` (@${d.tgUsername})` : "" }}
+                    </option>
+                  </optgroup>
                 </select>
               </label>
               <label v-else class="field">

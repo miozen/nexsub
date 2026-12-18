@@ -297,13 +297,18 @@ export async function runScheduledCycle(params: {
       if (rules.globalEnabled && (notifyEval.windowReached || params.forceReminders)) {
         const todoHighlights: string[] = [];
 
-        // 2a) Platform renewal reminders (default 7 days before due_date)
+        // 2a) Platform renewal reminders (D154, D293: skip if bound tracked account covers 7-day outflow)
         if (rules.renewalEnabled) {
+          const allAccounts = await listAccounts(db);
+          const accountById = new Map(allAccounts.map((a) => [a.id, a]));
+          const forecast7dCache = new Map<string, { shortfallMinor: number; accountName: string }>();
+
           const pendingPayables = await db
             .prepare(
               `SELECT b.id, b.title_snapshot, b.due_date, b.remaining_minor, b.currency_code,
                       COALESCE(rc.minor_units, 2) AS minor_units,
-                      COALESCE(s.renewal_remind_days_override, ?) AS remind_days
+                      COALESCE(s.renewal_remind_days_override, ?) AS remind_days,
+                      s.default_account_id
                FROM bills b
                INNER JOIN subscriptions s ON b.subject_type = 'subscription' AND s.id = b.subject_id
                LEFT JOIN reference_currencies rc ON rc.code = b.currency_code
@@ -323,11 +328,37 @@ export async function runScheduledCycle(params: {
               currency_code: string;
               minor_units: number;
               remind_days: number;
+              default_account_id: string | null;
             }>();
 
           for (const p of pendingPayables.results) {
             const triggerFrom = addDays(p.due_date, -p.remind_days);
             if (localToday >= triggerFrom && p.due_date >= localToday) {
+              let shortfallLine = "";
+              if (p.default_account_id) {
+                const acct = accountById.get(p.default_account_id);
+                if (acct && acct.balanceEnabled && acct.currencyCode === p.currency_code) {
+                  let cached = forecast7dCache.get(acct.id);
+                  if (!cached) {
+                    const fc7 = await computeAccountForecastFromDb({
+                      db,
+                      accountId: acct.id,
+                      windowDays: 7,
+                      asOfDate: localToday,
+                    });
+                    cached = {
+                      shortfallMinor: fc7?.suggestedTopUpMinor ?? 0,
+                      accountName: acct.name,
+                    };
+                    forecast7dCache.set(acct.id, cached);
+                  }
+                  if (cached.shortfallMinor <= 0) {
+                    continue;
+                  }
+                  shortfallLine = `\n⚠️ 账户「${escapeTgHtml(cached.accountName)}」7 天内余额不足，建议补充：<b>${escapeTgHtml(formatMinorAmount(cached.shortfallMinor, p.currency_code, p.minor_units))}</b>`;
+                }
+              }
+
               todoHighlights.push(
                 `• 续费待办：${p.title_snapshot}（截止 ${p.due_date}，${formatMinorAmount(p.remaining_minor, p.currency_code, p.minor_units)}）`,
               );
@@ -347,7 +378,7 @@ export async function runScheduledCycle(params: {
                   targetType: "admin",
                   targetId: p.id,
                   payload: {
-                    text: `📅 <b>平台续费提醒</b>\n订阅账单：${escapeTgHtml(p.title_snapshot)}\n待付金额：<b>${escapeTgHtml(formatMinorAmount(p.remaining_minor, p.currency_code, p.minor_units))}</b>\n到期日：<code>${escapeTgHtml(p.due_date)}</code>`,
+                    text: `📅 <b>平台续费提醒</b>\n订阅账单：${escapeTgHtml(p.title_snapshot)}\n待付金额：<b>${escapeTgHtml(formatMinorAmount(p.remaining_minor, p.currency_code, p.minor_units))}</b>\n到期日：<code>${escapeTgHtml(p.due_date)}</code>${shortfallLine}`,
                   },
                   nowIso,
                 }).run();

@@ -677,6 +677,132 @@ export async function updateTelegramTarget(params: {
   return { ok: true };
 }
 
+export async function deleteTelegramTarget(params: {
+  db: D1Database;
+  targetId: string;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; code: "NOT_FOUND" | "CONFLICT"; message: string }
+> {
+  const existing = await params.db
+    .prepare(`SELECT id, title, chat_id FROM telegram_targets WHERE id = ? LIMIT 1`)
+    .bind(params.targetId)
+    .first<{ id: string; title: string; chat_id: string }>();
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "合租群目标不存在。" };
+  }
+
+  const [carRef, msgRef] = await Promise.all([
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM car_notification_configs WHERE target_id = ?`)
+      .bind(params.targetId)
+      .first<{ cnt: number }>(),
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM telegram_message_bindings WHERE target_id = ?`)
+      .bind(params.targetId)
+      .first<{ cnt: number }>(),
+  ]);
+
+  if ((carRef?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      code: "CONFLICT",
+      message: `合租群「${existing.title}」仍被合租车通知绑定，请先在「合租车通知清单」解绑后再删除。`,
+    };
+  }
+  if ((msgRef?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      code: "CONFLICT",
+      message: `合租群「${existing.title}」已有历史群账单消息记录，无法直接删除。`,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  await params.db.batch([
+    params.db.prepare(`DELETE FROM telegram_targets WHERE id = ?`).bind(params.targetId),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "telegram.target.delete",
+      entityType: "telegram_target",
+      entityId: params.targetId,
+      summary: `删除合租群目标：${existing.title} (${existing.chat_id})`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
+}
+
+/**
+ * Automatically merge an old Telegram basic group chat_id into its upgraded -100 supergroup chat_id.
+ */
+export async function migrateTelegramGroupToSupergroup(params: {
+  db: D1Database;
+  oldChatId: string;
+  newChatId: string;
+}): Promise<void> {
+  const oldTargets = await params.db
+    .prepare(`SELECT * FROM telegram_targets WHERE chat_id = ?`)
+    .bind(params.oldChatId)
+    .all<{
+      id: string;
+      topic_id: string | null;
+      topic_key: string;
+      title: string;
+      topic_title: string;
+      member_visibility_confirmed: number;
+    }>();
+
+  if (oldTargets.results.length === 0) return;
+  const nowIso = new Date().toISOString();
+
+  for (const oldRow of oldTargets.results) {
+    const newRow = await params.db
+      .prepare(`SELECT id FROM telegram_targets WHERE chat_id = ? AND topic_key = ? LIMIT 1`)
+      .bind(params.newChatId, oldRow.topic_key)
+      .first<{ id: string }>();
+
+    if (newRow) {
+      await params.db.batch([
+        params.db
+          .prepare(
+            `UPDATE car_notification_configs SET target_id = ?, updated_at = ? WHERE target_id = ?`,
+          )
+          .bind(newRow.id, nowIso, oldRow.id),
+        params.db
+          .prepare(
+            `UPDATE telegram_message_bindings SET target_id = ?, chat_id = ? WHERE target_id = ?`,
+          )
+          .bind(newRow.id, params.newChatId, oldRow.id),
+        params.db
+          .prepare(
+            `UPDATE telegram_targets
+             SET member_visibility_confirmed = MAX(member_visibility_confirmed, ?),
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(oldRow.member_visibility_confirmed, nowIso, newRow.id),
+        params.db.prepare(`DELETE FROM telegram_targets WHERE id = ?`).bind(oldRow.id),
+      ]);
+    } else {
+      await params.db.batch([
+        params.db
+          .prepare(
+            `UPDATE telegram_targets
+             SET chat_id = ?, chat_type = 'supergroup', updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(params.newChatId, nowIso, oldRow.id),
+        params.db
+          .prepare(`UPDATE telegram_message_bindings SET chat_id = ? WHERE target_id = ?`)
+          .bind(params.newChatId, oldRow.id),
+      ]);
+    }
+  }
+}
+
 /**
  * Record discovered Telegram user identity cleanly without auto-joining any car (D137, D263, D271).
  */
@@ -774,6 +900,73 @@ export async function listTelegramDiscoveries(db: D1Database): Promise<TelegramD
     boundMemberName: r.member_name,
     lastSeenAt: r.last_seen_at,
   }));
+}
+
+export async function updateTelegramDiscovery(params: {
+  db: D1Database;
+  id: string;
+  displayName: string;
+  requestId: string;
+}): Promise<{ ok: true } | { ok: false; code: "BAD_INPUT" | "NOT_FOUND"; message: string }> {
+  const cleanName = params.displayName.trim();
+  if (cleanName.length < 1 || cleanName.length > 60) {
+    return { ok: false, code: "BAD_INPUT", message: "显示昵称长度须为 1–60 个字符。" };
+  }
+  const existing = await params.db
+    .prepare(`SELECT id, tg_user_id FROM telegram_member_discoveries WHERE id = ? LIMIT 1`)
+    .bind(params.id)
+    .first<{ id: string; tg_user_id: string }>();
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "群成员发现记录不存在。" };
+  }
+  const nowIso = new Date().toISOString();
+  await params.db.batch([
+    params.db
+      .prepare(
+        `UPDATE telegram_member_discoveries SET tg_display_name = ?, updated_at = ? WHERE id = ?`,
+      )
+      .bind(cleanName, nowIso, params.id),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "telegram.discovery.update",
+      entityType: "telegram_discovery",
+      entityId: params.id,
+      summary: `更新已发现群成员昵称：${cleanName}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
+}
+
+export async function deleteTelegramDiscovery(params: {
+  db: D1Database;
+  id: string;
+  requestId: string;
+}): Promise<{ ok: true } | { ok: false; code: "NOT_FOUND"; message: string }> {
+  const existing = await params.db
+    .prepare(
+      `SELECT id, tg_display_name, tg_user_id FROM telegram_member_discoveries WHERE id = ? LIMIT 1`,
+    )
+    .bind(params.id)
+    .first<{ id: string; tg_display_name: string; tg_user_id: string }>();
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "群成员发现记录不存在。" };
+  }
+  const nowIso = new Date().toISOString();
+  await params.db.batch([
+    params.db.prepare(`DELETE FROM telegram_member_discoveries WHERE id = ?`).bind(params.id),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "telegram.discovery.delete",
+      entityType: "telegram_discovery",
+      entityId: params.id,
+      summary: `删除群成员发现记录：${existing.tg_display_name || existing.tg_user_id}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+  return { ok: true };
 }
 
 export async function readCarNotificationConfig(
