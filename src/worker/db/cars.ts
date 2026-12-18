@@ -1189,7 +1189,7 @@ export async function leaveCarMember(params: {
          SET status = ?,
              end_date = ?,
              leave_effective_date = ?,
-             platform_removal_pending = 1,
+             platform_removal_pending = 0,
              version = version + 1,
              updated_at = ?
          WHERE id = ?`,

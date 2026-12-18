@@ -328,15 +328,19 @@ describe("S02 Cars, Concurrent Seats, Join/Leave, Batches, and Global Members (A
     const billsA = await listBills(testEnv.DB, { subjectId: mshipAId });
     expect(billsA[0]?.leaveConflict).toBe(true);
 
-    // Confirm platform removal todo
-    const confirmResp = await app.fetch(
-      new Request(
-        `https://nexsub.local/api/v1/memberships/${mshipAId}/confirm-platform-removal`,
-        { method: "POST", headers, body: JSON.stringify({ note: "removed" }) },
-      ),
+    // Leave no longer generates a platform removal pending todo (D280)
+    const mshipsAfterLeaveResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/memberships", {
+        headers: { Cookie: client.cookie },
+      }),
       client.env,
     );
-    expect(confirmResp.status).toBe(200);
+    const mshipsAfterLeave = (
+      (await mshipsAfterLeaveResp.json()) as ApiSuccess<MembershipItem[]>
+    ).data;
+    expect(
+      mshipsAfterLeave.find((m) => m.id === mshipAId)?.platformRemovalPending,
+    ).toBe(false);
 
     // Finalize scheduled leave when date arrives -> releases seat, allows re-join as new membership
     const finalized = await issueDueBills({

@@ -438,3 +438,9 @@ M16 全部确认：私人仓库与 main/dev；Cloudflare 原生 Git 自动部署
 - 正式文档基线：DECISIONS.md、PRODUCT_REQUIREMENTS.md、ARCHITECTURE.md、ACCEPTANCE_CONTRACT.md、IMPLEMENTATION_PLAN.md、AGENTS.md、README.md。
 - 文档完成后进入分阶段开发；无独立 P0，正常验收不取消。
 - 未建立仓库、未实现业务代码、未部署或实测免费额度；实际验收状态为未执行。
+
+## 后续产品契约简化补充（2026-12-18 已确认，后追加优先）
+
+| ID | 变更依据 | 新增及细化决策 |
+|---|---|---|
+| D280 | 合租下车体验简化 | 成员下车不再产生“待平台移除账号”人工待办与二次勾选确认（`platform_removal_pending` 保持 `0`，概览待办与定时提醒不再推送平台账号移除提醒）；仍保留“不自动调用外部平台踢人”、释放席位、停止未来出账、保留历史账单与欠款，以及冲突预出账标记。 |
