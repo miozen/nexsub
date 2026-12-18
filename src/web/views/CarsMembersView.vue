@@ -1138,7 +1138,6 @@ onMounted(() => {
     <FloatingNotice
       :error="errorMessage"
       :notice="notice"
-      :duration-ms="10000"
       @clear-error="errorMessage = null"
       @clear-notice="notice = null"
     />

@@ -22,7 +22,8 @@
 5. **字体、紧凑排版与悬浮反馈**
    - 全局 `body` 基准字号 `14px`，所有 `input`、`select`、`textarea`、`button` 继承 `body` 字体，杜绝原生 `<input type="date">` 字体不一致。
    - 卡片、表单网格、列表项保持紧凑间距，同屏呈现清晰高效。
-   - 所有操作反馈（成功/错误）统一使用 [FloatingNotice.vue](file:///home/mio/projects/nexsub/src/web/components/FloatingNotice.vue) 顶部居中悬浮展示，最多 **10 秒**自动收起，右侧仅保留无边框 `✕` 按钮支持提前关闭。
+   - 所有操作反馈（成功/错误）统一使用 [FloatingNotice.vue](file:///home/mio/projects/nexsub/src/web/components/FloatingNotice.vue) 顶部居中悬浮展示，按重要程度分级定时自动收起（常规成功 **4 秒**、重要汇总/指引 **7 秒**、错误阻断 **10 秒**），支持鼠标悬停暂停倒计时，右侧仅保留无边框 `✕` 按钮支持提前关闭。
+   - 全局 7 天内待处理账单/即将续费提醒作为独立组件展示在顶部导航栏正下方（单行轮播），与操作反馈提示完全隔离，不依赖 Telegram 配置。
 6. **完整数据生命周期与财务安全**
    - 列表项均应提供清晰的 **编辑**、**归档 / 恢复（取消归档）** 与 **安全删除** 能力：
      - **未生成历史账单/流水且无强关联下游记录**时，允许二次确认后**彻底删除**；
@@ -59,10 +60,10 @@
 
 1. **订阅页（已完成并验收）**：[SubscriptionsView.vue](file:///home/mio/projects/nexsub/src/web/views/SubscriptionsView.vue)
    - 已落地：分组表单、标准面值金额输入/回显、带符号币种及地区智能联动、账单日期顺延与同排预览、编辑/删除/归档/恢复、悬浮提示（10s 无边框 `✕`）、移除业务类型耦合及自动续费/出账入口。
-2. **合租页（下一站，待确认后实施）**：原 `CarsMembersView.vue` + `App.vue` 导航栏
-   - 导航栏改名 **合租**；页内区分 **我开的车（自己开车）** 与 **我上的车（上别人的车）**；接入 `FloatingNotice`、标准面值金额输入、带符号币种、分组表单、中文状态与编辑/删除/恢复能力。
-3. **账单页**：`BillsView.vue`
-   - 收款/调账/退款/冲正改为标准面值输入；统一状态徽章中文；承接“立即出账”及自动扣款相关能力入口；接入 `FloatingNotice`。
+2. **合租页（已完成并验收）**：[CarsMembersView.vue](file:///home/mio/projects/nexsub/src/web/views/CarsMembersView.vue) + [App.vue](file:///home/mio/projects/nexsub/src/web/App.vue)
+   - 导航栏改名 **合租**；页内区分 **我开的车** 与 **我上的车**；保留总车位与车友席位联动、默认 CNY、合组成员一步随车登记、全悬浮提示与简化下车流程。
+3. **账单页（已完成改造）**：[BillsView.vue](file:///home/mio/projects/nexsub/src/web/views/BillsView.vue)
+   - 居中弹窗处理详情、高频快捷记账直出（含选填手续费）、低频调账/退款/作废按需折叠、标准面值输入、全中文状态徽章、接入分级 `FloatingNotice` 并配合全局 7 天内账单轮播条。
 4. **资金页**：`FundsView.vue`
    - 初始余额/安全余量/充值/购入成本/校准/转账全部改为标准面值输入；带符号币种；分组与编辑/删除整理；接入 `FloatingNotice`。
 5. **系统概览 & 财务页**：`OverviewView.vue`、`FinanceView.vue`

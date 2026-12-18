@@ -8,6 +8,7 @@ import {
   submitLogout,
 } from "./api/client";
 import { fetchHealthStatus } from "./api/health";
+import BillReminderTicker from "./components/BillReminderTicker.vue";
 import AuthGateView from "./views/AuthGateView.vue";
 import BillsView from "./views/BillsView.vue";
 import CarsMembersView from "./views/CarsMembersView.vue";
@@ -25,6 +26,28 @@ const bootError = ref<string | null>(null);
 const activePage = ref<
   "overview" | "subscriptions" | "cars" | "bills" | "funds" | "finance" | "notifications" | "settings"
 >("overview");
+const tickerRefreshKey = ref(0);
+const pendingBillFocusId = ref<string | null>(null);
+
+function handleOpenBillFromTicker(billId: string | null): void {
+  pendingBillFocusId.value = billId;
+  activePage.value = "bills";
+}
+
+function handleSwitchPage(
+  page:
+    | "overview"
+    | "subscriptions"
+    | "cars"
+    | "bills"
+    | "funds"
+    | "finance"
+    | "notifications"
+    | "settings",
+): void {
+  activePage.value = page;
+  tickerRefreshKey.value += 1;
+}
 
 function applyTheme(theme: ThemePreference): void {
   const root = document.documentElement;
@@ -172,7 +195,7 @@ onMounted(() => {
               type="button"
               class="nav-btn"
               :class="{ active: activePage === 'overview' }"
-              @click="activePage = 'overview'"
+              @click="handleSwitchPage('overview')"
             >
               系统概览
             </button>
@@ -180,7 +203,7 @@ onMounted(() => {
               type="button"
               class="nav-btn"
               :class="{ active: activePage === 'subscriptions' }"
-              @click="activePage = 'subscriptions'"
+              @click="handleSwitchPage('subscriptions')"
             >
               订阅
             </button>
@@ -188,7 +211,7 @@ onMounted(() => {
               type="button"
               class="nav-btn"
               :class="{ active: activePage === 'cars' }"
-              @click="activePage = 'cars'"
+              @click="handleSwitchPage('cars')"
             >
               合租
             </button>
@@ -196,7 +219,7 @@ onMounted(() => {
               type="button"
               class="nav-btn"
               :class="{ active: activePage === 'bills' }"
-              @click="activePage = 'bills'"
+              @click="handleSwitchPage('bills')"
             >
               账单
             </button>
@@ -204,7 +227,7 @@ onMounted(() => {
               type="button"
               class="nav-btn"
               :class="{ active: activePage === 'funds' }"
-              @click="activePage = 'funds'"
+              @click="handleSwitchPage('funds')"
             >
               资金
             </button>
@@ -212,7 +235,7 @@ onMounted(() => {
               type="button"
               class="nav-btn"
               :class="{ active: activePage === 'finance' }"
-              @click="activePage = 'finance'"
+              @click="handleSwitchPage('finance')"
             >
               财务
             </button>
@@ -220,7 +243,7 @@ onMounted(() => {
               type="button"
               class="nav-btn"
               :class="{ active: activePage === 'notifications' }"
-              @click="activePage = 'notifications'"
+              @click="handleSwitchPage('notifications')"
             >
               通知与调度
             </button>
@@ -228,7 +251,7 @@ onMounted(() => {
               type="button"
               class="nav-btn"
               :class="{ active: activePage === 'settings' }"
-              @click="activePage = 'settings'"
+              @click="handleSwitchPage('settings')"
             >
               系统设置
             </button>
@@ -244,13 +267,18 @@ onMounted(() => {
         </div>
       </header>
 
+      <BillReminderTicker
+        :refresh-key="tickerRefreshKey"
+        @open-bill="handleOpenBillFromTicker"
+      />
+
       <div v-if="session.maintenanceMode" class="warn-box">
         当前实例处于只读维护模式：除诊断、认证与维护切换外，系统设置及后续业务写入均已暂停。
       </div>
 
       <OverviewView
         v-if="activePage === 'overview'"
-        @navigate="(tab) => (activePage = tab)"
+        @navigate="(tab) => handleSwitchPage(tab)"
       />
 
       <SubscriptionsView
@@ -266,6 +294,9 @@ onMounted(() => {
       <BillsView
         v-else-if="activePage === 'bills'"
         :maintenance-mode="session.maintenanceMode"
+        :focus-bill-id="pendingBillFocusId"
+        @clear-focus-bill="pendingBillFocusId = null"
+        @bills-changed="tickerRefreshKey += 1"
       />
 
       <FundsView

@@ -4,7 +4,8 @@ import { onBeforeUnmount, watch } from "vue";
 const props = defineProps<{
   error: string | null;
   notice: string | null;
-  durationMs?: number;
+  noticeLevel?: "normal" | "important";
+  errorDurationMs?: number;
 }>();
 
 const emit = defineEmits<{
@@ -12,31 +13,74 @@ const emit = defineEmits<{
   (e: "clearNotice"): void;
 }>();
 
-let errorTimer: ReturnType<typeof setTimeout> | null = null;
-let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+const NORMAL_NOTICE_MS = 4000;
+const IMPORTANT_NOTICE_MS = 7000;
+const DEFAULT_ERROR_MS = 10000;
 
-function clearErrorTimer(): void {
-  if (errorTimer !== null) {
-    clearTimeout(errorTimer);
-    errorTimer = null;
+interface ToastTimerState {
+  timer: ReturnType<typeof setTimeout> | null;
+  startedAt: number;
+  remainingMs: number;
+}
+
+const errorState: ToastTimerState = { timer: null, startedAt: 0, remainingMs: 0 };
+const noticeState: ToastTimerState = { timer: null, startedAt: 0, remainingMs: 0 };
+
+function resolveNoticeDuration(text: string): number {
+  if (props.noticeLevel === "important") return IMPORTANT_NOTICE_MS;
+  if (props.noticeLevel === "normal") return NORMAL_NOTICE_MS;
+  const isImportantSummary =
+    text.length > 26 ||
+    /[:：]\s*\d|成功|失败|退款|冲销|作废|批量|出账|已创建|已删除|请在|可点击|可在/.test(
+      text,
+    );
+  return isImportantSummary ? IMPORTANT_NOTICE_MS : NORMAL_NOTICE_MS;
+}
+
+function clearTimer(state: ToastTimerState): void {
+  if (state.timer !== null) {
+    clearTimeout(state.timer);
+    state.timer = null;
   }
 }
 
-function clearNoticeTimer(): void {
-  if (noticeTimer !== null) {
-    clearTimeout(noticeTimer);
-    noticeTimer = null;
-  }
+function startTimer(
+  state: ToastTimerState,
+  durationMs: number,
+  onExpire: () => void,
+): void {
+  clearTimer(state);
+  state.remainingMs = durationMs;
+  state.startedAt = Date.now();
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    state.remainingMs = 0;
+    onExpire();
+  }, durationMs);
+}
+
+function pauseTimer(state: ToastTimerState): void {
+  if (state.timer === null) return;
+  clearTimer(state);
+  const elapsed = Date.now() - state.startedAt;
+  state.remainingMs = Math.max(1200, state.remainingMs - elapsed);
+}
+
+function resumeTimer(state: ToastTimerState, onExpire: () => void): void {
+  if (state.timer !== null || state.remainingMs <= 0) return;
+  startTimer(state, state.remainingMs, onExpire);
 }
 
 watch(
   () => props.error,
   (val) => {
-    clearErrorTimer();
+    clearTimer(errorState);
     if (val) {
-      errorTimer = setTimeout(() => {
+      startTimer(errorState, props.errorDurationMs ?? DEFAULT_ERROR_MS, () => {
         emit("clearError");
-      }, props.durationMs ?? 10000);
+      });
+    } else {
+      errorState.remainingMs = 0;
     }
   },
   { immediate: true },
@@ -45,19 +89,21 @@ watch(
 watch(
   () => props.notice,
   (val) => {
-    clearNoticeTimer();
+    clearTimer(noticeState);
     if (val) {
-      noticeTimer = setTimeout(() => {
+      startTimer(noticeState, resolveNoticeDuration(val), () => {
         emit("clearNotice");
-      }, props.durationMs ?? 10000);
+      });
+    } else {
+      noticeState.remainingMs = 0;
     }
   },
   { immediate: true },
 );
 
 onBeforeUnmount(() => {
-  clearErrorTimer();
-  clearNoticeTimer();
+  clearTimer(errorState);
+  clearTimer(noticeState);
 });
 </script>
 
@@ -68,7 +114,12 @@ onBeforeUnmount(() => {
     role="status"
     aria-live="polite"
   >
-    <div v-if="props.error" class="error-box floating-toast">
+    <div
+      v-if="props.error"
+      class="error-box floating-toast"
+      @mouseenter="pauseTimer(errorState)"
+      @mouseleave="resumeTimer(errorState, () => emit('clearError'))"
+    >
       <span class="floating-toast-text">{{ props.error }}</span>
       <button
         class="floating-toast-close"
@@ -79,7 +130,12 @@ onBeforeUnmount(() => {
         ✕
       </button>
     </div>
-    <div v-if="props.notice" class="ok-box floating-toast">
+    <div
+      v-if="props.notice"
+      class="ok-box floating-toast"
+      @mouseenter="pauseTimer(noticeState)"
+      @mouseleave="resumeTimer(noticeState, () => emit('clearNotice'))"
+    >
       <span class="floating-toast-text">{{ props.notice }}</span>
       <button
         class="floating-toast-close"

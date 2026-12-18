@@ -1,15 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type {
   BillBatchItem,
   BillDetailData,
   BillItem,
-  NotificationRulesConfig,
   PaymentAccountItem,
   PaymentClaimItem,
   ReferenceDataBundle,
   SettlementItem,
-  SubscriptionItem,
 } from "../../shared/api";
 import {
   formatMinorToInputString,
@@ -21,9 +19,6 @@ import {
   issueDueBillsApi,
   listBillBatchesApi,
   listBillsApi,
-  listSubscriptionsApi,
-  manualAdvanceIssueApi,
-  updateSubscriptionApi,
 } from "../api/s02";
 import {
   adjustBillApi,
@@ -38,15 +33,17 @@ import {
   reviewClaimApi,
   voidBillApi,
 } from "../api/s03";
-import {
-  getNotificationRulesApi,
-  sendBatchToTelegramApi,
-  updateNotificationRulesApi,
-} from "../api/s04";
+import { sendBatchToTelegramApi } from "../api/s04";
 import FloatingNotice from "../components/FloatingNotice.vue";
 
 const props = defineProps<{
   maintenanceMode: boolean;
+  focusBillId?: string | null;
+}>();
+
+const emit = defineEmits<{
+  (e: "clearFocusBill"): void;
+  (e: "billsChanged"): void;
 }>();
 
 const loading = ref(false);
@@ -58,16 +55,14 @@ const bills = ref<BillItem[]>([]);
 const batches = ref<BillBatchItem[]>([]);
 const pendingClaims = ref<PaymentClaimItem[]>([]);
 const accounts = ref<PaymentAccountItem[]>([]);
-const subscriptions = ref<SubscriptionItem[]>([]);
-const rulesConfig = ref<NotificationRulesConfig | null>(null);
 const refData = ref<ReferenceDataBundle | null>(null);
 
 const directionFilter = ref<"all" | "payable" | "receivable">("all");
 const statusFilter = ref<"all" | "unsettled" | "settled" | "voided">("all");
 
-const showBillingControls = ref(false);
 const showBatches = ref(false);
-const selectedIssueSubId = ref("");
+const showPayAdvanced = ref(false);
+const showModalActions = ref(false);
 
 const selectedBillIds = ref<string[]>([]);
 const bulkConfirmChecked = ref(false);
@@ -75,7 +70,7 @@ const bulkAccountId = ref("");
 
 const claimAccountIds = reactive<Record<string, string>>({});
 const reconcileForms = reactive<
-  Record<string, { accountId: string; accountAmountInput: string; baseCostInput: string }>
+  Record<string, { accountId: string; accountAmountInput: string }>
 >({});
 
 const activeDetail = ref<BillDetailData | null>(null);
@@ -114,12 +109,6 @@ const voidReason = ref("");
 
 const activeAccounts = computed(() => accounts.value.filter((a) => a.isActive));
 
-const recurringActiveSubs = computed(() =>
-  subscriptions.value.filter(
-    (s) => s.status === "active" && s.billingMode === "recurring",
-  ),
-);
-
 const filteredBills = computed(() =>
   bills.value.filter((b) => {
     if (directionFilter.value !== "all" && b.direction !== directionFilter.value) {
@@ -142,8 +131,24 @@ const selectedPayAccount = computed(
   () => accounts.value.find((a) => a.id === payForm.accountId) ?? null,
 );
 
+const isPayCrossCurrency = computed(() =>
+  Boolean(
+    activeDetail.value &&
+      selectedPayAccount.value &&
+      selectedPayAccount.value.currencyCode !== activeDetail.value.bill.currencyCode,
+  ),
+);
+
 const selectedRefundAccount = computed(
   () => accounts.value.find((a) => a.id === refundForm.accountId) ?? null,
+);
+
+const isRefundCrossCurrency = computed(() =>
+  Boolean(
+    activeDetail.value &&
+      selectedRefundAccount.value &&
+      selectedRefundAccount.value.currencyCode !== activeDetail.value.bill.currencyCode,
+  ),
 );
 
 function getMinorUnits(currencyCode: string): number {
@@ -234,30 +239,37 @@ function syncReconcileForms(detail: BillDetailData): void {
       reconcileForms[s.id] = {
         accountId: "",
         accountAmountInput: "",
-        baseCostInput: "",
       };
     }
+  }
+}
+
+function closeModal(): void {
+  activeDetail.value = null;
+  showPayAdvanced.value = false;
+  showModalActions.value = false;
+}
+
+function handleEscKey(e: KeyboardEvent): void {
+  if (e.key === "Escape" && activeDetail.value) {
+    closeModal();
   }
 }
 
 async function loadAll(): Promise<void> {
   loading.value = true;
   try {
-    const [b, bt, cl, ac, subs, rules, r] = await Promise.all([
+    const [b, bt, cl, ac, r] = await Promise.all([
       listBillsApi(),
       listBillBatchesApi(),
       listPendingClaimsApi(),
       listAccountsApi(),
-      listSubscriptionsApi(),
-      getNotificationRulesApi(),
       getReferenceData(),
     ]);
     bills.value = b;
     batches.value = bt;
     pendingClaims.value = cl;
     accounts.value = ac;
-    subscriptions.value = subs;
-    rulesConfig.value = rules;
     refData.value = r;
 
     const pendingBillSet = new Set(
@@ -265,16 +277,10 @@ async function loadAll(): Promise<void> {
     );
     selectedBillIds.value = selectedBillIds.value.filter((id) => pendingBillSet.has(id));
 
-    if (
-      selectedIssueSubId.value &&
-      !subs.some(
-        (s) =>
-          s.id === selectedIssueSubId.value &&
-          s.status === "active" &&
-          s.billingMode === "recurring",
-      )
-    ) {
-      selectedIssueSubId.value = "";
+    if (props.focusBillId && b.some((x) => x.id === props.focusBillId)) {
+      const targetId = props.focusBillId;
+      emit("clearFocusBill");
+      await openDetail(targetId);
     }
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "加载账单数据失败。";
@@ -288,6 +294,8 @@ async function openDetail(billId: string): Promise<void> {
   try {
     const detail = await getBillDetailApi(billId);
     activeDetail.value = detail;
+    showPayAdvanced.value = false;
+    showModalActions.value = false;
     const minorUnits = getMinorUnits(detail.bill.currencyCode);
     payForm.amountInput =
       detail.bill.remainingMinor > 0
@@ -331,6 +339,7 @@ async function runBillAction(
   try {
     const customMsg = await fn();
     notice.value = customMsg ?? fallbackMsg;
+    emit("billsChanged");
     await loadAll();
     if (activeDetail.value) {
       await openDetail(activeDetail.value.bill.id);
@@ -349,42 +358,6 @@ async function handleIssueDue(): Promise<void> {
   }, "已完成到期出账检查。");
 }
 
-async function handleManualAdvanceIssue(): Promise<void> {
-  if (!selectedIssueSubId.value) return;
-  const sub = subscriptions.value.find((s) => s.id === selectedIssueSubId.value);
-  await runBillAction(async () => {
-    const res = await manualAdvanceIssueApi(selectedIssueSubId.value);
-    return `已为「${sub?.name ?? "订阅"}」提前生成账期 ${res.issuedStartDate} 的下期账单。`;
-  }, "已提前生成下期账单。");
-}
-
-async function handleToggleGlobalAutoInferred(): Promise<void> {
-  if (!rulesConfig.value) return;
-  const nextVal = !rulesConfig.value.autoInferredEnabled;
-  await runBillAction(async () => {
-    const updated = await updateNotificationRulesApi({
-      autoInferredEnabled: nextVal,
-    });
-    rulesConfig.value = updated;
-    return updated.autoInferredEnabled
-      ? "已开启「到期自动记为已扣款」。"
-      : "已关闭「到期自动记为已扣款」（到期后需手动登记扣款）。";
-  }, "已更新自动扣款设置。");
-}
-
-async function handleToggleSubAutoRenew(sub: SubscriptionItem): Promise<void> {
-  const nextVal = !sub.autoRenew;
-  await runBillAction(async () => {
-    await updateSubscriptionApi(sub.id, {
-      expectedVersion: sub.version,
-      autoRenew: nextVal,
-    });
-    return nextVal
-      ? `已开启「${sub.name}」的到期自动扣款。`
-      : `已关闭「${sub.name}」的到期自动扣款。`;
-  }, "已更新订阅自动扣款设置。");
-}
-
 async function handleReviewClaim(claim: PaymentClaimItem, decision: "accept" | "reject"): Promise<void> {
   const selectedAccountId = claimAccountIds[claim.id] || null;
   await runBillAction(async () => {
@@ -396,7 +369,7 @@ async function handleReviewClaim(claim: PaymentClaimItem, decision: "accept" | "
     if (decision === "accept") {
       return selectedAccountId
         ? "已核准付款申报并计入所选账户。"
-        : "已核准付款申报（未指定账户，可在流水区补充核实）。";
+        : "已核准付款申报（暂未指定账户，可在流水中补充核实）。";
     }
     return "已驳回付款申报。";
   }, "申报处理完成。");
@@ -414,7 +387,7 @@ async function handleRecordPayment(): Promise<void> {
     return;
   }
   if (billMinorParsed.minor > bill.remainingMinor) {
-    errorMessage.value = `入账金额不能超过当前剩余未结金额（${formatMoney(bill.remainingMinor, bill.currencyCode)}）。`;
+    errorMessage.value = `入账金额不能超过剩余未结金额（${formatMoney(bill.remainingMinor, bill.currencyCode)}）。`;
     return;
   }
 
@@ -570,7 +543,7 @@ async function handleRefundOrCorrect(): Promise<void> {
         commandKey: crypto.randomUUID(),
       });
       refundForm.reason = "";
-      return "退款记录已提交。";
+      return "退款记录已提交，已更新账单结算状态。";
     }
     await correctBillApi(bill.id, {
       correctionMinor: amountParsed.minor,
@@ -581,7 +554,7 @@ async function handleRefundOrCorrect(): Promise<void> {
       commandKey: crypto.randomUUID(),
     });
     refundForm.reason = "";
-    return "错误付款冲销已提交。";
+    return "错误付款冲销已提交，已冲回账单余额。";
   }, "操作已提交。");
 }
 
@@ -602,7 +575,7 @@ async function handleVoid(): Promise<void> {
       commandKey: crypto.randomUUID(),
     });
     voidReason.value = "";
-    return "账单已作废（记录保留）。";
+    return "账单已作废（审计记录保留）。";
   }, "账单已作废。");
 }
 
@@ -630,22 +603,10 @@ async function handleReconcile(settlement: SettlementItem): Promise<void> {
     return;
   }
 
-  let baseCostMinor: number | null = null;
-  if (formState?.baseCostInput.trim()) {
-    const baseParsed = parseDisplayAmountToMinor(formState.baseCostInput, 2);
-    if (!baseParsed.ok || baseParsed.minor < 0) {
-      errorMessage.value = baseParsed.ok ? "本位实际成本不能为负数。" : baseParsed.message;
-      return;
-    }
-    baseCostMinor = baseParsed.minor;
-  }
-
   await runBillAction(async () => {
     await reconcileSettlementApi(settlement.id, {
       accountId,
       accountMinor,
-      baseCostMinor,
-      baseCostCurrencyCode: baseCostMinor !== null ? "CNY" : null,
       commandKey: crypto.randomUUID(),
     });
     return "已核实并关联账户流水（不重复计入账单收入）。";
@@ -679,8 +640,23 @@ async function handleSendBatchTelegram(
   }, "已同步合租批次群消息。");
 }
 
+watch(
+  () => props.focusBillId,
+  (nextId) => {
+    if (nextId && bills.value.some((b) => b.id === nextId)) {
+      emit("clearFocusBill");
+      void openDetail(nextId);
+    }
+  },
+);
+
 onMounted(() => {
+  window.addEventListener("keydown", handleEscKey);
   void loadAll();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleEscKey);
 });
 </script>
 
@@ -689,7 +665,6 @@ onMounted(() => {
     <FloatingNotice
       :error="errorMessage"
       :notice="notice"
-      :duration-ms="10000"
       @clear-error="errorMessage = null"
       @clear-notice="notice = null"
     />
@@ -721,13 +696,6 @@ onMounted(() => {
             检查到期出账
           </button>
           <button
-            class="button button-small button-ghost"
-            type="button"
-            @click="showBillingControls = !showBillingControls"
-          >
-            {{ showBillingControls ? "收起出账与自动扣款" : "出账与自动扣款" }}
-          </button>
-          <button
             v-if="batches.length > 0"
             class="button button-small button-ghost"
             type="button"
@@ -741,77 +709,11 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- 折叠区 1：提前生成下期账单 & 到期自动记为已扣款 -->
-      <div v-if="showBillingControls" class="edit-panel">
-        <div class="form-section">
-          <h3 class="form-section-title">提前生成下期账单</h3>
-          <div v-if="recurringActiveSubs.length === 0" class="muted small">
-            暂无运行中的周期续费订阅。
-          </div>
-          <div v-else class="inline-form">
-            <select v-model="selectedIssueSubId" :disabled="props.maintenanceMode">
-              <option value="">请选择订阅</option>
-              <option v-for="s in recurringActiveSubs" :key="s.id" :value="s.id">
-                {{ s.name }}（下期：{{ s.schedule?.nextStartDate ?? "-" }} · {{ formatMoney(s.amountMinor, s.currencyCode) }}）
-              </option>
-            </select>
-            <button
-              class="button button-small"
-              type="button"
-              :disabled="saving || props.maintenanceMode || !selectedIssueSubId"
-              @click="handleManualAdvanceIssue"
-            >
-              提前生成下期账单
-            </button>
-          </div>
-        </div>
-
-        <div class="form-section">
-          <div class="row-between">
-            <h3 class="form-section-title">到期自动记为已扣款</h3>
-            <button
-              v-if="rulesConfig"
-              class="button button-small"
-              :class="rulesConfig.autoInferredEnabled ? 'button-ghost' : 'button-warn'"
-              type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handleToggleGlobalAutoInferred"
-            >
-              {{
-                rulesConfig.autoInferredEnabled
-                  ? "全局默认：已开启（点击关闭）"
-                  : "全局默认：已关闭（点击开启）"
-              }}
-            </button>
-          </div>
-          <div v-if="recurringActiveSubs.length === 0" class="muted small">
-            暂无周期续费订阅。
-          </div>
-          <div v-else class="nested-list">
-            <div v-for="s in recurringActiveSubs" :key="s.id" class="list-item">
-              <div class="small">
-                <strong>{{ s.name }}</strong>
-                <span class="muted"> · {{ formatMoney(s.amountMinor, s.currencyCode) }}</span>
-              </div>
-              <button
-                class="button button-small"
-                :class="s.autoRenew ? 'button-ghost' : 'button-warn'"
-                type="button"
-                :disabled="saving || props.maintenanceMode"
-                @click="handleToggleSubAutoRenew(s)"
-              >
-                {{ s.autoRenew ? "已开启自动扣款（点击关闭）" : "已关闭自动扣款（点击开启）" }}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- 折叠区 2：合租应收批次（TG 群消息推送） -->
+      <!-- 折叠区：合租应收批次（TG 群消息推送） -->
       <div v-if="showBatches && batches.length > 0" class="edit-panel">
         <div class="row-between">
           <strong class="small">合租应收批次 ({{ batches.length }})</strong>
-          <span class="muted small">未配置 Telegram Bot 可直接忽略此区，在下方账单列表对账即可</span>
+          <span class="muted small">未配置 Telegram Bot 可忽略此区，直接对账即可</span>
         </div>
         <div v-for="batch in batches" :key="batch.id" class="list-item">
           <div class="small">
@@ -975,344 +877,383 @@ onMounted(() => {
           <button
             class="button button-small button-ghost"
             type="button"
-            @click="activeDetail?.bill.id === bill.id ? (activeDetail = null) : openDetail(bill.id)"
+            @click="openDetail(bill.id)"
           >
-            {{ activeDetail?.bill.id === bill.id ? "收起详情" : "处理 / 详情" }}
+            处理 / 详情
           </button>
         </div>
       </div>
     </section>
 
-    <!-- 账单处理与详情 -->
-    <section v-if="activeDetail" class="card stack">
-      <div class="card-header">
-        <h3 class="card-title">账单处理：{{ activeDetail.bill.titleSnapshot }}</h3>
-        <button class="button button-small button-ghost" type="button" @click="activeDetail = null">
-          关闭
-        </button>
-      </div>
-
-      <!-- 1. 账单概览 -->
-      <div class="form-section">
-        <h4 class="form-section-title">账单概览</h4>
-        <div class="muted small">
-          对象：{{ activeDetail.bill.subjectNameSnapshot }}
-          · 方向：{{ activeDetail.bill.direction === "receivable" ? "合租应收" : "订阅应付" }}
-          · 状态：{{ formatBillStatus(activeDetail.bill.displayStatus) }}
-          · 服务区间：{{ activeDetail.bill.serviceStartDate }} 至 {{ activeDetail.bill.serviceEndDate ?? "-" }}
-          · 出账日：{{ activeDetail.bill.issueDate }}
-          · 截止日：{{ activeDetail.bill.dueDate }}
-        </div>
-        <div class="muted small">
-          原始金额：{{ formatMoney(activeDetail.bill.originalAmountMinor, activeDetail.bill.currencyCode) }}
-          · 调整合计：{{ formatMoney(activeDetail.bill.adjustmentMinor, activeDetail.bill.currencyCode) }}
-          · 应收/应付金额：{{ formatMoney(activeDetail.bill.finalAmountMinor, activeDetail.bill.currencyCode) }}
-          · 已结清：{{ formatMoney(activeDetail.bill.netSettledMinor, activeDetail.bill.currencyCode) }}
-          · 剩余未结：{{ formatMoney(activeDetail.bill.remainingMinor, activeDetail.bill.currencyCode) }}
-        </div>
-        <div v-if="activeDetail.bill.voidReason" class="small">
-          作废原因：{{ activeDetail.bill.voidReason }}
-        </div>
-      </div>
-
-      <!-- 2. 登记收付款 -->
-      <form
-        v-if="activeDetail.bill.status === 'pending' && activeDetail.bill.remainingMinor > 0"
-        class="form-section"
-        @submit.prevent="handleRecordPayment"
-      >
-        <h4 class="form-section-title">
-          {{ activeDetail.bill.direction === "receivable" ? "登记收款" : "登记付款" }}
-        </h4>
-        <div class="form-grid">
-          <label class="field">
-            <span>入账金额（{{ activeDetail.bill.currencyCode }}）</span>
-            <input
-              v-model="payForm.amountInput"
-              type="text"
-              inputmode="decimal"
-              required
-              placeholder="例如 15 或 270.5"
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-          <label class="field">
-            <span>资金来源</span>
-            <select v-model="payForm.source" :disabled="props.maintenanceMode">
-              <option value="manual_verified">人工核实</option>
-              <option value="self_reported">成员自报</option>
-              <option value="inferred">自动扣款（推定）</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>收 / 付款账户</span>
-            <select v-model="payForm.accountId" :disabled="props.maintenanceMode">
-              <option value="">不指定账户（不计余额）</option>
-              <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
-                {{ formatAccountOption(a) }}
-              </option>
-            </select>
-          </label>
-          <label class="field">
-            <span>
-              手续费（选填，默认 0{{ selectedPayAccount ? `，${selectedPayAccount.currencyCode}` : "" }}）
+    <!-- 页面内居中弹窗：账单处理与详情 -->
+    <div
+      v-if="activeDetail"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="closeModal"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div class="row-gap" style="flex-wrap: wrap">
+            <h3 class="card-title">{{ activeDetail.bill.titleSnapshot }}</h3>
+            <span :class="billStatusBadgeClass(activeDetail.bill.displayStatus)">
+              {{ formatBillStatus(activeDetail.bill.displayStatus) }}
             </span>
-            <input
-              v-model="payForm.feeInput"
-              type="text"
-              inputmode="decimal"
-              placeholder="0"
-              :disabled="props.maintenanceMode || !payForm.accountId"
-            />
-          </label>
-          <label class="field">
-            <span>
-              账户实际金额（{{ selectedPayAccount ? selectedPayAccount.currencyCode : "同账单币种可留空" }}）
-            </span>
-            <input
-              v-model="payForm.accountAmountInput"
-              type="text"
-              inputmode="decimal"
-              placeholder="同币留空则等同入账金额"
-              :disabled="props.maintenanceMode || !payForm.accountId"
-            />
-          </label>
-          <label class="field">
-            <span>本位实际成本（CNY，选填）</span>
-            <input
-              v-model="payForm.baseCostInput"
-              type="text"
-              inputmode="decimal"
-              placeholder="礼品卡或外币实际折合人民币成本"
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-          <label class="field full-span">
-            <span>备注</span>
-            <input v-model="payForm.note" placeholder="选填" :disabled="props.maintenanceMode" />
-          </label>
-        </div>
-        <div class="actions-row">
-          <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
-            确认记账
-          </button>
-        </div>
-      </form>
-
-      <!-- 3. 金额调整 -->
-      <form
-        v-if="activeDetail.bill.status !== 'voided'"
-        class="form-section"
-        @submit.prevent="handleAdjust"
-      >
-        <h4 class="form-section-title">金额调整（优惠 / 减免 / 补缴 / 纠偏，保留原始金额）</h4>
-        <div class="form-grid">
-          <label class="field">
-            <span>调整类型</span>
-            <select v-model="adjForm.kind" :disabled="props.maintenanceMode">
-              <option value="discount">优惠（减少应付/应收）</option>
-              <option value="waiver">减免（减少应付/应收）</option>
-              <option value="surcharge">补缴（增加应付/应收）</option>
-              <option value="correction_dec">纠偏调减</option>
-              <option value="correction_inc">纠偏调增</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>调整金额（{{ activeDetail.bill.currencyCode }}，输入正数）</span>
-            <input
-              v-model="adjForm.amountInput"
-              type="text"
-              inputmode="decimal"
-              required
-              placeholder="例如 5 或 10.5"
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-          <label class="field">
-            <span>调整原因</span>
-            <input
-              v-model="adjForm.reason"
-              required
-              placeholder="例如 活动减免、分摊微调"
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-        </div>
-        <div class="actions-row">
-          <button class="button button-small button-ghost" type="submit" :disabled="saving || props.maintenanceMode">
-            提交调整
-          </button>
-        </div>
-      </form>
-
-      <!-- 4. 退款与冲销 -->
-      <form
-        v-if="activeDetail.bill.netSettledMinor > 0"
-        class="form-section"
-        @submit.prevent="handleRefundOrCorrect"
-      >
-        <h4 class="form-section-title">退款与错误付款冲销</h4>
-        <div class="form-grid">
-          <label class="field">
-            <span>操作类型</span>
-            <select v-model="refundForm.mode" :disabled="props.maintenanceMode">
-              <option value="refund">真实退款</option>
-              <option value="correction">错误付款冲销</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>退 / 冲金额（{{ activeDetail.bill.currencyCode }}）</span>
-            <input
-              v-model="refundForm.amountInput"
-              type="text"
-              inputmode="decimal"
-              required
-              placeholder="例如 15"
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-          <label v-if="refundForm.mode === 'refund'" class="field">
-            <span>联动减免金额（选填，{{ activeDetail.bill.currencyCode }}）</span>
-            <input
-              v-model="refundForm.waiveInput"
-              type="text"
-              inputmode="decimal"
-              placeholder="0"
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-          <label class="field">
-            <span>关联退 / 冲账户</span>
-            <select v-model="refundForm.accountId" :disabled="props.maintenanceMode">
-              <option value="">不关联账户流水</option>
-              <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
-                {{ formatAccountOption(a) }}
-              </option>
-            </select>
-          </label>
-          <label v-if="selectedRefundAccount" class="field">
-            <span>账户实际金额（{{ selectedRefundAccount.currencyCode }}）</span>
-            <input
-              v-model="refundForm.accountAmountInput"
-              type="text"
-              inputmode="decimal"
-              placeholder="同币留空则等同退/冲金额"
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-          <label class="field">
-            <span>原因</span>
-            <input
-              v-model="refundForm.reason"
-              required
-              placeholder="请填写退款或冲销原因"
-              :disabled="props.maintenanceMode"
-            />
-          </label>
-        </div>
-        <div class="actions-row">
-          <button class="button button-small button-warn" type="submit" :disabled="saving || props.maintenanceMode">
-            {{ refundForm.mode === "refund" ? "确认退款" : "确认冲销" }}
-          </button>
-        </div>
-      </form>
-
-      <!-- 5. 作废账单 -->
-      <form
-        v-if="activeDetail.bill.status !== 'voided' && activeDetail.bill.netSettledMinor === 0"
-        class="form-section"
-        @submit.prevent="handleVoid"
-      >
-        <h4 class="form-section-title">作废账单</h4>
-        <div class="inline-form">
-          <input
-            v-model="voidReason"
-            placeholder="请填写作废原因（有资金流水需先退款或冲销）"
-            required
-            :disabled="props.maintenanceMode"
-          />
-          <button class="button button-small button-danger" type="submit" :disabled="saving || props.maintenanceMode">
-            作废账单
-          </button>
-        </div>
-      </form>
-
-      <!-- 6. 调整历史记录 -->
-      <div v-if="activeDetail.adjustments.length > 0" class="form-section">
-        <h4 class="form-section-title">调整记录 ({{ activeDetail.adjustments.length }})</h4>
-        <div v-for="adj in activeDetail.adjustments" :key="adj.id" class="list-item">
-          <div class="small">
-            <strong>{{ formatAdjustmentKind(adj.kind) }}</strong>
-            · {{ formatMoney(adj.signedAmountMinor, activeDetail.bill.currencyCode) }}
-            · 原因：{{ adj.reason }}
-            <span class="muted"> · {{ adj.createdAt.slice(0, 10) }}</span>
           </div>
+          <button
+            class="floating-toast-close"
+            type="button"
+            aria-label="关闭账单弹窗"
+            @click="closeModal"
+          >
+            ✕
+          </button>
         </div>
-      </div>
 
-      <!-- 7. 收付款流水与补录核实 -->
-      <div v-if="activeDetail.settlements.length > 0" class="form-section">
-        <h4 class="form-section-title">收付款流水 ({{ activeDetail.settlements.length }})</h4>
-        <div v-for="s in activeDetail.settlements" :key="s.id" class="list-item" style="flex-wrap: wrap">
-          <div class="stack" style="gap: 0.15rem; flex: 1">
-            <div class="small">
-              <strong>{{ formatSettlementKind(s.kind) }}</strong>
-              · {{ formatMoney(s.signedBillMinor, s.billCurrencyCode) }}
-              <span class="badge badge-muted" style="margin-left: 0.35rem">
-                {{ formatVerificationStatus(s.verificationStatus) }}
-              </span>
+        <div class="modal-body">
+          <!-- 1. 账单概览 -->
+          <div class="form-section">
+            <h4 class="form-section-title">账单概览</h4>
+            <div class="muted small">
+              对象：{{ activeDetail.bill.subjectNameSnapshot }}
+              · 方向：{{ activeDetail.bill.direction === "receivable" ? "合租应收" : "订阅应付" }}
+              · 服务区间：{{ activeDetail.bill.serviceStartDate }} 至 {{ activeDetail.bill.serviceEndDate ?? "-" }}
+              · 出账日：{{ activeDetail.bill.issueDate }}
+              · 截止日：{{ activeDetail.bill.dueDate }}
             </div>
             <div class="muted small">
-              来源：{{ formatSettlementSource(s.source) }}
-              · 账户：{{ s.accountName ?? "未知 / 未关联账户" }}
-              <template v-if="s.signedAccountMinor !== null && s.accountCurrencyCode">
-                （{{ formatMoney(s.signedAccountMinor, s.accountCurrencyCode) }}）
+              原始金额：{{ formatMoney(activeDetail.bill.originalAmountMinor, activeDetail.bill.currencyCode) }}
+              <template v-if="activeDetail.bill.adjustmentMinor !== 0">
+                · 调整合计：{{ formatMoney(activeDetail.bill.adjustmentMinor, activeDetail.bill.currencyCode) }}
               </template>
-              <template v-if="s.feeMinor > 0">
-                · 手续费：{{ formatMoney(s.feeMinor, s.accountCurrencyCode ?? s.billCurrencyCode) }}
-              </template>
-              <template v-if="s.baseCostMinor !== null && s.baseCostCurrencyCode">
-                · 本位成本：{{ formatMoney(s.baseCostMinor, s.baseCostCurrencyCode) }}
-              </template>
-              <template v-if="s.note"> · 备注：{{ s.note }}</template>
+              · {{ activeDetail.bill.direction === "receivable" ? "应收金额" : "应付金额" }}：{{ formatMoney(activeDetail.bill.finalAmountMinor, activeDetail.bill.currencyCode) }}
+              · 已结清：{{ formatMoney(activeDetail.bill.netSettledMinor, activeDetail.bill.currencyCode) }}
+              · 剩余未结：{{ formatMoney(activeDetail.bill.remainingMinor, activeDetail.bill.currencyCode) }}
+            </div>
+            <div v-if="activeDetail.bill.voidReason" class="small">
+              作废原因：{{ activeDetail.bill.voidReason }}
             </div>
           </div>
 
-          <div
-            v-if="canReconcileSettlement(s)"
-            class="row-gap"
-            style="flex-wrap: wrap"
+          <!-- 2. 快捷记账 -->
+          <form
+            v-if="activeDetail.bill.status === 'pending' && activeDetail.bill.remainingMinor > 0"
+            class="form-section"
+            @submit.prevent="handleRecordPayment"
           >
-            <select
-              v-model="reconcileForms[s.id]!.accountId"
-              style="width: auto"
-              :disabled="saving || props.maintenanceMode"
-            >
-              <option value="">选择核实账户</option>
-              <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
-                {{ formatAccountOption(a) }}
-              </option>
-            </select>
-            <input
-              v-if="isReconcileCrossCurrency(s)"
-              v-model="reconcileForms[s.id]!.accountAmountInput"
-              type="text"
-              inputmode="decimal"
-              placeholder="账户实际金额"
-              style="width: 120px"
-              :disabled="saving || props.maintenanceMode"
-            />
+            <div class="row-between">
+              <h4 class="form-section-title">
+                {{ activeDetail.bill.direction === "receivable" ? "登记收款" : "登记付款" }}
+              </h4>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="showPayAdvanced = !showPayAdvanced"
+              >
+                {{ showPayAdvanced ? "收起高级选项" : "高级选项（来源 / 本位成本）" }}
+              </button>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>入账金额（{{ activeDetail.bill.currencyCode }}）</span>
+                <input
+                  v-model="payForm.amountInput"
+                  type="text"
+                  inputmode="decimal"
+                  required
+                  placeholder="例如 15 或 270.5"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>收 / 付款账户</span>
+                <select v-model="payForm.accountId" :disabled="props.maintenanceMode">
+                  <option value="">不指定账户（不计余额）</option>
+                  <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
+                    {{ formatAccountOption(a) }}
+                  </option>
+                </select>
+              </label>
+              <label v-if="isPayCrossCurrency && selectedPayAccount" class="field">
+                <span>账户实际金额（{{ selectedPayAccount.currencyCode }}）</span>
+                <input
+                  v-model="payForm.accountAmountInput"
+                  type="text"
+                  inputmode="decimal"
+                  required
+                  placeholder="跨币种必填"
+                  :disabled="props.maintenanceMode"
+                />
+              </label>
+              <label class="field">
+                <span>
+                  手续费（选填，默认 0{{ selectedPayAccount ? `，${selectedPayAccount.currencyCode}` : "" }}）
+                </span>
+                <input
+                  v-model="payForm.feeInput"
+                  type="text"
+                  inputmode="decimal"
+                  placeholder="0"
+                  :disabled="props.maintenanceMode || !payForm.accountId"
+                />
+              </label>
+              <label class="field">
+                <span>备注</span>
+                <input v-model="payForm.note" placeholder="选填" :disabled="props.maintenanceMode" />
+              </label>
+              <template v-if="showPayAdvanced">
+                <label class="field">
+                  <span>资金来源</span>
+                  <select v-model="payForm.source" :disabled="props.maintenanceMode">
+                    <option value="manual_verified">人工核实</option>
+                    <option value="self_reported">成员自报</option>
+                    <option value="inferred">自动扣款（推定）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>本位实际成本（CNY，选填）</span>
+                  <input
+                    v-model="payForm.baseCostInput"
+                    type="text"
+                    inputmode="decimal"
+                    placeholder="礼品卡或外币实际折合人民币成本"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+              </template>
+            </div>
+            <div class="actions-row">
+              <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
+                确认记账
+              </button>
+            </div>
+          </form>
+
+          <!-- 3. 低频操作折叠入口：调整 / 退款 / 作废 -->
+          <div v-if="activeDetail.bill.status !== 'voided'" class="row-between">
+            <span class="muted small">如需调整金额、退款冲销或作废账单，可按需展开：</span>
             <button
               class="button button-small button-ghost"
               type="button"
-              :disabled="saving || props.maintenanceMode || !reconcileForms[s.id]!.accountId"
-              @click="handleReconcile(s)"
+              @click="showModalActions = !showModalActions"
             >
-              核实关联账户
+              {{ showModalActions ? "收起调整 / 退款 / 作废" : "展开调整 / 退款 / 作废" }}
             </button>
+          </div>
+
+          <template v-if="showModalActions && activeDetail.bill.status !== 'voided'">
+            <form class="form-section" @submit.prevent="handleAdjust">
+              <h4 class="form-section-title">金额调整（优惠 / 减免 / 补缴 / 纠偏）</h4>
+              <div class="form-grid">
+                <label class="field">
+                  <span>调整类型</span>
+                  <select v-model="adjForm.kind" :disabled="props.maintenanceMode">
+                    <option value="discount">优惠（减少应付/应收）</option>
+                    <option value="waiver">减免（减少应付/应收）</option>
+                    <option value="surcharge">补缴（增加应付/应收）</option>
+                    <option value="correction_dec">纠偏调减</option>
+                    <option value="correction_inc">纠偏调增</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>调整金额（{{ activeDetail.bill.currencyCode }}，输入正数）</span>
+                  <input
+                    v-model="adjForm.amountInput"
+                    type="text"
+                    inputmode="decimal"
+                    required
+                    placeholder="例如 5 或 10.5"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>调整原因</span>
+                  <input
+                    v-model="adjForm.reason"
+                    required
+                    placeholder="例如 活动减免、分摊微调"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+              </div>
+              <div class="actions-row">
+                <button class="button button-small button-ghost" type="submit" :disabled="saving || props.maintenanceMode">
+                  提交调整
+                </button>
+              </div>
+            </form>
+
+            <form
+              v-if="activeDetail.bill.netSettledMinor > 0"
+              class="form-section"
+              @submit.prevent="handleRefundOrCorrect"
+            >
+              <h4 class="form-section-title">退款与错误付款冲销</h4>
+              <div class="form-grid">
+                <label class="field">
+                  <span>操作类型</span>
+                  <select v-model="refundForm.mode" :disabled="props.maintenanceMode">
+                    <option value="refund">真实退款</option>
+                    <option value="correction">错误付款冲销</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>退 / 冲金额（{{ activeDetail.bill.currencyCode }}）</span>
+                  <input
+                    v-model="refundForm.amountInput"
+                    type="text"
+                    inputmode="decimal"
+                    required
+                    placeholder="例如 15"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label v-if="refundForm.mode === 'refund'" class="field">
+                  <span>联动减免金额（选填，{{ activeDetail.bill.currencyCode }}）</span>
+                  <input
+                    v-model="refundForm.waiveInput"
+                    type="text"
+                    inputmode="decimal"
+                    placeholder="0"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>关联退 / 冲账户</span>
+                  <select v-model="refundForm.accountId" :disabled="props.maintenanceMode">
+                    <option value="">不关联账户流水</option>
+                    <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
+                      {{ formatAccountOption(a) }}
+                    </option>
+                  </select>
+                </label>
+                <label v-if="isRefundCrossCurrency && selectedRefundAccount" class="field">
+                  <span>账户实际金额（{{ selectedRefundAccount.currencyCode }}）</span>
+                  <input
+                    v-model="refundForm.accountAmountInput"
+                    type="text"
+                    inputmode="decimal"
+                    required
+                    placeholder="跨币种必填"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>原因</span>
+                  <input
+                    v-model="refundForm.reason"
+                    required
+                    placeholder="请填写退款或冲销原因"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+              </div>
+              <div class="actions-row">
+                <button class="button button-small button-warn" type="submit" :disabled="saving || props.maintenanceMode">
+                  {{ refundForm.mode === "refund" ? "确认退款" : "确认冲销" }}
+                </button>
+              </div>
+            </form>
+
+            <form
+              v-if="activeDetail.bill.netSettledMinor === 0"
+              class="form-section"
+              @submit.prevent="handleVoid"
+            >
+              <h4 class="form-section-title">作废账单</h4>
+              <div class="inline-form">
+                <input
+                  v-model="voidReason"
+                  placeholder="请填写作废原因（有资金流水需先退款或冲销）"
+                  required
+                  :disabled="props.maintenanceMode"
+                />
+                <button class="button button-small button-danger" type="submit" :disabled="saving || props.maintenanceMode">
+                  作废账单
+                </button>
+              </div>
+            </form>
+          </template>
+
+          <!-- 4. 调整历史记录 -->
+          <div v-if="activeDetail.adjustments.length > 0" class="form-section">
+            <h4 class="form-section-title">调整记录 ({{ activeDetail.adjustments.length }})</h4>
+            <div v-for="adj in activeDetail.adjustments" :key="adj.id" class="list-item">
+              <div class="small">
+                <strong>{{ formatAdjustmentKind(adj.kind) }}</strong>
+                · {{ formatMoney(adj.signedAmountMinor, activeDetail.bill.currencyCode) }}
+                · 原因：{{ adj.reason }}
+                <span class="muted"> · {{ adj.createdAt.slice(0, 10) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5. 收付款流水与补录核实 -->
+          <div v-if="activeDetail.settlements.length > 0" class="form-section">
+            <h4 class="form-section-title">收付款流水 ({{ activeDetail.settlements.length }})</h4>
+            <div v-for="s in activeDetail.settlements" :key="s.id" class="list-item" style="flex-wrap: wrap">
+              <div class="stack" style="gap: 0.15rem; flex: 1">
+                <div class="small">
+                  <strong>{{ formatSettlementKind(s.kind) }}</strong>
+                  · {{ formatMoney(s.signedBillMinor, s.billCurrencyCode) }}
+                  <span class="badge badge-muted" style="margin-left: 0.35rem">
+                    {{ formatVerificationStatus(s.verificationStatus) }}
+                  </span>
+                </div>
+                <div class="muted small">
+                  来源：{{ formatSettlementSource(s.source) }}
+                  · 账户：{{ s.accountName ?? "未知 / 未关联账户" }}
+                  <template v-if="s.signedAccountMinor !== null && s.accountCurrencyCode">
+                    （{{ formatMoney(s.signedAccountMinor, s.accountCurrencyCode) }}）
+                  </template>
+                  <template v-if="s.feeMinor > 0">
+                    · 手续费：{{ formatMoney(s.feeMinor, s.accountCurrencyCode ?? s.billCurrencyCode) }}
+                  </template>
+                  <template v-if="s.baseCostMinor !== null && s.baseCostCurrencyCode">
+                    · 本位成本：{{ formatMoney(s.baseCostMinor, s.baseCostCurrencyCode) }}
+                  </template>
+                  <template v-if="s.note"> · 备注：{{ s.note }}</template>
+                </div>
+              </div>
+
+              <div
+                v-if="canReconcileSettlement(s)"
+                class="row-gap"
+                style="flex-wrap: wrap"
+              >
+                <select
+                  v-model="reconcileForms[s.id]!.accountId"
+                  style="width: auto"
+                  :disabled="saving || props.maintenanceMode"
+                >
+                  <option value="">选择核实账户</option>
+                  <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
+                    {{ formatAccountOption(a) }}
+                  </option>
+                </select>
+                <input
+                  v-if="isReconcileCrossCurrency(s)"
+                  v-model="reconcileForms[s.id]!.accountAmountInput"
+                  type="text"
+                  inputmode="decimal"
+                  placeholder="账户实际金额"
+                  style="width: 120px"
+                  :disabled="saving || props.maintenanceMode"
+                />
+                <button
+                  class="button button-small button-ghost"
+                  type="button"
+                  :disabled="saving || props.maintenanceMode || !reconcileForms[s.id]!.accountId"
+                  @click="handleReconcile(s)"
+                >
+                  核实关联账户
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
-    </section>
+    </div>
   </div>
 </template>
