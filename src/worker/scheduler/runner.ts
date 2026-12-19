@@ -548,16 +548,12 @@ export async function runScheduledCycle(params: {
       errorSummary = `Outbox 存在 ${outboxDead} 条死信与 ${outboxUnknown} 条结果未知待核对。`;
     }
 
-    // Phase 3.5: Lowest-priority optional encrypted backup to Admin DM (D207, D230)
+    // Phase 3.5: Lowest-priority optional backup to Admin DM (D207, D230, D294)
     const tgCreds = await resolveTelegramCredentials(db, params.env);
     if (tgCreds.botToken) {
       resolvedBotTokenForSanitize = tgCreds.botToken;
     }
-    if (
-      params.runKind !== "manual_outbox" &&
-      params.env.BACKUP_ENCRYPTION_KEY?.trim() &&
-      tgCreds.botToken
-    ) {
+    if (params.runKind !== "manual_outbox" && tgCreds.botToken) {
       const bSched = await db
         .prepare(
           `SELECT auto_backup_enabled, frequency, last_sent_at

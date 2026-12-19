@@ -6,14 +6,13 @@ import type {
   BackupModuleStatusData,
   BackupRecordItem,
   CategoryItem,
-  CsvImportPreviewResult,
-  CsvImportPreviewRow,
   CurrencyItem,
   LocalIconKey,
   OpsStatusData,
   PlatformItem,
   ReferenceDataBundle,
   RegionItem,
+  RestoreJobItem,
   RestorePreviewResult,
   SessionStatusData,
   SystemPreferences,
@@ -47,13 +46,12 @@ import {
 } from "../api/client";
 import { formatMinorMoney } from "../api/s02";
 import {
-  commitSubscriptionsCsvApi,
   getSanitizedDiagnosticsSummaryApi,
   listAuditEventsApi,
-  previewSubscriptionsCsvApi,
   runShortTermCleanupApi,
 } from "../api/s05";
 import {
+  clearBackupLogsApi,
   commitRestoreApi,
   getBackupStatusApi,
   previewRestoreApi,
@@ -228,8 +226,9 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   "account.calibrate": "余额校准",
   "telegram.credentials.update": "更新机器人配置",
   "telegram.settings.update": "更新群推送设置",
-  "backup.export": "导出加密备份",
+  "backup.export": "导出全量备份",
   "backup.restore": "执行替换恢复",
+  "backup.logs.clear": "清理备份恢复日志",
 };
 
 function auditActionLabel(action: string): string {
@@ -263,14 +262,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function csvRowStatusLabel(status: CsvImportPreviewRow["status"]): string {
+function restoreJobStatusLabel(status: RestoreJobItem["status"]): string {
   switch (status) {
-    case "valid":
-      return "有效";
-    case "duplicate":
-      return "重复跳过";
-    case "error":
-      return "校验错误";
+    case "completed":
+      return "恢复完成";
+    case "applying":
+      return "恢复中";
+    case "previewed":
+      return "已校验预览";
+    case "rolled_back":
+      return "已回滚";
+    case "failed":
+      return "恢复失败";
   }
 }
 
@@ -699,40 +702,9 @@ async function handleToggleMaintenance(): Promise<void> {
   }, "系统维护模式已更新。");
 }
 
-// --- 导入导出与日志 ---
-const csvImportText = ref("");
-const csvFileName = ref("import.csv");
-const csvPreview = ref<CsvImportPreviewResult | null>(null);
+// --- 日志 ---
 const auditEvents = ref<AuditEventItem[]>([]);
 const auditActionFilter = ref("");
-
-async function handleCsvFileSelect(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
-  csvFileName.value = file.name;
-  csvImportText.value = await file.text();
-  csvPreview.value = null;
-}
-
-async function handlePreviewCsv(): Promise<void> {
-  await runAction(async () => {
-    csvPreview.value = await previewSubscriptionsCsvApi(csvImportText.value);
-  }, "已完成 CSV 逐行校验与重复检查。");
-}
-
-async function handleCommitCsv(): Promise<void> {
-  await runAction(async () => {
-    const res = await commitSubscriptionsCsvApi({
-      csvText: csvImportText.value,
-      fileName: csvFileName.value,
-      idempotencyKey: `csv_${crypto.randomUUID()}`,
-    });
-    csvPreview.value = null;
-    csvImportText.value = "";
-    return `导入完成：新增 ${res.createdCount} 条，重复跳过 ${res.skippedCount} 条，错误 ${res.errorCount} 条。`;
-  }, "订阅 CSV 已导入。");
-}
 
 async function handleDownloadDiagnostics(): Promise<void> {
   await runAction(async () => {
@@ -779,10 +751,67 @@ async function loadAuditEvents(silent = false): Promise<void> {
 // --- 备份与恢复 ---
 const backupStatus = ref<BackupModuleStatusData | null>(null);
 const backupPassphrase = ref("");
+const restorePassphrase = ref("");
 const restoreFileBase64 = ref("");
+const restoreFileInputRef = ref<HTMLInputElement | null>(null);
 const restorePreview = ref<RestorePreviewResult | null>(null);
 const restoreConfirmChecked = ref(false);
 const restoreConfirmPassword = ref("");
+
+interface MergedBackupLogEntry {
+  key: string;
+  kind: "backup" | "restore";
+  timestamp: string;
+  ok: boolean;
+  statusLabel: string;
+  typeLabel: string;
+  detailLine: string;
+  errorMessage: string;
+}
+
+const mergedBackupRestoreLogs = computed<MergedBackupLogEntry[]>(() => {
+  const st = backupStatus.value;
+  if (!st) return [];
+  const entries: MergedBackupLogEntry[] = [];
+
+  for (const b of st.backups) {
+    const countSummary = restoreCountEntries(b.recordCounts)
+      .slice(0, 4)
+      .map((c) => `${c.label} ${c.count}`)
+      .join(" · ");
+    const shaShort = b.manifestSha256 ? ` · 校验 ${b.manifestSha256.slice(0, 8)}` : "";
+    entries.push({
+      key: `b_${b.id}`,
+      kind: "backup",
+      timestamp: b.createdAt || b.snapshotAt,
+      ok: b.status === "succeeded",
+      statusLabel: b.status === "succeeded" ? "成功" : "失败",
+      typeLabel: `备份 · ${backupKindLabel(b.backupKind)}`,
+      detailLine: `大小 ${formatBytes(b.byteSize)} · 投递：${backupDeliveryLabel(b.deliveryStatus)}${countSummary ? ` · ${countSummary}` : ""}${shaShort}`,
+      errorMessage: b.errorMessage,
+    });
+  }
+
+  for (const r of st.restores) {
+    const epochText =
+      r.newEpoch !== null
+        ? `代次 #${r.previousEpoch} → #${r.newEpoch}`
+        : `原代次 #${r.previousEpoch}`;
+    const cpText = r.preRestoreCheckpointId ? ` · 检查点 ${r.preRestoreCheckpointId}` : "";
+    entries.push({
+      key: `r_${r.id}`,
+      kind: "restore",
+      timestamp: r.createdAt,
+      ok: r.status === "completed",
+      statusLabel: restoreJobStatusLabel(r.status),
+      typeLabel: "恢复 · 替换式恢复",
+      detailLine: `来源快照 ${formatLocalDateTime(r.sourceSnapshotAt)} (v${r.sourceSchemaVersion}) · ${epochText}${cpText}`,
+      errorMessage: r.errorMessage,
+    });
+  }
+
+  return entries.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+});
 
 async function loadBackupStatus(silent = false): Promise<void> {
   if (silent) {
@@ -799,6 +828,8 @@ async function loadBackupStatus(silent = false): Promise<void> {
 }
 
 async function handleExportEncryptedBackup(): Promise<void> {
+  const pass = backupPassphrase.value.trim();
+  const isEncrypted = pass.length > 0;
   await runAction(async () => {
     const csrf = getCsrfToken();
     const resp = await fetch("/api/v1/backups/export", {
@@ -808,23 +839,37 @@ async function handleExportEncryptedBackup(): Promise<void> {
         "Content-Type": "application/json",
         ...(csrf ? { "X-CSRF-Token": csrf } : {}),
       },
-      body: JSON.stringify(
-        backupPassphrase.value.trim() ? { keyPassphrase: backupPassphrase.value.trim() } : {},
-      ),
+      body: JSON.stringify({ keyPassphrase: pass }),
     });
     if (!resp.ok) {
-      const errJson = (await resp.json()) as { error?: { message?: string } };
-      throw new Error(errJson.error?.message ?? `备份导出失败 (${resp.status})`);
+      let msg = `备份导出失败 (${resp.status})`;
+      const ct = resp.headers.get("content-type") ?? "";
+      if (ct.toLowerCase().includes("application/json")) {
+        try {
+          const errJson = (await resp.json()) as { error?: { message?: string } };
+          if (errJson.error?.message) msg = errJson.error.message;
+        } catch {
+          // ignore json parse failure
+        }
+      }
+      throw new Error(msg);
     }
+    const disposition = resp.headers.get("content-disposition") ?? "";
+    const filenameMatch = /filename="([^"]+)"/.exec(disposition);
+    const downloadName =
+      filenameMatch?.[1] ?? (isEncrypted ? "nexsub-backup.nxbk" : "nexsub-backup.zip");
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "nexsub-backup.nxbk";
+    a.download = downloadName;
     a.click();
     URL.revokeObjectURL(url);
     backupStatus.value = await getBackupStatusApi();
-  }, "全量加密备份包 (.nxbk) 已生成并下载。");
+    return isEncrypted
+      ? "全量加密备份包 (.nxbk) 已生成并下载。"
+      : "全量备份包 (.zip) 已生成并下载。";
+  }, "全量备份包已生成并下载。");
 }
 
 async function handleToggleAutoBackup(): Promise<void> {
@@ -836,8 +881,8 @@ async function handleToggleAutoBackup(): Promise<void> {
       frequency: backupStatus.value?.schedule.frequency ?? "weekly",
     });
     backupStatus.value = await getBackupStatusApi();
-    return nextEnabled ? "已开启自动私聊加密备份。" : "已关闭自动私聊加密备份。";
-  }, "自动加密备份设置已更新。");
+    return nextEnabled ? "已开启自动私聊备份。" : "已关闭自动私聊备份。";
+  }, "自动备份设置已更新。");
 }
 
 async function handleChangeBackupFrequency(freq: "weekly" | "daily"): Promise<void> {
@@ -852,10 +897,29 @@ async function handleChangeBackupFrequency(freq: "weekly" | "daily"): Promise<vo
 }
 
 async function handleSendBackupDm(): Promise<void> {
+  const pass = backupPassphrase.value.trim();
   await runAction(async () => {
-    await sendBackupToTelegramApi(backupPassphrase.value.trim() || undefined);
+    await sendBackupToTelegramApi(pass);
     backupStatus.value = await getBackupStatusApi();
-  }, "已发送全量加密备份至管理员 Telegram 私聊。");
+    return pass
+      ? "已发送全量加密备份 (.nxbk) 至管理员 Telegram 私聊。"
+      : "已发送全量备份 (.zip) 至管理员 Telegram 私聊。";
+  }, "已发送全量备份至管理员 Telegram 私聊。");
+}
+
+async function handleClearBackupLogs(): Promise<void> {
+  if (
+    !window.confirm(
+      "确定要清理历史备份与恢复过程日志吗？不会影响任何业务数据或已下载的备份文件。",
+    )
+  ) {
+    return;
+  }
+  await runAction(async () => {
+    const res = await clearBackupLogsApi();
+    backupStatus.value = await getBackupStatusApi();
+    return `已清理备份日志 ${res.deletedBackups} 条、恢复日志 ${res.deletedRestores} 条。`;
+  }, "备份与恢复过程日志已清理。");
 }
 
 function handleRestoreFileSelect(event: Event): void {
@@ -876,7 +940,7 @@ async function handlePreviewRestore(): Promise<void> {
   await runAction(async () => {
     restorePreview.value = await previewRestoreApi({
       backupBase64: restoreFileBase64.value,
-      keyPassphrase: backupPassphrase.value.trim() || undefined,
+      keyPassphrase: restorePassphrase.value.trim() || undefined,
     });
   }, "备份包校验通过，请核对统计数据后决定是否执行替换恢复。");
 }
@@ -885,14 +949,18 @@ async function handleCommitRestore(): Promise<void> {
   await runAction(async () => {
     const res = await commitRestoreApi({
       backupBase64: restoreFileBase64.value,
-      keyPassphrase: backupPassphrase.value.trim() || undefined,
+      keyPassphrase: restorePassphrase.value.trim() || undefined,
       currentPassword: restoreConfirmPassword.value,
       confirmed: restoreConfirmChecked.value,
     });
     restoreConfirmPassword.value = "";
+    restorePassphrase.value = "";
     restoreConfirmChecked.value = false;
     restorePreview.value = null;
     restoreFileBase64.value = "";
+    if (restoreFileInputRef.value) {
+      restoreFileInputRef.value.value = "";
+    }
     emit("maintenanceChanged", res.maintenanceMode);
     backupStatus.value = await getBackupStatusApi();
     opsStatus.value = await getOpsStatus();
@@ -977,7 +1045,7 @@ onBeforeUnmount(() => {
         :class="{ 'tab-active': activeTab === 'data' }"
         @click="activeTab = 'data'"
       >
-        导入导出与备份
+        备份与恢复
       </button>
       <button
         type="button"
@@ -1468,14 +1536,14 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- Tab 4: 导入导出与备份 -->
+    <!-- Tab 4: 备份与恢复 -->
     <section v-if="activeTab === 'data'" class="stack">
-      <!-- 全量加密备份与替换式恢复 -->
+      <!-- 全量备份与替换式恢复 -->
       <div class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">全量加密备份与替换式恢复</h2>
-            <p class="subtitle">备份包 (.nxbk) 独立加密，不含登录密码、会话及机器人凭据。</p>
+            <h2 class="card-title">全量备份与替换式恢复</h2>
+            <p class="subtitle">默认导出免密标准 .zip（可设任意密码加密为 .nxbk）；不含登录密码、会话及机器人凭据。</p>
           </div>
           <div class="actions-row">
             <button class="button button-small button-ghost" type="button" @click="loadBackupStatus(false)">
@@ -1495,22 +1563,22 @@ onBeforeUnmount(() => {
               :disabled="saving"
               @click="handleExportEncryptedBackup"
             >
-              导出加密备份 (.nxbk)
+              {{ backupPassphrase.trim() ? "导出加密备份 (.nxbk)" : "导出备份 (.zip)" }}
             </button>
           </div>
         </div>
 
         <div class="form-grid">
           <label class="field">
-            <span>备份加密口令（选填，至少 16 位；留空使用系统默认密钥）</span>
+            <span>备份密码（选填，留空则不加密）</span>
             <input
               v-model="backupPassphrase"
               type="password"
-              placeholder="建议与登录密码分开并离线妥善保管"
+              placeholder="留空导出 .zip；填写任意密码则加密导出 .nxbk"
             />
           </label>
           <div v-if="backupStatus" class="field">
-            <span>自动私聊加密备份（默认关闭）</span>
+            <span>自动私聊备份（默认关闭）</span>
             <div class="actions-row">
               <button
                 class="button button-small button-ghost"
@@ -1540,44 +1608,34 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 最近备份记录（列表风格） -->
-        <div v-if="backupStatus && backupStatus.backups.length > 0" class="stack">
-          <h3 class="form-section-title">最近备份记录</h3>
-          <div class="stack">
-            <div v-for="b in backupStatus.backups.slice(0, 8)" :key="b.id" class="list-item">
-              <div class="stack" style="gap: 0.15rem; flex: 1; min-width: 0">
-                <div class="row-gap" style="flex-wrap: wrap">
-                  <strong class="tabular-nums">{{ formatLocalDateTime(b.snapshotAt) }}</strong>
-                  <span class="badge badge-muted">{{ backupKindLabel(b.backupKind) }}</span>
-                  <span :class="b.status === 'succeeded' ? 'badge badge-ok' : 'badge badge-err'">
-                    {{ b.status === "succeeded" ? "成功" : "失败" }}
-                  </span>
-                </div>
-                <div class="muted small tabular-nums">
-                  大小：{{ formatBytes(b.byteSize) }} · 投递：{{ backupDeliveryLabel(b.deliveryStatus) }}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
         <div class="divider" />
 
         <!-- 替换式恢复 -->
         <div class="form-section">
-          <h3 class="form-section-title">从加密备份包恢复（替换式）</h3>
+          <h3 class="form-section-title">从备份包恢复（替换式）</h3>
           <p class="muted small" style="margin: 0">
-            恢复前会先校验格式与数据完整性；执行后将自动进入维护模式并使旧群账单按钮失效。
+            自动识别免密 .zip 与加密 .nxbk；执行后将自动进入维护模式并使旧群账单按钮失效。
           </p>
-          <div class="inline-form">
+          <div class="form-grid">
             <label class="field">
-              <span>选择备份文件 (.nxbk)</span>
+              <span>选择备份文件 (.zip / .nxbk)</span>
               <input
+                ref="restoreFileInputRef"
                 type="file"
-                accept=".nxbk,application/octet-stream"
+                accept=".zip,.nxbk,application/zip,application/octet-stream"
                 @change="handleRestoreFileSelect"
               />
             </label>
+            <label class="field">
+              <span>解密密码（仅加密包 .nxbk 需要，免密包留空）</span>
+              <input
+                v-model="restorePassphrase"
+                type="password"
+                placeholder="免密 .zip 无需填写"
+              />
+            </label>
+          </div>
+          <div class="actions-row">
             <button
               class="button button-small button-ghost"
               type="button"
@@ -1590,7 +1648,12 @@ onBeforeUnmount(() => {
 
           <div v-if="restorePreview" class="info-box stack">
             <div class="row-between">
-              <strong>恢复包预览</strong>
+              <div class="row-gap" style="flex-wrap: wrap">
+                <strong>恢复包预览</strong>
+                <span :class="restorePreview.encrypted ? 'badge badge-warn' : 'badge badge-muted'">
+                  {{ restorePreview.encrypted ? "加密包 (.nxbk)" : "免密包 (.zip)" }}
+                </span>
+              </div>
               <span class="muted small">
                 快照时间：{{ formatLocalDateTime(restorePreview.snapshotAt) }} ·
                 数据库 v{{ restorePreview.schemaVersion }}
@@ -1637,76 +1700,50 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- CSV 导出与基础订阅导入 -->
+      <!-- 备份与恢复过程日志（按时间倒序合并展示，支持清理） -->
       <div class="card stack">
         <div class="card-header">
           <div>
-            <h2 class="card-title">表格导出与基础订阅导入</h2>
-            <p class="subtitle">支持 Excel 直接打开；普通表格导出不等同于全量加密备份。</p>
+            <h2 class="card-title">备份与恢复过程日志（{{ mergedBackupRestoreLogs.length }}）</h2>
+            <p class="subtitle">按时间倒序合并记录每次备份导出、私聊投递与替换式恢复的执行结果。</p>
           </div>
-          <a class="button button-small button-ghost" href="/api/v1/imports/subscriptions/template">
-            下载订阅 CSV 模板
-          </a>
-        </div>
-
-        <div class="form-section">
-          <h3 class="form-section-title">按数据集导出 CSV</h3>
-          <div class="actions-row">
-            <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=subscriptions">导出订阅</a>
-            <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=memberships">导出合租关系</a>
-            <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=bills">导出账单</a>
-            <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=settlements">导出收付款</a>
-            <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=ledger">导出账户流水</a>
-            <a class="button button-small button-ghost" href="/api/v1/exports/csv?dataset=finance_summary">导出财务汇总</a>
-          </div>
-        </div>
-
-        <div class="form-section">
-          <h3 class="form-section-title">批量导入基础订阅（仅建订阅计划，不生成历史账单）</h3>
-          <label class="field">
-            <span>选择 CSV 文件</span>
-            <input type="file" accept=".csv,text/csv" @change="handleCsvFileSelect" />
-          </label>
-          <label class="field">
-            <span>或直接粘贴 CSV 内容</span>
-            <textarea
-              v-model="csvImportText"
-              rows="4"
-              placeholder="粘贴或上传 CSV 内容后点击下方校验预览..."
-            />
-          </label>
           <div class="actions-row">
             <button
               class="button button-small button-ghost"
               type="button"
-              :disabled="saving || !csvImportText.trim()"
-              @click="handlePreviewCsv"
+              :disabled="saving"
+              @click="loadBackupStatus(false)"
             >
-              校验并预览
+              刷新
             </button>
             <button
-              v-if="csvPreview && csvPreview.validCount > 0"
-              class="button button-small"
+              class="button button-small button-danger"
               type="button"
-              :disabled="saving || props.maintenanceMode"
-              @click="handleCommitCsv"
+              :disabled="saving || props.maintenanceMode || mergedBackupRestoreLogs.length === 0"
+              @click="handleClearBackupLogs"
             >
-              确认导入（{{ csvPreview.validCount }} 条有效）
+              清理日志
             </button>
           </div>
-          <div v-if="csvPreview" class="info-box stack">
-            <div>
-              总计 <strong>{{ csvPreview.totalRows }}</strong> 行：
-              有效 <strong class="tabular-nums">{{ csvPreview.validCount }}</strong> ·
-              重复跳过 <strong class="tabular-nums">{{ csvPreview.duplicateCount }}</strong> ·
-              校验错误 <strong class="tabular-nums">{{ csvPreview.errorCount }}</strong>
-            </div>
-            <div
-              v-for="r in csvPreview.rows.filter((x) => x.status !== 'valid').slice(0, 10)"
-              :key="r.rowNumber"
-              class="muted small"
-            >
-              第 {{ r.rowNumber }} 行（{{ csvRowStatusLabel(r.status) }}）：{{ r.message }}
+        </div>
+
+        <p v-if="mergedBackupRestoreLogs.length === 0" class="notice">
+          暂无备份或恢复过程日志。
+        </p>
+        <div v-else class="stack">
+          <div v-for="entry in mergedBackupRestoreLogs" :key="entry.key" class="list-item">
+            <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
+              <div class="row-gap" style="flex-wrap: wrap">
+                <strong class="tabular-nums">{{ formatLocalDateTime(entry.timestamp) }}</strong>
+                <span class="badge badge-muted">{{ entry.typeLabel }}</span>
+                <span :class="entry.ok ? 'badge badge-ok' : 'badge badge-err'">
+                  {{ entry.statusLabel }}
+                </span>
+              </div>
+              <div class="muted small tabular-nums">{{ entry.detailLine }}</div>
+              <div v-if="entry.errorMessage" class="small" style="color: var(--err-text)">
+                原因：{{ entry.errorMessage }}
+              </div>
             </div>
           </div>
         </div>

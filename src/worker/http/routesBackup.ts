@@ -1,4 +1,5 @@
 import {
+  clearBackupAndRestoreLogs,
   commitEncryptedRestore,
   createEncryptedBackupSnapshot,
   previewEncryptedRestore,
@@ -70,13 +71,24 @@ export function registerBackupAndRestoreRoutes(app: NexSubHonoApp): void {
     return new Response(bodyCopy, {
       status: 200,
       headers: {
-        "Content-Type": "application/octet-stream",
+        "Content-Type": res.encrypted ? "application/octet-stream" : "application/zip",
         "Content-Disposition": `attachment; filename="${res.filename}"`,
         "X-Backup-Id": res.backupId,
+        "X-Backup-Encrypted": res.encrypted ? "1" : "0",
         "X-Backup-Manifest-Sha256": res.manifestSha256,
         "Cache-Control": "no-store",
       },
     });
+  });
+
+  app.delete("/api/v1/backups/logs", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const result = await clearBackupAndRestoreLogs({
+      db,
+      requestId: c.get("requestId"),
+    });
+    return c.json(successEnvelope(result, c.get("requestId")), 200);
   });
 
   app.patch("/api/v1/backups/schedule", async (c) => {

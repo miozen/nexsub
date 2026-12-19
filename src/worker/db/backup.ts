@@ -2,6 +2,7 @@ import {
   BACKUP_FORMAT_ID,
   BACKUP_FORMAT_VERSION,
   decryptBackupArchive,
+  detectBackupContainerFormat,
   encryptBackupArchive,
   packStoreZip,
   sha256BytesHex,
@@ -122,7 +123,7 @@ export async function readBackupModuleStatus(
   ]);
 
   const keyConfigured = Boolean(
-    env.BACKUP_ENCRYPTION_KEY && env.BACKUP_ENCRYPTION_KEY.trim().length >= 16,
+    env.BACKUP_ENCRYPTION_KEY && env.BACKUP_ENCRYPTION_KEY.trim().length > 0,
   );
 
   const schedule: BackupScheduleConfig = schedRow
@@ -202,14 +203,6 @@ export async function updateBackupScheduleConfig(params: {
   | { ok: false; code: "UNPROCESSABLE_ENTITY"; message: string }
 > {
   if (params.autoBackupEnabled) {
-    const key = params.env.BACKUP_ENCRYPTION_KEY?.trim() ?? "";
-    if (key.length < 16) {
-      return {
-        ok: false,
-        code: "UNPROCESSABLE_ENTITY",
-        message: "启用自动加密备份前，必须在 Cloudflare Secrets 配置至少 16 位的 BACKUP_ENCRYPTION_KEY。",
-      };
-    }
     const tg = await readTelegramConfig(params.db, params.env);
     if (!tg.botTokenConfigured || !tg.adminBound || !tg.adminPrivateChatId) {
       return {
@@ -255,6 +248,7 @@ export async function createEncryptedBackupSnapshot(params: {
       ok: true;
       backupId: string;
       filename: string;
+      encrypted: boolean;
       encryptedBytes: Uint8Array;
       manifest: BackupManifest;
       manifestSha256: string;
@@ -265,14 +259,13 @@ export async function createEncryptedBackupSnapshot(params: {
       message: string;
     }
 > {
-  const key = params.keyPassphrase?.trim() || params.env.BACKUP_ENCRYPTION_KEY?.trim() || "";
-  if (key.length < 16) {
-    return {
-      ok: false,
-      code: "UNPROCESSABLE_ENTITY",
-      message: "未配置有效备份加密密钥（Secrets BACKUP_ENCRYPTION_KEY 或独立备份密码须至少 16 位）。",
-    };
-  }
+  // D294: Encryption is optional (any non-empty passphrase encrypts to .nxbk; empty string explicitly requests plain .zip;
+  // undefined falls back to env.BACKUP_ENCRYPTION_KEY when set, otherwise plain .zip).
+  const key =
+    params.keyPassphrase !== undefined
+      ? params.keyPassphrase.trim()
+      : (params.env.BACKUP_ENCRYPTION_KEY?.trim() ?? "");
+  const shouldEncrypt = key.length > 0;
 
   const installRes = await readInstallationState(params.db);
   if (installRes.status !== "connected" || !installRes.installation) {
@@ -333,8 +326,9 @@ export async function createEncryptedBackupSnapshot(params: {
       { name: "qr_assets.json", bytes: qrBytes },
     ]);
 
-    const encryptedBytes = await encryptBackupArchive(zipBytes, key);
-    const filename = `nexsub-backup-${snapshotAt.slice(0, 10)}-v${manifest.schemaVersion}.nxbk`;
+    const outputBytes = shouldEncrypt ? await encryptBackupArchive(zipBytes, key) : zipBytes;
+    const ext = shouldEncrypt ? "nxbk" : "zip";
+    const filename = `nexsub-backup-${snapshotAt.slice(0, 10)}-v${manifest.schemaVersion}.${ext}`;
     const deliveryStatus =
       params.backupKind === "manual_download"
         ? "downloaded"
@@ -359,7 +353,7 @@ export async function createEncryptedBackupSnapshot(params: {
           manifest.runtimeEpoch,
           snapshotAt,
           manifestSha256,
-          encryptedBytes.byteLength,
+          outputBytes.byteLength,
           JSON.stringify(counts),
           deliveryStatus,
           snapshotAt,
@@ -369,7 +363,7 @@ export async function createEncryptedBackupSnapshot(params: {
         action: "backup.export",
         entityType: "backup_record",
         entityId: backupId,
-        summary: `生成全量加密备份 (${params.backupKind}, ${encryptedBytes.byteLength} bytes)`,
+        summary: `生成全量${shouldEncrypt ? "加密" : "免密"}备份 (${params.backupKind}, ${outputBytes.byteLength} bytes)`,
         requestId: params.requestId,
         createdAt: snapshotAt,
       }),
@@ -379,7 +373,8 @@ export async function createEncryptedBackupSnapshot(params: {
       ok: true,
       backupId,
       filename,
-      encryptedBytes,
+      encrypted: shouldEncrypt,
+      encryptedBytes: outputBytes,
       manifest,
       manifestSha256,
     };
@@ -456,7 +451,7 @@ export async function sendEncryptedBackupToAdminDm(params: {
     chatId: tgCfg.adminPrivateChatId,
     bytes: exported.encryptedBytes,
     filename: exported.filename,
-    caption: `🔐 NexSub 加密全量备份 (${exported.manifest.snapshotAt.slice(0, 10)}, schema v${exported.manifest.schemaVersion})`,
+    caption: `${exported.encrypted ? "🔐 NexSub 加密全量备份" : "📦 NexSub 全量备份"} (${exported.manifest.snapshotAt.slice(0, 10)}, schema v${exported.manifest.schemaVersion})`,
   });
 
   const nowIso = new Date().toISOString();
@@ -504,6 +499,45 @@ export async function sendEncryptedBackupToAdminDm(params: {
   };
 }
 
+async function extractZipBytesForRestore(params: {
+  rawBytes: Uint8Array;
+  env: WorkerBindings;
+  keyPassphrase?: string;
+}): Promise<
+  | { ok: true; zipBytes: Uint8Array; encrypted: boolean }
+  | { ok: false; code: "BAD_INPUT" | "UNPROCESSABLE_ENTITY"; message: string }
+> {
+  const format = detectBackupContainerFormat(params.rawBytes);
+  if (format === "plain_zip") {
+    return { ok: true, zipBytes: params.rawBytes, encrypted: false };
+  }
+  if (format === "unknown") {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "不支持的备份文件格式，请选择 .zip 或 .nxbk 备份包。",
+    };
+  }
+  const key = params.keyPassphrase?.trim() || params.env.BACKUP_ENCRYPTION_KEY?.trim() || "";
+  if (!key) {
+    return {
+      ok: false,
+      code: "BAD_INPUT",
+      message: "该备份包已加密，请输入备份密码后再试。",
+    };
+  }
+  try {
+    const zipBytes = await decryptBackupArchive(params.rawBytes, key);
+    return { ok: true, zipBytes, encrypted: true };
+  } catch (err) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: err instanceof Error ? err.message : "备份包解密失败。",
+    };
+  }
+}
+
 export async function previewEncryptedRestore(params: {
   encryptedBytes: Uint8Array;
   env: WorkerBindings;
@@ -512,18 +546,17 @@ export async function previewEncryptedRestore(params: {
   | { ok: true; preview: RestorePreviewResult }
   | { ok: false; code: "BAD_INPUT" | "UNPROCESSABLE_ENTITY"; message: string }
 > {
-  const key = params.keyPassphrase?.trim() || params.env.BACKUP_ENCRYPTION_KEY?.trim() || "";
-  if (key.length < 16) {
-    return {
-      ok: false,
-      code: "BAD_INPUT",
-      message: "请提供至少 16 位的备份解密密钥。",
-    };
+  const extracted = await extractZipBytesForRestore({
+    rawBytes: params.encryptedBytes,
+    env: params.env,
+    keyPassphrase: params.keyPassphrase,
+  });
+  if (!extracted.ok) {
+    return extracted;
   }
 
   try {
-    const zipBytes = await decryptBackupArchive(params.encryptedBytes, key);
-    const files = unpackStoreZip(zipBytes);
+    const files = unpackStoreZip(extracted.zipBytes);
     const validated = await validateUnpackedBackup({
       files,
       maxSupportedSchemaVersion: CURRENT_SCHEMA_VERSION,
@@ -563,6 +596,7 @@ export async function previewEncryptedRestore(params: {
         formatVersion: validated.manifest.formatVersion,
         schemaVersion: validated.manifest.schemaVersion,
         sourceEpoch: validated.manifest.runtimeEpoch,
+        encrypted: extracted.encrypted,
         snapshotAt: validated.manifest.snapshotAt,
         manifestSha256,
         counts: validated.manifest.counts,
@@ -641,16 +675,19 @@ export async function commitEncryptedRestore(params: {
     return { ok: false, code: "UNAUTHORIZED", message: "当前管理员密码校验失败。" };
   }
 
-  const key = params.keyPassphrase?.trim() || params.env.BACKUP_ENCRYPTION_KEY?.trim() || "";
-  if (key.length < 16) {
-    return { ok: false, code: "BAD_INPUT", message: "备份解密密钥长度至少为 16 个字符。" };
+  const extracted = await extractZipBytesForRestore({
+    rawBytes: params.encryptedBytes,
+    env: params.env,
+    keyPassphrase: params.keyPassphrase,
+  });
+  if (!extracted.ok) {
+    return extracted;
   }
 
   let validated: Awaited<ReturnType<typeof validateUnpackedBackup>>;
   let manifestSha256: string;
   try {
-    const zipBytes = await decryptBackupArchive(params.encryptedBytes, key);
-    const files = unpackStoreZip(zipBytes);
+    const files = unpackStoreZip(extracted.zipBytes);
     validated = await validateUnpackedBackup({
       files,
       maxSupportedSchemaVersion: CURRENT_SCHEMA_VERSION,
@@ -673,19 +710,17 @@ export async function commitEncryptedRestore(params: {
   const restoreJobId = `rst_${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
 
-  // Optional pre-restore checkpoint on existing environments (D211)
+  // Pre-restore checkpoint on existing environments (D211, works in both plain and encrypted modes)
   let checkpointBackupId: string | null = null;
-  if (params.env.BACKUP_ENCRYPTION_KEY?.trim() || params.keyPassphrase?.trim()) {
-    const cp = await createEncryptedBackupSnapshot({
-      db: params.db,
-      env: params.env,
-      backupKind: "pre_restore_checkpoint",
-      keyPassphrase: key,
-      requestId: params.requestId,
-    });
-    if (cp.ok) {
-      checkpointBackupId = cp.backupId;
-    }
+  const cp = await createEncryptedBackupSnapshot({
+    db: params.db,
+    env: params.env,
+    backupKind: "pre_restore_checkpoint",
+    keyPassphrase: params.keyPassphrase?.trim() || params.env.BACKUP_ENCRYPTION_KEY?.trim() || "",
+    requestId: params.requestId,
+  });
+  if (cp.ok) {
+    checkpointBackupId = cp.backupId;
   }
 
   // Freeze installation writes & enter restoring state first
@@ -873,4 +908,37 @@ export async function commitEncryptedRestore(params: {
       restoredCounts: validated.manifest.counts,
     },
   };
+}
+
+export async function clearBackupAndRestoreLogs(params: {
+  db: D1Database;
+  requestId: string;
+}): Promise<{ deletedBackups: number; deletedRestores: number }> {
+  const [bCount, rCount] = await Promise.all([
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM backup_records`)
+      .first<{ cnt: number }>(),
+    params.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM restore_jobs WHERE status <> 'applying'`)
+      .first<{ cnt: number }>(),
+  ]);
+  const deletedBackups = bCount?.cnt ?? 0;
+  const deletedRestores = rCount?.cnt ?? 0;
+  const nowIso = new Date().toISOString();
+
+  await params.db.batch([
+    params.db.prepare(`DELETE FROM backup_records`),
+    params.db.prepare(`DELETE FROM restore_jobs WHERE status <> 'applying'`),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "backup.logs.clear",
+      entityType: "backup_record",
+      entityId: "all",
+      summary: `清理备份与恢复过程日志（备份 ${deletedBackups} 条、恢复 ${deletedRestores} 条）`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  ]);
+
+  return { deletedBackups, deletedRestores };
 }

@@ -3,7 +3,34 @@ import { computeBillBalances } from "../bills/accounting";
 export const BACKUP_FORMAT_ID = "nexsub-backup-v1";
 export const BACKUP_FORMAT_VERSION = 1;
 const CONTAINER_MAGIC = new Uint8Array([0x4e, 0x58, 0x42, 0x4b, 0x30, 0x31]); // "NXBK01"
+const ZIP_LOCAL_HEADER_MAGIC = new Uint8Array([0x50, 0x4b, 0x03, 0x04]); // "PK\x03\x04"
 const BACKUP_PBKDF2_ITERATIONS = 100_000;
+
+export type BackupContainerFormat = "encrypted" | "plain_zip" | "unknown";
+
+export function detectBackupContainerFormat(bytes: Uint8Array): BackupContainerFormat {
+  if (bytes.length >= CONTAINER_MAGIC.length) {
+    let isEncrypted = true;
+    for (let i = 0; i < CONTAINER_MAGIC.length; i += 1) {
+      if (bytes[i] !== CONTAINER_MAGIC[i]) {
+        isEncrypted = false;
+        break;
+      }
+    }
+    if (isEncrypted) return "encrypted";
+  }
+  if (bytes.length >= ZIP_LOCAL_HEADER_MAGIC.length) {
+    let isZip = true;
+    for (let i = 0; i < ZIP_LOCAL_HEADER_MAGIC.length; i += 1) {
+      if (bytes[i] !== ZIP_LOCAL_HEADER_MAGIC[i]) {
+        isZip = false;
+        break;
+      }
+    }
+    if (isZip) return "plain_zip";
+  }
+  return "unknown";
+}
 
 export const FORBIDDEN_BACKUP_TABLES = new Set([
   "owner_auth",
@@ -226,8 +253,8 @@ async function deriveBackupAesKey(
   passphrase: string,
   salt: Uint8Array,
 ): Promise<CryptoKey> {
-  if (passphrase.trim().length < 16) {
-    throw new Error("备份加密密钥长度至少需要 16 个字符。");
+  if (passphrase.trim().length === 0) {
+    throw new Error("备份加密密码不能为空。");
   }
   const keyMaterial = await crypto.subtle.importKey(
     "raw",

@@ -530,4 +530,107 @@ describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace
       expect(restore.result.newEpoch).toBe(2);
     }
   });
+
+  it("D294: supports passwordless .zip backup/restore, arbitrary short passphrase .nxbk, and clearing backup/restore logs", async () => {
+    const inst = await setupAuth();
+    const envWithoutBackupKey: TestEnv = {
+      ...inst.env,
+      BACKUP_ENCRYPTION_KEY: undefined,
+    };
+
+    // 1. Export plain .zip backup when no passphrase and no BACKUP_ENCRYPTION_KEY
+    const plainSnap = await createEncryptedBackupSnapshot({
+      db: envWithoutBackupKey.DB,
+      env: envWithoutBackupKey,
+      backupKind: "manual_download",
+      keyPassphrase: "",
+      requestId: "req_plain_snap",
+    });
+    expect(plainSnap.ok).toBe(true);
+    if (!plainSnap.ok) throw new Error(plainSnap.message);
+    expect(plainSnap.encrypted).toBe(false);
+    expect(plainSnap.filename.endsWith(".zip")).toBe(true);
+
+    // Preview plain .zip without password
+    const plainPreview = await previewEncryptedRestore({
+      encryptedBytes: plainSnap.encryptedBytes,
+      env: envWithoutBackupKey,
+    });
+    if (!plainPreview.ok) throw new Error(`plainPreview failed: ${plainPreview.message}`);
+    expect(plainPreview.preview.encrypted).toBe(false);
+
+    // Commit restore from plain .zip without password
+    const plainRestore = await commitEncryptedRestore({
+      db: envWithoutBackupKey.DB,
+      env: envWithoutBackupKey,
+      encryptedBytes: plainSnap.encryptedBytes,
+      currentPassword: OWNER_PASSWORD,
+      confirmed: true,
+      requestId: "req_plain_restore",
+    });
+    if (!plainRestore.ok) throw new Error(`plainRestore failed: ${plainRestore.message}`);
+
+    // Exit maintenance mode so log clear endpoint is allowed
+    await envWithoutBackupKey.DB.prepare(
+      `UPDATE installation SET maintenance_mode = 0 WHERE id = 1`,
+    ).run();
+
+    // 2. Export encrypted .nxbk with arbitrary short passphrase ("123")
+    const shortSnap = await createEncryptedBackupSnapshot({
+      db: envWithoutBackupKey.DB,
+      env: envWithoutBackupKey,
+      backupKind: "manual_download",
+      keyPassphrase: "123",
+      requestId: "req_short_snap",
+    });
+    if (!shortSnap.ok) throw new Error(`shortSnap failed: ${shortSnap.message}`);
+    expect(shortSnap.encrypted).toBe(true);
+    expect(shortSnap.filename.endsWith(".nxbk")).toBe(true);
+
+    // Preview encrypted .nxbk without passphrase -> BAD_INPUT asking for password
+    const missingPassPreview = await previewEncryptedRestore({
+      encryptedBytes: shortSnap.encryptedBytes,
+      env: envWithoutBackupKey,
+    });
+    expect(missingPassPreview.ok).toBe(false);
+    if (!missingPassPreview.ok) {
+      expect(missingPassPreview.code).toBe("BAD_INPUT");
+    }
+
+    // Preview encrypted .nxbk with "123" -> succeeds
+    const shortPreview = await previewEncryptedRestore({
+      encryptedBytes: shortSnap.encryptedBytes,
+      env: envWithoutBackupKey,
+      keyPassphrase: "123",
+    });
+    if (!shortPreview.ok) throw new Error(`shortPreview failed: ${shortPreview.message}`);
+    expect(shortPreview.preview.encrypted).toBe(true);
+
+    // 3. Clear backup & restore process logs via DELETE /api/v1/backups/logs
+    const beforeClear = await readBackupModuleStatus(envWithoutBackupKey.DB, envWithoutBackupKey);
+    expect(beforeClear.backups.length).toBeGreaterThan(0);
+    expect(beforeClear.restores.length).toBeGreaterThan(0);
+
+    const clearResp = await inst.app.fetch(
+      new Request("https://nexsub.local/api/v1/backups/logs", {
+        method: "DELETE",
+        headers: {
+          Cookie: inst.cookie,
+          "X-CSRF-Token": inst.csrf,
+        },
+      }),
+      envWithoutBackupKey,
+    );
+    expect(clearResp.status).toBe(200);
+    const clearBody = (await clearResp.json()) as ApiSuccess<{
+      deletedBackups: number;
+      deletedRestores: number;
+    }>;
+    expect(clearBody.data.deletedBackups).toBe(beforeClear.backups.length);
+    expect(clearBody.data.deletedRestores).toBe(beforeClear.restores.length);
+
+    const afterClear = await readBackupModuleStatus(envWithoutBackupKey.DB, envWithoutBackupKey);
+    expect(afterClear.backups).toHaveLength(0);
+    expect(afterClear.restores).toHaveLength(0);
+  });
 });

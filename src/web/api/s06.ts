@@ -21,13 +21,25 @@ export function updateBackupScheduleApi(input: {
 }
 
 export function sendBackupToTelegramApi(
-  keyPassphrase?: string,
+  keyPassphrase = "",
 ): Promise<{ backupId: string; messageId: string }> {
   return requestJson<{ backupId: string; messageId: string }>(
     "/api/v1/backups/send-telegram",
     {
       method: "POST",
-      body: keyPassphrase ? { keyPassphrase } : {},
+      body: { keyPassphrase },
+    },
+  );
+}
+
+export function clearBackupLogsApi(): Promise<{
+  deletedBackups: number;
+  deletedRestores: number;
+}> {
+  return requestJson<{ deletedBackups: number; deletedRestores: number }>(
+    "/api/v1/backups/logs",
+    {
+      method: "DELETE",
     },
   );
 }

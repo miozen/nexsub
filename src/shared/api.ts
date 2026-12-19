@@ -957,6 +957,7 @@ export interface RestorePreviewResult {
   formatVersion: number;
   schemaVersion: number;
   sourceEpoch: number;
+  encrypted: boolean;
   snapshotAt: string;
   manifestSha256: string;
   counts: Record<string, number>;

@@ -3,6 +3,7 @@ import {
   BACKUP_FORMAT_ID,
   BACKUP_FORMAT_VERSION,
   decryptBackupArchive,
+  detectBackupContainerFormat,
   encryptBackupArchive,
   packStoreZip,
   sha256BytesHex,
@@ -36,6 +37,9 @@ describe("S06 Backup Container, WebCrypto Encryption & Manifest Validation (AC-H
     ]);
 
     const encrypted = await encryptBackupArchive(zipBytes, SYNTHETIC_KEY);
+    expect(detectBackupContainerFormat(zipBytes)).toBe("plain_zip");
+    expect(detectBackupContainerFormat(encrypted)).toBe("encrypted");
+    expect(detectBackupContainerFormat(encoder.encode("UNKNOWN"))).toBe("unknown");
 
     // Valid roundtrip
     const decryptedZip = await decryptBackupArchive(encrypted, SYNTHETIC_KEY);
