@@ -11,6 +11,7 @@ import type {
   TelegramConfigStatus,
   TelegramDiagnosticsResult,
   TelegramDiscoveryItem,
+  TelegramMemberLookupResult,
   TelegramModuleStatusData,
   TelegramTargetItem,
 } from "../../shared/api";
@@ -135,6 +136,16 @@ export function sendTargetRegisterPromptApi(
 
 export function listTelegramDiscoveriesApi(): Promise<TelegramDiscoveryItem[]> {
   return requestJson<TelegramDiscoveryItem[]>("/api/v1/telegram/discoveries");
+}
+
+export function lookupTelegramMemberApi(input: {
+  tgUserId: string;
+  chatId?: string | null;
+}): Promise<TelegramMemberLookupResult> {
+  return requestJson<TelegramMemberLookupResult>("/api/v1/telegram/lookup-member", {
+    method: "POST",
+    body: input,
+  });
 }
 
 export function getCarNotificationConfigApi(

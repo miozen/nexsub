@@ -590,6 +590,25 @@ export interface TelegramDiscoveryItem {
   lastSeenAt: string;
 }
 
+export interface TelegramMemberLookupResult {
+  tgUserId: string;
+  botConfigured: boolean;
+  found: boolean;
+  inGroup: boolean;
+  status: string | null;
+  tgDisplayName: string;
+  tgUsername: string | null;
+  matchedChatId: string | null;
+  matchedChatTitle: string | null;
+  boundMember: { id: string; displayName: string } | null;
+  localDiscovery: {
+    tgDisplayName: string;
+    tgUsername: string | null;
+    lastSeenAt: string;
+  } | null;
+  message: string;
+}
+
 export interface CarNotificationConfigItem {
   carId: string;
   targetId: string | null;

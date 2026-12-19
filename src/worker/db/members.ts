@@ -354,13 +354,25 @@ export async function bindTgIdentityToMember(params: {
   }
 
   const nowIso = new Date().toISOString();
-  const tgUsername = params.tgUsername?.trim() || null;
+  const tgUsername = params.tgUsername?.trim().replace(/^@/, "") || null;
   const tgDisplayName = (params.tgDisplayName ?? "").trim().slice(0, 80);
   const guardId = crypto.randomUUID();
+  const syncDiscoveryStmt =
+    tgUsername || tgDisplayName
+      ? params.db
+          .prepare(
+            `UPDATE telegram_member_discoveries
+             SET tg_username = COALESCE(?, tg_username),
+                 tg_display_name = CASE WHEN ? <> '' THEN ? ELSE tg_display_name END,
+                 updated_at = ?
+             WHERE tg_user_id = ?`,
+          )
+          .bind(tgUsername, tgDisplayName, tgDisplayName, nowIso, tgUserId)
+      : null;
 
   try {
     if (existingByTg) {
-      await params.db.batch([
+      const statements = [
         params.db
           .prepare(
             `INSERT INTO _d1_guards (id, must_be_one)
@@ -394,9 +406,11 @@ export async function bindTgIdentityToMember(params: {
           requestId: params.requestId,
           createdAt: nowIso,
         }),
-      ]);
+      ];
+      if (syncDiscoveryStmt) statements.push(syncDiscoveryStmt);
+      await params.db.batch(statements);
     } else {
-      await params.db.batch([
+      const statements = [
         params.db
           .prepare(
             `INSERT INTO tg_identities (
@@ -421,7 +435,9 @@ export async function bindTgIdentityToMember(params: {
           requestId: params.requestId,
           createdAt: nowIso,
         }),
-      ]);
+      ];
+      if (syncDiscoveryStmt) statements.push(syncDiscoveryStmt);
+      await params.db.batch(statements);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : "";

@@ -1,5 +1,6 @@
 import type {
   Chat,
+  ChatMember,
   InlineKeyboardMarkup,
   Message,
   User,
@@ -177,6 +178,13 @@ export class TelegramApiClient {
 
   getChat(chatId: string): Promise<TelegramApiResponse<Chat>> {
     return this.invoke<Chat>("getChat", { chat_id: chatId });
+  }
+
+  getChatMember(chatId: string, userId: string): Promise<TelegramApiResponse<ChatMember>> {
+    return this.invoke<ChatMember>("getChatMember", {
+      chat_id: chatId,
+      user_id: Number(userId),
+    });
   }
 
   getWebhookInfo(): Promise<TelegramApiResponse<WebhookInfo>> {

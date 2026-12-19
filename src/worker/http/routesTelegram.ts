@@ -49,6 +49,7 @@ import {
   syncBillBatchToTelegram,
 } from "../telegram/batchSync";
 import { TelegramApiClient } from "../telegram/client";
+import { lookupTelegramMember } from "../telegram/lookup";
 import { handleTelegramWebhookRequest } from "../telegram/webhook";
 import { AppHttpError, jsonErrorResponse, successEnvelope } from "./errors";
 import {
@@ -391,6 +392,22 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       throw new AppHttpError(mapFailureCodeToStatus(res.code), res.code, res.message);
     }
     return c.json(successEnvelope({ deleted: true }, c.get("requestId")), 200);
+  });
+
+  app.post("/api/v1/telegram/lookup-member", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: true });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const body = await parseJsonObject(c);
+    const res = await lookupTelegramMember({
+      db,
+      env: c.env,
+      tgUserId: readRequiredString(body, "tgUserId", "tgUserId"),
+      chatId: readOptionalNullableString(body, "chatId") ?? null,
+    });
+    if (!res.ok) {
+      throw new AppHttpError(mapFailureCodeToStatus(res.code), res.code, res.message);
+    }
+    return c.json(successEnvelope(res.result, c.get("requestId")), 200);
   });
 
   app.get("/api/v1/cars/:id/notification-config", async (c) => {

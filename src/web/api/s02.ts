@@ -206,7 +206,7 @@ export function deleteMemberApi(
 
 export function bindTgToMemberApi(
   memberId: string,
-  payload: { tgUserId: string; tgDisplayName?: string },
+  payload: { tgUserId: string; tgDisplayName?: string; tgUsername?: string | null },
 ): Promise<{ bound: boolean }> {
   return requestJson<{ bound: boolean }>(
     `/api/v1/members/${encodeURIComponent(memberId)}/bind-tg`,

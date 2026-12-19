@@ -13,6 +13,7 @@ import {
   listTelegramDiscoveries,
   listTelegramTargets,
   readTelegramConfig,
+  recordTelegramMemberDiscovery,
   updateTelegramSettings,
   upsertCarNotificationConfig,
   upsertTelegramTarget,
@@ -21,6 +22,7 @@ import type { WorkerBindings } from "../../src/worker/env";
 import { createApp } from "../../src/worker/http/app";
 import { syncBillBatchToTelegram } from "../../src/worker/telegram/batchSync";
 import { TelegramApiClient, type TelegramTransport } from "../../src/worker/telegram/client";
+import { lookupTelegramMember } from "../../src/worker/telegram/lookup";
 import { handleTelegramWebhookRequest } from "../../src/worker/telegram/webhook";
 
 type D1Migration = Parameters<typeof applyD1Migrations>[1][number];
@@ -598,5 +600,156 @@ describe("S04 Telegram Webhook Auth, Bindings, Group Messages, Callbacks & In-Pl
     expect((unpinCalls[0]?.body as Record<string, unknown>).message_id).toBe(
       Number(binding.message_id),
     );
+  });
+
+  it("looks up Telegram member via getChatMember, detects duplicate binding, and syncs discovery profile", async () => {
+    await setupInitializedEnv();
+    const cfgEnv: TestEnv = {
+      ...testEnv,
+      TELEGRAM_BOT_TOKEN: BOT_TOKEN,
+      TELEGRAM_WEBHOOK_SECRET: WEBHOOK_SECRET,
+    };
+
+    // Invalid TG ID returns BAD_INPUT
+    const badRes = await lookupTelegramMember({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      tgUserId: "not-a-number",
+    });
+    expect(badRes.ok).toBe(false);
+
+    // Register two topics in the same group (should only call getChatMember once for that chat_id)
+    await upsertTelegramTarget({
+      db: cfgEnv.DB,
+      chatId: "-100999888777",
+      topicId: "1",
+      chatType: "supergroup",
+      title: "Family Car Group",
+      botCanSend: true,
+      botCanPin: true,
+    });
+    await upsertTelegramTarget({
+      db: cfgEnv.DB,
+      chatId: "-100999888777",
+      topicId: "2",
+      chatType: "supergroup",
+      title: "Family Car Group (Bills)",
+      botCanSend: true,
+      botCanPin: true,
+    });
+
+    // Seed an earlier discovery with stale name for dedup sync verification
+    await recordTelegramMemberDiscovery({
+      db: cfgEnv.DB,
+      tgUserId: "777001122",
+      tgUsername: null,
+      tgDisplayName: "Old Nick",
+      chatId: "-100999888777",
+      source: "discovery",
+    });
+
+    const getChatMemberCalls: Array<{ chat_id: unknown; user_id: unknown }> = [];
+    const transport: TelegramTransport = {
+      async callMethod(_token, method, body) {
+        if (method === "getChatMember" && !(body instanceof FormData)) {
+          getChatMemberCalls.push({ chat_id: body.chat_id, user_id: body.user_id });
+          if (body.chat_id === "-100999888777" && body.user_id === 777001122) {
+            return {
+              httpStatus: 200,
+              json: {
+                ok: true,
+                result: {
+                  status: "member",
+                  user: {
+                    id: 777001122,
+                    is_bot: false,
+                    first_name: "Alice",
+                    last_name: "Lin",
+                    username: "alice_lin",
+                  },
+                },
+              },
+            };
+          }
+          return {
+            httpStatus: 400,
+            json: { ok: false, error_code: 400, description: "Bad Request: user not found" },
+          };
+        }
+        return { httpStatus: 200, json: { ok: true, result: true } };
+      },
+    };
+
+    const lookup1 = await lookupTelegramMember({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      tgUserId: "777001122",
+      transport,
+    });
+    expect(lookup1.ok).toBe(true);
+    if (!lookup1.ok) throw new Error("Expected ok");
+    expect(lookup1.result.found).toBe(true);
+    expect(lookup1.result.inGroup).toBe(true);
+    expect(lookup1.result.tgDisplayName).toBe("Alice Lin");
+    expect(lookup1.result.tgUsername).toBe("alice_lin");
+    expect(lookup1.result.matchedChatTitle).toContain("Family Car Group");
+    expect(lookup1.result.boundMember).toBeNull();
+    // Deduplicated by chatId even though 2 topics exist
+    expect(getChatMemberCalls).toHaveLength(1);
+
+    // Manually create member and bind with verified profile -> deduplicates tg_identities & syncs discoveries
+    const created = await createMember({
+      db: cfgEnv.DB,
+      displayName: "Alice",
+      requestId: "req_lookup_create_m",
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const bindRes = await bindTgIdentityToMember({
+      db: cfgEnv.DB,
+      memberId: created.member.id,
+      tgUserId: "777001122",
+      tgDisplayName: lookup1.result.tgDisplayName,
+      tgUsername: lookup1.result.tgUsername,
+      requestId: "req_lookup_bind_m",
+    });
+    expect(bindRes.ok).toBe(true);
+
+    const discoveries = await listTelegramDiscoveries(cfgEnv.DB);
+    const synced = discoveries.find((d) => d.tgUserId === "777001122");
+    expect(synced?.tgDisplayName).toBe("Alice Lin");
+    expect(synced?.tgUsername).toBe("alice_lin");
+    expect(synced?.boundMemberId).toBe(created.member.id);
+
+    // Looking up again detects existing binding for duplicate prevention
+    const lookup2 = await lookupTelegramMember({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      tgUserId: "777001122",
+      transport,
+    });
+    expect(lookup2.ok).toBe(true);
+    if (!lookup2.ok) throw new Error("Expected ok");
+    expect(lookup2.result.boundMember).toEqual({
+      id: created.member.id,
+      displayName: "Alice",
+    });
+
+    // Without bot configured, lookup gracefully falls back to local discovery or friendly hint
+    const noBotEnv: TestEnv = {
+      ...testEnv,
+      TELEGRAM_BOT_TOKEN: undefined,
+      TELEGRAM_WEBHOOK_SECRET: undefined,
+    };
+    const lookupNoBot = await lookupTelegramMember({
+      db: noBotEnv.DB,
+      env: noBotEnv,
+      tgUserId: "999000111",
+    });
+    expect(lookupNoBot.ok).toBe(true);
+    if (!lookupNoBot.ok) throw new Error("Expected ok");
+    expect(lookupNoBot.result.botConfigured).toBe(false);
+    expect(lookupNoBot.result.found).toBe(false);
+    expect(lookupNoBot.result.message).toContain("未配置 Telegram Bot");
   });
 });

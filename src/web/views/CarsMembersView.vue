@@ -15,6 +15,7 @@ import type {
   ReferenceDataBundle,
   SubscriptionItem,
   TelegramDiscoveryItem,
+  TelegramMemberLookupResult,
 } from "../../shared/api";
 import {
   formatMinorToInputString,
@@ -48,7 +49,7 @@ import {
   updateSubscriptionApi,
 } from "../api/s02";
 import { listAccountsApi } from "../api/s03";
-import { listTelegramDiscoveriesApi } from "../api/s04";
+import { listTelegramDiscoveriesApi, lookupTelegramMemberApi } from "../api/s04";
 import FloatingNotice from "../components/FloatingNotice.vue";
 import LocalIcon from "../components/LocalIcon.vue";
 
@@ -191,6 +192,10 @@ const memberForm = reactive({
   tgUserId: "",
   note: "",
 });
+const createTgLookingUp = ref(false);
+const createTgLookup = ref<TelegramMemberLookupResult | null>(null);
+const createTgLookupError = ref<string | null>(null);
+
 const editingMemberId = ref<string | null>(null);
 const editMemberForm = reactive({
   version: 1,
@@ -199,6 +204,9 @@ const editMemberForm = reactive({
   originalTgUserId: "",
   note: "",
 });
+const editTgLookingUp = ref(false);
+const editTgLookup = ref<TelegramMemberLookupResult | null>(null);
+const editTgLookupError = ref<string | null>(null);
 
 // --- 2. 我上的车（上别人的车，复用 shared_participant，不含套餐名称）---
 const joinedForm = reactive({
@@ -889,7 +897,46 @@ function openCreateMemberModal(): void {
   memberForm.displayName = "";
   memberForm.tgUserId = "";
   memberForm.note = "";
+  createTgLookup.value = null;
+  createTgLookupError.value = null;
   showCreateMemberModal.value = true;
+}
+
+function clearCreateTgLookup(): void {
+  createTgLookup.value = null;
+  createTgLookupError.value = null;
+}
+
+function clearEditTgLookup(): void {
+  editTgLookup.value = null;
+  editTgLookupError.value = null;
+}
+
+async function handleLookupMemberTg(mode: "create" | "edit"): Promise<void> {
+  const tgUserId = (mode === "create" ? memberForm.tgUserId : editMemberForm.tgUserId).trim();
+  const loadingRef = mode === "create" ? createTgLookingUp : editTgLookingUp;
+  const resultRef = mode === "create" ? createTgLookup : editTgLookup;
+  const errRef = mode === "create" ? createTgLookupError : editTgLookupError;
+
+  resultRef.value = null;
+  errRef.value = null;
+  if (!tgUserId) {
+    errRef.value = "请先输入纯数字 Telegram ID。";
+    return;
+  }
+
+  loadingRef.value = true;
+  try {
+    const res = await lookupTelegramMemberApi({ tgUserId });
+    resultRef.value = res;
+    if (mode === "create" && !memberForm.displayName.trim() && res.tgDisplayName) {
+      memberForm.displayName = res.tgDisplayName;
+    }
+  } catch (err) {
+    errRef.value = err instanceof ApiClientError ? err.message : "核实 Telegram ID 失败。";
+  } finally {
+    loadingRef.value = false;
+  }
 }
 
 async function handleCreateMember(): Promise<void> {
@@ -903,12 +950,19 @@ async function handleCreateMember(): Promise<void> {
     });
     const tgId = memberForm.tgUserId.trim();
     if (tgId) {
-      await bindTgToMemberApi(created.id, { tgUserId: tgId });
+      const verified = createTgLookup.value?.tgUserId === tgId ? createTgLookup.value : null;
+      await bindTgToMemberApi(created.id, {
+        tgUserId: tgId,
+        ...(verified?.tgDisplayName ? { tgDisplayName: verified.tgDisplayName } : {}),
+        ...(verified?.tgUsername ? { tgUsername: verified.tgUsername } : {}),
+      });
     }
     showCreateMemberModal.value = false;
     memberForm.displayName = "";
     memberForm.tgUserId = "";
     memberForm.note = "";
+    createTgLookup.value = null;
+    createTgLookupError.value = null;
     notice.value = tgId ? "成员已创建并绑定 Telegram。" : "成员已创建。";
     await loadAll();
   } catch (err) {
@@ -927,6 +981,8 @@ function openEditMember(m: MemberItem): void {
   editMemberForm.tgUserId = m.tgIdentity?.tgUserId ?? "";
   editMemberForm.originalTgUserId = m.tgIdentity?.tgUserId ?? "";
   editMemberForm.note = m.note;
+  editTgLookup.value = null;
+  editTgLookupError.value = null;
 }
 
 async function handleSaveMemberEdit(): Promise<void> {
@@ -943,18 +999,32 @@ async function handleSaveMemberEdit(): Promise<void> {
     });
     const nextTg = editMemberForm.tgUserId.trim();
     const prevTg = editMemberForm.originalTgUserId.trim();
+    const verified = editTgLookup.value?.tgUserId === nextTg ? editTgLookup.value : null;
+    const hasVerifiedProfile = Boolean(verified && (verified.tgDisplayName || verified.tgUsername));
     if (nextTg !== prevTg) {
       if (nextTg) {
         if (prevTg) {
           await unbindTgFromMemberApi(id);
         }
-        await bindTgToMemberApi(id, { tgUserId: nextTg });
+        await bindTgToMemberApi(id, {
+          tgUserId: nextTg,
+          ...(verified?.tgDisplayName ? { tgDisplayName: verified.tgDisplayName } : {}),
+          ...(verified?.tgUsername ? { tgUsername: verified.tgUsername } : {}),
+        });
       } else if (prevTg) {
         await unbindTgFromMemberApi(id);
       }
+    } else if (nextTg && hasVerifiedProfile) {
+      await bindTgToMemberApi(id, {
+        tgUserId: nextTg,
+        ...(verified?.tgDisplayName ? { tgDisplayName: verified.tgDisplayName } : {}),
+        ...(verified?.tgUsername ? { tgUsername: verified.tgUsername } : {}),
+      });
     }
     notice.value = `已更新成员「${editMemberForm.displayName.trim()}」。`;
     editingMemberId.value = null;
+    editTgLookup.value = null;
+    editTgLookupError.value = null;
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "更新成员失败。";
@@ -2494,11 +2564,38 @@ onBeforeUnmount(() => {
             </label>
             <label class="field">
               <span>Telegram ID（选填，纯数字）</span>
-              <input
-                v-model="memberForm.tgUserId"
-                placeholder="例如：123456789"
-                :disabled="props.maintenanceMode"
-              />
+              <div style="display: flex; gap: 0.5rem; align-items: center;">
+                <input
+                  v-model="memberForm.tgUserId"
+                  style="flex: 1; min-width: 0;"
+                  placeholder="例如：123456789"
+                  :disabled="props.maintenanceMode"
+                  @input="clearCreateTgLookup"
+                />
+                <button
+                  class="button button-small button-ghost"
+                  type="button"
+                  :disabled="createTgLookingUp || !memberForm.tgUserId.trim()"
+                  @click="handleLookupMemberTg('create')"
+                >
+                  {{ createTgLookingUp ? "核实中..." : "核实" }}
+                </button>
+              </div>
+              <small v-if="createTgLookupError" style="color: var(--danger, #c62828);">
+                {{ createTgLookupError }}
+              </small>
+              <small
+                v-else-if="createTgLookup?.boundMember"
+                style="color: #b45309; font-weight: 500;"
+              >
+                该 TG ID 已绑定给成员「{{ createTgLookup.boundMember.displayName }}」，无需重复新建。
+              </small>
+              <small
+                v-else-if="createTgLookup"
+                :style="{ color: createTgLookup.found && createTgLookup.inGroup ? '#15803d' : 'var(--text-muted, #64748b)' }"
+              >
+                {{ createTgLookup.message }}
+              </small>
             </label>
             <label class="field full-span">
               <span>备注（选填）</span>
@@ -2557,11 +2654,38 @@ onBeforeUnmount(() => {
             </label>
             <label class="field">
               <span>Telegram ID（选填，留空即解绑）</span>
-              <input
-                v-model="editMemberForm.tgUserId"
-                placeholder="输入纯数字 Telegram ID"
-                :disabled="props.maintenanceMode"
-              />
+              <div style="display: flex; gap: 0.5rem; align-items: center;">
+                <input
+                  v-model="editMemberForm.tgUserId"
+                  style="flex: 1; min-width: 0;"
+                  placeholder="输入纯数字 Telegram ID"
+                  :disabled="props.maintenanceMode"
+                  @input="clearEditTgLookup"
+                />
+                <button
+                  class="button button-small button-ghost"
+                  type="button"
+                  :disabled="editTgLookingUp || !editMemberForm.tgUserId.trim()"
+                  @click="handleLookupMemberTg('edit')"
+                >
+                  {{ editTgLookingUp ? "核实中..." : "核实" }}
+                </button>
+              </div>
+              <small v-if="editTgLookupError" style="color: var(--danger, #c62828);">
+                {{ editTgLookupError }}
+              </small>
+              <small
+                v-else-if="editTgLookup?.boundMember && editTgLookup.boundMember.id !== editingMemberId"
+                style="color: #b45309; font-weight: 500;"
+              >
+                该 TG ID 已绑定给其他成员「{{ editTgLookup.boundMember.displayName }}」，请先解绑后再更换。
+              </small>
+              <small
+                v-else-if="editTgLookup"
+                :style="{ color: editTgLookup.found && editTgLookup.inGroup ? '#15803d' : 'var(--text-muted, #64748b)' }"
+              >
+                {{ editTgLookup.message }}
+              </small>
             </label>
             <label class="field full-span">
               <span>备注（选填）</span>
