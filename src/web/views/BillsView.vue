@@ -62,6 +62,7 @@ const refData = ref<ReferenceDataBundle | null>(null);
 
 const directionFilter = ref<"all" | "receivable" | "sub_payable" | "car_payable">("all");
 const statusFilter = ref<"all" | "unsettled" | "settled" | "voided">("all");
+const showVoided = ref(false);
 
 const showBatches = ref(false);
 const showPayAdvanced = ref(false);
@@ -148,11 +149,14 @@ const filteredBills = computed(() =>
     if (statusFilter.value === "voided") {
       return b.status === "voided";
     }
+    if (!showVoided.value && b.status === "voided") {
+      return false;
+    }
     return true;
   }),
 );
 
-watch([directionFilter, statusFilter], () => {
+watch([directionFilter, statusFilter, showVoided], () => {
   if (selectedBillIds.value.length === 0) return;
   const visibleIds = new Set(filteredBills.value.map((b) => b.id));
   const next = selectedBillIds.value.filter((id) => visibleIds.has(id));
@@ -734,10 +738,18 @@ onBeforeUnmount(() => {
           </select>
           <select v-model="statusFilter" style="width: auto">
             <option value="all">全部状态</option>
-            <option value="unsettled">未结清</option>
+            <option value="unsettled">待结算</option>
             <option value="settled">已结清</option>
             <option value="voided">已作废</option>
           </select>
+          <label
+            v-if="statusFilter === 'all'"
+            class="row-gap small muted"
+            style="cursor: pointer"
+          >
+            <input v-model="showVoided" type="checkbox" style="width: auto" />
+            <span>显示已作废</span>
+          </label>
         </div>
         <div class="row-gap" style="flex-wrap: wrap">
           <button
@@ -893,15 +905,16 @@ onBeforeUnmount(() => {
           class="list-item"
           :class="{ inactive: bill.status === 'voided' }"
         >
-          <div class="row-gap" style="flex: 1">
+          <div class="row-gap" style="flex: 1; min-width: 0">
             <input
               v-if="bill.status === 'pending' && bill.remainingMinor > 0"
               v-model="selectedBillIds"
               type="checkbox"
               :value="bill.id"
+              :disabled="props.maintenanceMode"
               style="width: auto"
             />
-            <div class="stack" style="gap: 0.2rem">
+            <div class="stack" style="gap: 0.2rem; min-width: 0; flex: 1">
               <div class="row-gap" style="flex-wrap: wrap">
                 <span class="badge" :class="bill.direction === 'receivable' ? 'badge-ok' : 'badge-degraded'">
                   {{ formatBillDirectionLabel(bill) }}
@@ -912,28 +925,51 @@ onBeforeUnmount(() => {
                   {{ formatBillStatus(bill.displayStatus) }}
                 </span>
                 <span v-if="bill.hasPendingClaim" class="badge badge-degraded">待审核</span>
-                <span v-if="bill.isOverdue" class="badge badge-degraded">已逾期</span>
+                <span v-if="bill.isOverdue" class="badge badge-err">已逾期</span>
                 <span v-if="bill.leaveConflict" class="badge badge-degraded">下车账期冲突</span>
               </div>
-              <div class="muted small">
-                原始金额：{{ formatMoney(bill.originalAmountMinor, bill.currencyCode) }}
-                <template v-if="bill.adjustmentMinor !== 0">
-                  · 调整：{{ formatMoney(bill.adjustmentMinor, bill.currencyCode) }}
+              <div class="muted small tabular-nums">
+                <template v-if="bill.status === 'voided'">
+                  原金额 {{ formatMoney(bill.originalAmountMinor, bill.currencyCode) }}
                 </template>
-                · {{ bill.direction === "receivable" ? "应收金额" : "应付金额" }}：{{ formatMoney(bill.finalAmountMinor, bill.currencyCode) }}
-                · 已结清：{{ formatMoney(bill.netSettledMinor, bill.currencyCode) }}
-                · 剩余未结：{{ formatMoney(bill.remainingMinor, bill.currencyCode) }}
-                · 截止日期：{{ bill.dueDate }}
+                <template v-else-if="bill.remainingMinor > 0">
+                  {{ bill.direction === "receivable" ? "待收" : "待付" }}
+                  <strong style="color: var(--text)">
+                    {{ formatMoney(bill.remainingMinor, bill.currencyCode) }}
+                  </strong>
+                  <template v-if="bill.netSettledMinor > 0">
+                    （已结 {{ formatMoney(bill.netSettledMinor, bill.currencyCode) }}）
+                  </template>
+                  <template v-if="bill.adjustmentMinor !== 0">
+                    （已调价 {{ formatMoney(bill.adjustmentMinor, bill.currencyCode) }}）
+                  </template>
+                </template>
+                <template v-else>
+                  {{ bill.direction === "receivable" ? "已收" : "已付" }}
+                  {{ formatMoney(bill.finalAmountMinor, bill.currencyCode) }}
+                </template>
+                · 截止 {{ bill.dueDate }}
               </div>
             </div>
           </div>
-          <button
-            class="button button-small button-ghost"
-            type="button"
-            @click="openDetail(bill.id)"
-          >
-            处理 / 详情
-          </button>
+          <div class="actions-row">
+            <button
+              v-if="bill.status === 'pending' && bill.remainingMinor > 0"
+              class="button button-small"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="openDetail(bill.id)"
+            >
+              {{ bill.direction === "receivable" ? "确认收款" : "确认付款" }}
+            </button>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              @click="openDetail(bill.id)"
+            >
+              详情
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -965,31 +1001,31 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="modal-body">
-          <!-- 1. 账单概览 -->
+          <!-- 1. 账单概览（精简核心信息） -->
           <div class="form-section">
-            <h4 class="form-section-title">账单概览</h4>
-            <div class="muted small">
-              对象：{{ activeDetail.bill.subjectNameSnapshot }}
-              · 类型：{{ formatBillDirectionLabel(activeDetail.bill) }}
-              · 服务区间：{{ activeDetail.bill.serviceStartDate }} 至 {{ activeDetail.bill.serviceEndDate ?? "-" }}
-              · 出账日：{{ activeDetail.bill.issueDate }}
-              · 截止日：{{ activeDetail.bill.dueDate }}
+            <div class="muted small tabular-nums">
+              {{ activeDetail.bill.subjectNameSnapshot }}
+              · {{ formatBillDirectionLabel(activeDetail.bill) }}
+              · 周期 {{ activeDetail.bill.serviceStartDate }} ～ {{ activeDetail.bill.serviceEndDate ?? "-" }}
+              · 截止 {{ activeDetail.bill.dueDate }}
             </div>
-            <div class="muted small">
-              原始金额：{{ formatMoney(activeDetail.bill.originalAmountMinor, activeDetail.bill.currencyCode) }}
+            <div class="small tabular-nums">
+              {{ activeDetail.bill.direction === "receivable" ? "应收" : "应付" }}
+              <strong>{{ formatMoney(activeDetail.bill.finalAmountMinor, activeDetail.bill.currencyCode) }}</strong>
               <template v-if="activeDetail.bill.adjustmentMinor !== 0">
-                · 调整合计：{{ formatMoney(activeDetail.bill.adjustmentMinor, activeDetail.bill.currencyCode) }}
+                <span class="muted">（原 {{ formatMoney(activeDetail.bill.originalAmountMinor, activeDetail.bill.currencyCode) }}）</span>
               </template>
-              · {{ activeDetail.bill.direction === "receivable" ? "应收金额" : "应付金额" }}：{{ formatMoney(activeDetail.bill.finalAmountMinor, activeDetail.bill.currencyCode) }}
-              · 已结清：{{ formatMoney(activeDetail.bill.netSettledMinor, activeDetail.bill.currencyCode) }}
-              · 剩余未结：{{ formatMoney(activeDetail.bill.remainingMinor, activeDetail.bill.currencyCode) }}
+              · 已结 {{ formatMoney(activeDetail.bill.netSettledMinor, activeDetail.bill.currencyCode) }}
+              <template v-if="activeDetail.bill.remainingMinor > 0">
+                · 剩余 <strong style="color: var(--err-text)">{{ formatMoney(activeDetail.bill.remainingMinor, activeDetail.bill.currencyCode) }}</strong>
+              </template>
             </div>
-            <div v-if="activeDetail.bill.voidReason" class="small">
+            <div v-if="activeDetail.bill.voidReason" class="small muted">
               作废原因：{{ activeDetail.bill.voidReason }}
             </div>
           </div>
 
-          <!-- 2. 快捷记账 -->
+          <!-- 2. 快捷收付款确认（默认仅留 2 个核心字段） -->
           <form
             v-if="activeDetail.bill.status === 'pending' && activeDetail.bill.remainingMinor > 0"
             class="form-section"
@@ -997,39 +1033,41 @@ onBeforeUnmount(() => {
           >
             <div class="row-between">
               <h4 class="form-section-title">
-                {{ activeDetail.bill.direction === "receivable" ? "登记收款" : "登记付款" }}
+                {{ activeDetail.bill.direction === "receivable" ? "确认收款" : "确认付款" }}
               </h4>
               <button
                 class="button button-small button-ghost"
                 type="button"
                 @click="showPayAdvanced = !showPayAdvanced"
               >
-                {{ showPayAdvanced ? "收起高级选项" : "高级选项（来源 / 本位成本）" }}
+                {{ showPayAdvanced ? "收起更多选项" : "更多选项（手续费 / 备注 / 成本）" }}
               </button>
             </div>
             <div class="form-grid">
               <label class="field">
-                <span>入账金额（{{ activeDetail.bill.currencyCode }}）</span>
+                <span>
+                  {{ activeDetail.bill.direction === "receivable" ? "实收金额" : "实付金额" }}（{{ activeDetail.bill.currencyCode }}）
+                </span>
                 <input
                   v-model="payForm.amountInput"
                   type="text"
                   inputmode="decimal"
                   required
-                  placeholder="例如 15 或 270.5"
+                  placeholder="默认全额，可改部分金额"
                   :disabled="props.maintenanceMode"
                 />
               </label>
               <label class="field">
-                <span>收 / 付款账户</span>
+                <span>{{ activeDetail.bill.direction === "receivable" ? "收款账户（选填）" : "付款账户（选填）" }}</span>
                 <select v-model="payForm.accountId" :disabled="props.maintenanceMode">
-                  <option value="">不指定账户（不计余额）</option>
+                  <option value="">不指定账户（仅记录已结清）</option>
                   <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
                     {{ formatAccountOption(a) }}
                   </option>
                 </select>
               </label>
               <label v-if="isPayCrossCurrency && selectedPayAccount" class="field">
-                <span>账户实际金额（{{ selectedPayAccount.currencyCode }}）</span>
+                <span>账户实际扣/入账金额（{{ selectedPayAccount.currencyCode }}）*</span>
                 <input
                   v-model="payForm.accountAmountInput"
                   type="text"
@@ -1039,25 +1077,25 @@ onBeforeUnmount(() => {
                   :disabled="props.maintenanceMode"
                 />
               </label>
-              <label class="field">
-                <span>
-                  手续费（选填，默认 0{{ selectedPayAccount ? `，${selectedPayAccount.currencyCode}` : "" }}）
-                </span>
-                <input
-                  v-model="payForm.feeInput"
-                  type="text"
-                  inputmode="decimal"
-                  placeholder="0"
-                  :disabled="props.maintenanceMode || !payForm.accountId"
-                />
-              </label>
-              <label class="field">
-                <span>备注</span>
-                <input v-model="payForm.note" placeholder="选填" :disabled="props.maintenanceMode" />
-              </label>
               <template v-if="showPayAdvanced">
                 <label class="field">
-                  <span>资金来源</span>
+                  <span>
+                    手续费（选填，默认 0{{ selectedPayAccount ? `，${selectedPayAccount.currencyCode}` : "" }}）
+                  </span>
+                  <input
+                    v-model="payForm.feeInput"
+                    type="text"
+                    inputmode="decimal"
+                    placeholder="0"
+                    :disabled="props.maintenanceMode || !payForm.accountId"
+                  />
+                </label>
+                <label class="field">
+                  <span>备注（选填）</span>
+                  <input v-model="payForm.note" placeholder="选填" :disabled="props.maintenanceMode" />
+                </label>
+                <label class="field">
+                  <span>记录方式</span>
                   <select v-model="payForm.source" :disabled="props.maintenanceMode">
                     <option value="manual_verified">人工核实</option>
                     <option value="self_reported">成员自报</option>
@@ -1065,12 +1103,12 @@ onBeforeUnmount(() => {
                   </select>
                 </label>
                 <label class="field">
-                  <span>本位实际成本（{{ baseCurrency }}，选填）</span>
+                  <span>折合 {{ baseCurrency }} 成本（选填，默认按账户汇率自动算）</span>
                   <input
                     v-model="payForm.baseCostInput"
                     type="text"
                     inputmode="decimal"
-                    :placeholder="`礼品卡或外币实际折合 ${baseCurrency} 成本`"
+                    :placeholder="`留空自动换算，可手填实际 ${baseCurrency} 成本`"
                     :disabled="props.maintenanceMode"
                   />
                 </label>
@@ -1078,39 +1116,36 @@ onBeforeUnmount(() => {
             </div>
             <div class="actions-row">
               <button class="button button-small" type="submit" :disabled="saving || props.maintenanceMode">
-                确认记账
+                {{ activeDetail.bill.direction === "receivable" ? "确认已收款" : "确认已付款" }}
               </button>
             </div>
           </form>
 
-          <!-- 3. 低频操作折叠入口：调整 / 退款与冲销 -->
+          <!-- 3. 低频操作统一折叠：改价 / 退款撤回 / 作废 -->
           <div v-if="activeDetail.bill.status !== 'voided'" class="row-between">
-            <span class="muted small">如需调整金额或办理退款/错付冲销，可按需展开：</span>
+            <span class="muted small">需要改价、退款撤回或作废账单？</span>
             <button
               class="button button-small button-ghost"
               type="button"
               @click="showModalActions = !showModalActions"
             >
-              {{ showModalActions ? "收起调整 / 退款冲销" : "展开调整 / 退款冲销" }}
+              {{ showModalActions ? "收起更多操作" : "更多操作（改价 / 退款撤回 / 作废）" }}
             </button>
           </div>
 
           <template v-if="showModalActions && activeDetail.bill.status !== 'voided'">
             <form class="form-section" @submit.prevent="handleAdjust">
-              <h4 class="form-section-title">金额调整（优惠 / 减免 / 补缴 / 纠偏）</h4>
+              <h4 class="form-section-title">调整账单金额（少收 / 多收）</h4>
               <div class="form-grid">
                 <label class="field">
-                  <span>调整类型</span>
+                  <span>调整方向</span>
                   <select v-model="adjForm.kind" :disabled="props.maintenanceMode">
-                    <option value="discount">优惠（减少应付/应收）</option>
-                    <option value="waiver">减免（减少应付/应收）</option>
-                    <option value="surcharge">补缴（增加应付/应收）</option>
-                    <option value="correction_dec">纠偏调减</option>
-                    <option value="correction_inc">纠偏调增</option>
+                    <option value="discount">减少金额（优惠 / 减免）</option>
+                    <option value="surcharge">增加金额（补差 / 补缴）</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>调整金额（{{ activeDetail.bill.currencyCode }}，输入正数）</span>
+                  <span>调整金额（{{ activeDetail.bill.currencyCode }}，填正数）</span>
                   <input
                     v-model="adjForm.amountInput"
                     type="text"
@@ -1121,18 +1156,18 @@ onBeforeUnmount(() => {
                   />
                 </label>
                 <label class="field">
-                  <span>调整原因</span>
+                  <span>原因</span>
                   <input
                     v-model="adjForm.reason"
                     required
-                    placeholder="例如 活动减免、分摊微调"
+                    placeholder="例如 优惠减免、价格微调"
                     :disabled="props.maintenanceMode"
                   />
                 </label>
               </div>
               <div class="actions-row">
                 <button class="button button-small button-ghost" type="submit" :disabled="saving || props.maintenanceMode">
-                  提交调整
+                  应用金额调整
                 </button>
               </div>
             </form>
@@ -1142,17 +1177,17 @@ onBeforeUnmount(() => {
               class="form-section"
               @submit.prevent="handleRefundOrCorrect"
             >
-              <h4 class="form-section-title">退款与错误付款冲销</h4>
+              <h4 class="form-section-title">退款或撤回误记</h4>
               <div class="form-grid">
                 <label class="field">
-                  <span>操作类型</span>
+                  <span>场景选择</span>
                   <select v-model="refundForm.mode" :disabled="props.maintenanceMode">
-                    <option value="refund">真实退款</option>
-                    <option value="correction">错误付款冲销（撤回误记账/自动扣款）</option>
+                    <option value="correction">之前记错了（撤回付款记录）</option>
+                    <option value="refund">真实退款（把钱退回对方）</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>退 / 冲金额（{{ activeDetail.bill.currencyCode }}）</span>
+                  <span>金额（{{ activeDetail.bill.currencyCode }}）</span>
                   <input
                     v-model="refundForm.amountInput"
                     type="text"
@@ -1163,19 +1198,19 @@ onBeforeUnmount(() => {
                   />
                 </label>
                 <label v-if="refundForm.mode === 'refund'" class="field">
-                  <span>联动减免金额（选填，{{ activeDetail.bill.currencyCode }}）</span>
+                  <span>同时免除欠款（选填，{{ activeDetail.bill.currencyCode }}）</span>
                   <input
                     v-model="refundForm.waiveInput"
                     type="text"
                     inputmode="decimal"
-                    placeholder="0"
+                    placeholder="0（退了钱且不再收就填相同金额）"
                     :disabled="props.maintenanceMode"
                   />
                 </label>
                 <label class="field">
-                  <span>关联退 / 冲账户</span>
+                  <span>关联账户（选填）</span>
                   <select v-model="refundForm.accountId" :disabled="props.maintenanceMode">
-                    <option value="">不关联账户流水</option>
+                    <option value="">不改账户余额</option>
                     <option v-for="a in activeAccounts" :key="a.id" :value="a.id">
                       {{ formatAccountOption(a) }}
                     </option>
@@ -1197,55 +1232,50 @@ onBeforeUnmount(() => {
                   <input
                     v-model="refundForm.reason"
                     required
-                    placeholder="请填写退款或冲销原因"
+                    placeholder="请填写退款或撤回原因"
                     :disabled="props.maintenanceMode"
                   />
                 </label>
               </div>
               <div class="actions-row">
                 <button class="button button-small button-warn" type="submit" :disabled="saving || props.maintenanceMode">
-                  {{ refundForm.mode === "refund" ? "确认退款" : "确认冲销" }}
+                  {{ refundForm.mode === "refund" ? "确认退款" : "确认撤回" }}
                 </button>
               </div>
             </form>
-          </template>
 
-          <!-- 4. 作废账单（直接外露，有实付时明示须先冲销/退款） -->
-          <div v-if="activeDetail.bill.status !== 'voided'" class="form-section">
-            <h4 class="form-section-title">作废账单</h4>
-            <form
-              v-if="activeDetail.bill.netSettledMinor === 0"
-              class="inline-form"
-              @submit.prevent="handleVoid"
-            >
-              <input
-                v-model="voidReason"
-                placeholder="请填写作废原因"
-                required
-                :disabled="props.maintenanceMode"
-              />
-              <button class="button button-small button-danger" type="submit" :disabled="saving || props.maintenanceMode">
-                作废账单
-              </button>
-            </form>
-            <div v-else class="row-between">
-              <span class="muted small">
-                该账单已结清 {{ formatMoney(activeDetail.bill.netSettledMinor, activeDetail.bill.currencyCode) }}，作废前需先冲销或退回实付金额。
-              </span>
-              <div class="row-gap">
+            <!-- 作废账单（收进更多操作） -->
+            <div class="form-section">
+              <h4 class="form-section-title">作废账单</h4>
+              <form
+                v-if="activeDetail.bill.netSettledMinor === 0"
+                class="inline-form"
+                @submit.prevent="handleVoid"
+              >
+                <input
+                  v-model="voidReason"
+                  placeholder="请填写作废原因"
+                  required
+                  :disabled="props.maintenanceMode"
+                />
+                <button class="button button-small button-danger" type="submit" :disabled="saving || props.maintenanceMode">
+                  作废账单
+                </button>
+              </form>
+              <div v-else class="row-between">
+                <span class="muted small">
+                  已结清 {{ formatMoney(activeDetail.bill.netSettledMinor, activeDetail.bill.currencyCode) }}，作废前请先在上方「撤回误记」或「退款」。
+                </span>
                 <button
                   class="button button-small button-ghost"
                   type="button"
                   @click="jumpToCorrectionForVoid"
                 >
-                  去冲销实付
-                </button>
-                <button class="button button-small button-danger" type="button" disabled>
-                  作废账单
+                  去撤回实付
                 </button>
               </div>
             </div>
-          </div>
+          </template>
 
           <!-- 4. 调整历史记录 -->
           <div v-if="activeDetail.adjustments.length > 0" class="form-section">

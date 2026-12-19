@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import type {
   BusinessType,
   FinanceBasis,
@@ -19,12 +19,14 @@ import FloatingNotice from "../components/FloatingNotice.vue";
 type FinanceTab = "summary" | "dimensions" | "forecast";
 const activeTab = ref<FinanceTab>("summary");
 const showFilters = ref(false);
+const showEmptyBuckets = ref(false);
 
 const loading = ref(false);
 const errorMessage = ref<string | null>(null);
 const report = ref<FinancialReportData | null>(null);
 const refData = ref<ReferenceDataBundle | null>(null);
 const accounts = ref<PaymentAccountItem[]>([]);
+let reportSeq = 0;
 
 const filters = reactive({
   basis: "accrual" as FinanceBasis,
@@ -45,9 +47,44 @@ function fmtMoney(minor: number, cur: string): string {
 }
 
 function fmtBase(minor: number | null, cur: string): string {
-  if (minor === null) return "含未折算外币";
+  if (minor === null) return "-";
   return fmtMoney(minor, cur);
 }
+
+const visibleBuckets = computed(() => {
+  const all = report.value?.buckets ?? [];
+  if (showEmptyBuckets.value) return all;
+  return all.filter(
+    (b) =>
+      b.costBase.totalMinor !== 0 ||
+      b.netIncomeBase.totalMinor !== 0 ||
+      b.rechargeBaseMinor !== 0 ||
+      b.incompleteConversion,
+  );
+});
+
+const summaryNetSpendMinor = computed<number | null>(() => {
+  const s = report.value?.summary;
+  if (!s) return null;
+  if (s.selfCostBaseMinor !== null) return s.selfCostBaseMinor;
+  return s.costBase.totalMinor - s.netIncomeBase.totalMinor;
+});
+
+function dimensionNetSpend(row: FinanceDimensionRow, baseCurrency: string): string {
+  if (row.baseCostMinor === null && row.baseIncomeMinor === null) return "-";
+  return fmtMoney((row.baseCostMinor ?? 0) - (row.baseIncomeMinor ?? 0), baseCurrency);
+}
+
+const dimensionSections = computed(() => {
+  const rep = report.value;
+  if (!rep) return [];
+  return [
+    { key: "platform", title: "按平台统计", rows: rep.byPlatform },
+    { key: "category", title: "按分类统计", rows: rep.byCategory },
+    { key: "businessType", title: "按业务类型统计", rows: rep.byBusinessType },
+    { key: "account", title: "按支付账户统计", rows: rep.byAccount },
+  ];
+});
 
 function formatGranularityLabel(g: FinanceGranularity): string {
   switch (g) {
@@ -76,20 +113,6 @@ function formatUnconvertedForecast(item: FinanceForecastMonthItem): string {
   return parts.length > 0 ? parts.join(" · ") : "含未折算项";
 }
 
-function formatDimensionValues(row: FinanceDimensionRow, baseCurrency: string): string {
-  const parts: string[] = [];
-  if (row.baseCostMinor !== null) {
-    parts.push(`支出 ${fmtMoney(row.baseCostMinor, baseCurrency)}`);
-  }
-  if (row.baseIncomeMinor !== null) {
-    parts.push(`收入 ${fmtMoney(row.baseIncomeMinor, baseCurrency)}`);
-  }
-  if (row.unconvertedSummary.length > 0) {
-    parts.push(`未折算：${row.unconvertedSummary.join("；")}`);
-  }
-  return parts.length > 0 ? parts.join(" · ") : "暂无金额";
-}
-
 function resetFilters(): void {
   filters.basis = "accrual";
   filters.granularity = "month";
@@ -104,6 +127,7 @@ function resetFilters(): void {
 }
 
 async function loadReport(): Promise<void> {
+  const seq = ++reportSeq;
   loading.value = true;
   errorMessage.value = null;
   try {
@@ -122,16 +146,20 @@ async function loadReport(): Promise<void> {
       refData.value ? Promise.resolve(refData.value) : getReferenceData(),
       accounts.value.length > 0 ? Promise.resolve(accounts.value) : listAccountsApi(),
     ]);
+    if (seq !== reportSeq) return;
     report.value = rep;
     refData.value = refs;
     accounts.value = accts;
     if (!filters.startDate) filters.startDate = rep.startDate;
     if (!filters.endDate) filters.endDate = rep.endDate;
   } catch (err) {
+    if (seq !== reportSeq) return;
     errorMessage.value =
       err instanceof ApiClientError || err instanceof Error ? err.message : "财务统计加载失败";
   } finally {
-    loading.value = false;
+    if (seq === reportSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -179,8 +207,8 @@ onMounted(() => {
 
       <div class="actions-row">
         <select v-model="filters.basis" style="width: auto" @change="loadReport">
-          <option value="accrual">按服务周期分摊</option>
-          <option value="cash">按实际收付日期</option>
+          <option value="accrual">按月均摊</option>
+          <option value="cash">按实际收付日</option>
         </select>
         <button
           class="button button-small button-ghost"
@@ -214,15 +242,11 @@ onMounted(() => {
         </label>
         <label class="field">
           <span>开始日期</span>
-          <input v-model="filters.startDate" type="date" />
+          <input v-model="filters.startDate" type="date" @change="loadReport" />
         </label>
         <label class="field">
           <span>结束日期</span>
-          <input v-model="filters.endDate" type="date" />
-        </label>
-        <label class="field">
-          <span>预测月数（1–12）</span>
-          <input v-model.number="filters.forecastMonths" type="number" min="1" max="12" />
+          <input v-model="filters.endDate" type="date" @change="loadReport" />
         </label>
         <label class="field">
           <span>所属平台</span>
@@ -271,44 +295,49 @@ onMounted(() => {
     </section>
 
     <template v-else-if="report">
-      <!-- 顶部人民币核心指标 KPI -->
+      <!-- 顶部核心指标 KPI（直接展示已折算金额 + 缺失汇率提醒角标） -->
       <div class="kpi-grid">
         <div class="kpi-card">
-          <span class="kpi-label">订阅总支出（{{ report.baseCurrency }}）</span>
+          <span class="kpi-label">订阅支出（{{ report.baseCurrency }}）</span>
           <strong class="kpi-value">
-            {{ fmtBase(report.summary.incompleteConversion ? null : report.summary.costBase.totalMinor, report.baseCurrency) }}
+            {{ fmtMoney(report.summary.costBase.totalMinor, report.baseCurrency) }}
           </strong>
           <span class="kpi-sub">
-            已核实 {{ fmtBase(report.summary.costBase.verifiedMinor, report.baseCurrency) }}
-            · 自动记账 {{ fmtBase(report.summary.costBase.inferredMinor, report.baseCurrency) }}
+            <span v-if="report.summary.incompleteConversion" class="badge badge-degraded">
+              另有外币待设汇率
+            </span>
+            <template v-else>
+              人工 {{ fmtMoney(report.summary.costBase.verifiedMinor, report.baseCurrency) }}
+              · 自动 {{ fmtMoney(report.summary.costBase.inferredMinor, report.baseCurrency) }}
+            </template>
           </span>
         </div>
 
         <div class="kpi-card">
-          <span class="kpi-label">合租净收入（{{ report.baseCurrency }}）</span>
+          <span class="kpi-label">合租收入（{{ report.baseCurrency }}）</span>
           <strong class="kpi-value">
-            {{ fmtBase(report.summary.incompleteConversion ? null : report.summary.netIncomeBase.totalMinor, report.baseCurrency) }}
+            {{ fmtMoney(report.summary.netIncomeBase.totalMinor, report.baseCurrency) }}
           </strong>
           <span class="kpi-sub">
-            已核实 {{ fmtBase(report.summary.netIncomeBase.verifiedMinor, report.baseCurrency) }}
-            · 成员自报 {{ fmtBase(report.summary.netIncomeBase.selfReportedMinor, report.baseCurrency) }}
+            人工 {{ fmtMoney(report.summary.netIncomeBase.verifiedMinor, report.baseCurrency) }}
+            · 群自报 {{ fmtMoney(report.summary.netIncomeBase.selfReportedMinor, report.baseCurrency) }}
           </span>
         </div>
 
         <div class="kpi-card">
-          <span class="kpi-label">实际自担净支出（{{ report.baseCurrency }}）</span>
+          <span class="kpi-label">净支出（{{ report.baseCurrency }}）</span>
           <strong class="kpi-value">
-            {{ fmtBase(report.summary.selfCostBaseMinor, report.baseCurrency) }}
+            {{ fmtBase(summaryNetSpendMinor, report.baseCurrency) }}
           </strong>
           <span class="kpi-sub">
-            成本覆盖率：{{ report.summary.coverageRatioPercent === null ? "不适用" : `${report.summary.coverageRatioPercent}%` }}
+            合租回血比例：{{ report.summary.coverageRatioPercent === null ? "-" : `${report.summary.coverageRatioPercent}%` }}
           </span>
         </div>
 
         <div class="kpi-card">
-          <span class="kpi-label">期间账户充值（{{ report.baseCurrency }}）</span>
+          <span class="kpi-label">账户充值（{{ report.baseCurrency }}）</span>
           <strong class="kpi-value">
-            {{ fmtBase(report.summary.rechargeBaseMinor, report.baseCurrency) }}
+            {{ fmtMoney(report.summary.rechargeBaseMinor, report.baseCurrency) }}
           </strong>
           <span class="kpi-sub">
             <span v-if="report.summary.incompleteConversion" class="badge badge-degraded">
@@ -325,36 +354,59 @@ onMounted(() => {
           <div class="card-header">
             <div>
               <h3 class="card-title">期间收支趋势（{{ formatGranularityLabel(report.granularity) }} · {{ report.baseCurrency }}）</h3>
-              <p class="subtitle">统计区间：{{ report.startDate }} 至 {{ report.endDate }}，外币按账户实时加权平均汇率折算。</p>
+              <p class="subtitle">区间 {{ report.startDate }} ～ {{ report.endDate }}，外币按账户加权平均汇率折算。</p>
             </div>
+            <label class="row-gap small muted" style="cursor: pointer">
+              <input v-model="showEmptyBuckets" type="checkbox" style="width: auto" />
+              <span>显示无收支月份</span>
+            </label>
           </div>
 
-          <div v-if="report.buckets.length === 0" class="muted">当前区间暂无收支数据。</div>
-          <div v-else class="stack">
-            <div v-for="b in report.buckets" :key="b.bucketKey" class="list-item">
-              <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
-                <div class="row-gap" style="flex-wrap: wrap">
-                  <strong class="tabular-nums">{{ b.label }}</strong>
-                  <span v-if="b.coverageRatioPercent !== null" class="badge badge-ok">
-                    覆盖率 {{ b.coverageRatioPercent }}%
-                  </span>
-                  <span v-if="b.incompleteConversion" class="badge badge-degraded">
-                    含未折算外币
-                  </span>
-                </div>
-                <div class="muted small tabular-nums">
-                  支出 {{ fmtBase(b.incompleteConversion ? null : b.costBase.totalMinor, b.baseCurrency) }}
-                  · 合租收入 {{ fmtBase(b.incompleteConversion ? null : b.netIncomeBase.totalMinor, b.baseCurrency) }}
-                  <template v-if="b.rechargeBaseMinor > 0">
-                    · 充值 {{ fmtBase(b.rechargeBaseMinor, b.baseCurrency) }}
-                  </template>
-                </div>
-              </div>
-              <div class="tabular-nums" style="text-align: right; flex-shrink: 0">
-                <div class="muted small">自担净支出</div>
-                <strong>{{ fmtBase(b.selfCostBaseMinor, b.baseCurrency) }}</strong>
-              </div>
-            </div>
+          <p v-if="visibleBuckets.length === 0" class="notice">当前区间暂无收支记录。</p>
+          <div v-else class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>期间</th>
+                  <th>订阅支出</th>
+                  <th>合租收入</th>
+                  <th>净支出</th>
+                  <th>合租回血</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="b in visibleBuckets" :key="b.bucketKey">
+                  <td>
+                    <strong>{{ b.label }}</strong>
+                    <span
+                      v-if="b.incompleteConversion"
+                      class="badge badge-degraded"
+                      style="margin-left: 0.35rem"
+                    >
+                      含未折算外币
+                    </span>
+                  </td>
+                  <td>{{ fmtMoney(b.costBase.totalMinor, b.baseCurrency) }}</td>
+                  <td>{{ fmtMoney(b.netIncomeBase.totalMinor, b.baseCurrency) }}</td>
+                  <td>
+                    <strong>
+                      {{
+                        fmtMoney(
+                          b.selfCostBaseMinor ?? (b.costBase.totalMinor - b.netIncomeBase.totalMinor),
+                          b.baseCurrency,
+                        )
+                      }}
+                    </strong>
+                  </td>
+                  <td>
+                    <span v-if="b.coverageRatioPercent !== null" class="badge badge-ok">
+                      {{ b.coverageRatioPercent }}%
+                    </span>
+                    <span v-else class="muted">-</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </section>
 
@@ -362,25 +414,30 @@ onMounted(() => {
           <div class="card-header">
             <div>
               <h3 class="card-title">原币种明细（{{ report.summary.byNativeCurrency.length }}）</h3>
-              <p class="subtitle">保留各币种原始发生额，便于与外币账户流水核对。</p>
+              <p class="subtitle">各币种原始发生额，便于与外币账户流水核对。</p>
             </div>
           </div>
-          <div class="stack">
-            <div v-for="c in report.summary.byNativeCurrency" :key="c.currencyCode" class="list-item">
-              <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
-                <div class="row-gap" style="flex-wrap: wrap">
-                  <strong>{{ c.currencyCode }}</strong>
-                  <span class="badge badge-muted">原币净支出 {{ fmtMoney(c.selfCostMinor, c.currencyCode) }}</span>
-                </div>
-                <div class="muted small tabular-nums">
-                  支出 {{ fmtMoney(c.cost.totalMinor, c.currencyCode) }}
-                  · 收入 {{ fmtMoney(c.netIncome.totalMinor, c.currencyCode) }}
-                  <template v-if="c.rechargeMinor > 0">
-                    · 充值 {{ fmtMoney(c.rechargeMinor, c.currencyCode) }}
-                  </template>
-                </div>
-              </div>
-            </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>币种</th>
+                  <th>订阅支出</th>
+                  <th>合租收入</th>
+                  <th>净支出</th>
+                  <th>账户充值</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="c in report.summary.byNativeCurrency" :key="c.currencyCode">
+                  <td><strong>{{ c.currencyCode }}</strong></td>
+                  <td>{{ fmtMoney(c.cost.totalMinor, c.currencyCode) }}</td>
+                  <td>{{ fmtMoney(c.netIncome.totalMinor, c.currencyCode) }}</td>
+                  <td><strong>{{ fmtMoney(c.selfCostMinor, c.currencyCode) }}</strong></td>
+                  <td>{{ c.rechargeMinor > 0 ? fmtMoney(c.rechargeMinor, c.currencyCode) : "-" }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </section>
       </template>
@@ -388,47 +445,33 @@ onMounted(() => {
       <!-- Tab 2: 维度分析 -->
       <template v-else-if="activeTab === 'dimensions'">
         <div class="two-col">
-          <section class="card stack">
-            <h3 class="card-title">按平台统计（{{ report.byPlatform.length }}）</h3>
-            <p v-if="report.byPlatform.length === 0" class="muted small">暂无数据</p>
-            <div v-else class="stack">
-              <div v-for="d in report.byPlatform" :key="d.dimensionId" class="list-item">
-                <strong>{{ d.dimensionName }}</strong>
-                <span class="muted small tabular-nums">{{ formatDimensionValues(d, report.baseCurrency) }}</span>
-              </div>
-            </div>
-          </section>
-
-          <section class="card stack">
-            <h3 class="card-title">按分类统计（{{ report.byCategory.length }}）</h3>
-            <p v-if="report.byCategory.length === 0" class="muted small">暂无数据</p>
-            <div v-else class="stack">
-              <div v-for="d in report.byCategory" :key="d.dimensionId" class="list-item">
-                <strong>{{ d.dimensionName }}</strong>
-                <span class="muted small tabular-nums">{{ formatDimensionValues(d, report.baseCurrency) }}</span>
-              </div>
-            </div>
-          </section>
-
-          <section class="card stack">
-            <h3 class="card-title">按业务类型统计（{{ report.byBusinessType.length }}）</h3>
-            <p v-if="report.byBusinessType.length === 0" class="muted small">暂无数据</p>
-            <div v-else class="stack">
-              <div v-for="d in report.byBusinessType" :key="d.dimensionId" class="list-item">
-                <strong>{{ d.dimensionName }}</strong>
-                <span class="muted small tabular-nums">{{ formatDimensionValues(d, report.baseCurrency) }}</span>
-              </div>
-            </div>
-          </section>
-
-          <section class="card stack">
-            <h3 class="card-title">按支付账户统计（{{ report.byAccount.length }}）</h3>
-            <p v-if="report.byAccount.length === 0" class="muted small">暂无数据</p>
-            <div v-else class="stack">
-              <div v-for="d in report.byAccount" :key="d.dimensionId" class="list-item">
-                <strong>{{ d.dimensionName }}</strong>
-                <span class="muted small tabular-nums">{{ formatDimensionValues(d, report.baseCurrency) }}</span>
-              </div>
+          <section v-for="sec in dimensionSections" :key="sec.key" class="card stack">
+            <h3 class="card-title">{{ sec.title }}（{{ sec.rows.length }}）</h3>
+            <p v-if="sec.rows.length === 0" class="muted small">暂无数据</p>
+            <div v-else class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>支出</th>
+                    <th>合租收入</th>
+                    <th>净支出</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="d in sec.rows" :key="d.dimensionId">
+                    <td>
+                      <strong>{{ d.dimensionName }}</strong>
+                      <div v-if="d.unconvertedSummary.length > 0" class="muted small">
+                        未折算：{{ d.unconvertedSummary.join("；") }}
+                      </div>
+                    </td>
+                    <td>{{ fmtBase(d.baseCostMinor, report.baseCurrency) }}</td>
+                    <td>{{ fmtBase(d.baseIncomeMinor, report.baseCurrency) }}</td>
+                    <td><strong>{{ dimensionNetSpend(d, report.baseCurrency) }}</strong></td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </section>
         </div>
@@ -440,7 +483,7 @@ onMounted(() => {
           <div class="card-header">
             <div>
               <h3 class="card-title">未来 {{ report.forecast.length }} 个月预计收支（{{ report.baseCurrency }}）</h3>
-              <p class="subtitle">基于当前在用订阅与合租周期，按最新加权平均汇率折算推算。</p>
+              <p class="subtitle">基于当前在用订阅与合租周期，按最新加权平均汇率推算。</p>
             </div>
             <div class="row-gap">
               <select v-model.number="filters.forecastMonths" style="width: auto" @change="loadReport">
@@ -451,33 +494,38 @@ onMounted(() => {
             </div>
           </div>
 
-          <div v-if="report.forecast.length === 0" class="muted">暂无未来收支预测。</div>
-          <div v-else class="stack">
-            <div v-for="f in report.forecast" :key="f.monthKey" class="list-item">
-              <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
-                <div class="row-gap" style="flex-wrap: wrap">
-                  <strong class="tabular-nums">{{ f.monthKey }}</strong>
-                  <span v-if="f.incompleteConversion" class="badge badge-degraded">
-                    含未折算外币
-                  </span>
-                </div>
-                <div class="muted small tabular-nums">
-                  预计订阅支出：{{ fmtBase(f.projectedCostBaseMinor, f.baseCurrency) }}
-                  · 预计合租应收：{{ fmtBase(f.projectedIncomeBaseMinor, f.baseCurrency) }}
-                  <template v-if="formatUnconvertedForecast(f)">
-                    · 未折算：{{ formatUnconvertedForecast(f) }}
-                  </template>
-                </div>
-              </div>
-              <div
-                v-if="f.projectedCostBaseMinor !== null && f.projectedIncomeBaseMinor !== null"
-                class="tabular-nums"
-                style="text-align: right; flex-shrink: 0"
-              >
-                <div class="muted small">预计自担</div>
-                <strong>{{ fmtMoney(f.projectedCostBaseMinor - f.projectedIncomeBaseMinor, f.baseCurrency) }}</strong>
-              </div>
-            </div>
+          <p v-if="report.forecast.length === 0" class="notice">暂无未来收支预测。</p>
+          <div v-else class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>月份</th>
+                  <th>预计支出</th>
+                  <th>预计合租收入</th>
+                  <th>预计净支出</th>
+                  <th>外币提示</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="f in report.forecast" :key="f.monthKey">
+                  <td><strong>{{ f.monthKey }}</strong></td>
+                  <td>{{ fmtBase(f.projectedCostBaseMinor, f.baseCurrency) }}</td>
+                  <td>{{ fmtBase(f.projectedIncomeBaseMinor, f.baseCurrency) }}</td>
+                  <td>
+                    <strong v-if="f.projectedCostBaseMinor !== null && f.projectedIncomeBaseMinor !== null">
+                      {{ fmtMoney(f.projectedCostBaseMinor - f.projectedIncomeBaseMinor, f.baseCurrency) }}
+                    </strong>
+                    <span v-else class="muted">-</span>
+                  </td>
+                  <td>
+                    <span v-if="formatUnconvertedForecast(f)" class="badge badge-degraded">
+                      {{ formatUnconvertedForecast(f) }}
+                    </span>
+                    <span v-else class="muted">-</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </section>
       </template>
