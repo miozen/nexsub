@@ -2,9 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { addDays } from "../../domain/cycles/calendar";
 import type {
-  AgendaKindFilter,
-  AgendaTimelineItem,
   DashboardOverviewData,
+  DerivedTodoItem,
   ReferenceDataBundle,
 } from "../../shared/api";
 import { ApiClientError, getReferenceData } from "../api/client";
@@ -24,8 +23,7 @@ const data = ref<DashboardOverviewData | null>(null);
 const refData = ref<ReferenceDataBundle | null>(null);
 const nowMs = ref(Date.now());
 
-const windowDays = ref<7 | 15 | 30>(30);
-const agendaKind = ref<AgendaKindFilter>("all");
+const windowDays = ref<7 | 15 | 30>(7);
 
 let relativeTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -78,9 +76,9 @@ const within7Stats = computed(() => {
   return { renewals, receivables };
 });
 
-// KPI 2: 待办与紧急待办
+// KPI 2: 统一待处理事项中的紧急项计数
 const highUrgencyCount = computed(
-  () => (data.value?.todos ?? []).filter((t) => t.urgency === "high").length,
+  () => unifiedActionRows.value.filter((r) => r.urgent).length,
 );
 
 // KPI 3: 余额缺口账户
@@ -104,45 +102,163 @@ const shortfallSummaryText = computed(() => {
   return dates[0] ? `最早 ${dates[0]} 出现缺口` : `共 ${list.length} 个账户需补充`;
 });
 
-// 日程按日期分组（今天 / 明天 / 具体日期），本地按 agendaKind 过滤而不影响顶部全量 KPI
-const agendaGroups = computed(() => {
-  const rawList = data.value?.agenda ?? [];
-  const list =
-    agendaKind.value === "all"
-      ? rawList
-      : rawList.filter((item) => item.kind === agendaKind.value);
-  const today = localTodayStr();
-  const tomorrow = addDays(today, 1);
-  const map = new Map<string, AgendaTimelineItem[]>();
-  for (const item of list) {
-    const arr = map.get(item.date);
-    if (arr) {
-      arr.push(item);
-    } else {
-      map.set(item.date, [item]);
-    }
-  }
-  return Array.from(map.entries()).map(([date, items]) => {
-    const label =
-      date === today
-        ? `今天 · ${date}`
-        : date === tomorrow
-          ? `明天 · ${date}`
-          : date;
-    return { date, label, items };
-  });
-});
+interface UnifiedActionRow {
+  key: string;
+  dateLabel: string;
+  dateBadgeClass: string;
+  typeLabel: string;
+  title: string;
+  detail: string;
+  amountText: string;
+  urgent: boolean;
+  sortRank: number;
+  sortDate: string;
+  targetTab: DerivedTodoItem["targetTab"];
+}
 
-function agendaKindLabel(kind: AgendaTimelineItem["kind"]): string {
+function todoTypeLabel(kind: DerivedTodoItem["kind"]): string {
   switch (kind) {
-    case "renewal":
-      return "续费应付";
-    case "receivable":
-      return "合租收款";
-    case "member_change":
-      return "成员变动";
+    case "low_balance":
+      return "充值";
+    case "payable_due":
+      return "付款";
+    case "receivable_overdue":
+      return "收款";
+    case "claim_pending":
+      return "审核";
+    case "platform_removal":
+      return "下车";
+    case "system_anomaly":
+      return "异常";
   }
 }
+
+function extractCoreEntityId(rawId: string): string | null {
+  const m = /(bill_[a-zA-Z0-9_-]+|sub_[a-zA-Z0-9_-]+|acct_[a-zA-Z0-9_-]+|mship_[a-zA-Z0-9_-]+)/.exec(
+    rawId,
+  );
+  return m?.[1] ?? null;
+}
+
+// 统一「待处理事项」表格数据源：合并 todos + 窗口内 agenda，自动去重，按紧急度与日期排序
+const unifiedActionRows = computed<UnifiedActionRow[]>(() => {
+  const overview = data.value;
+  if (!overview) return [];
+
+  const today = localTodayStr();
+  const tomorrow = addDays(today, 1);
+  const rows: UnifiedActionRow[] = [];
+  const seenEntityIds = new Set<string>();
+  const seenTitleDates = new Set<string>();
+
+  const accountByName = new Map(
+    overview.accountsOverview.map((a) => [a.name, a] as const),
+  );
+  const accountById = new Map(
+    overview.accountsOverview.map((a) => [a.accountId, a] as const),
+  );
+
+  for (const t of overview.todos) {
+    const coreId = extractCoreEntityId(t.id);
+    if (coreId) seenEntityIds.add(coreId);
+    if (t.dueDate) {
+      seenTitleDates.add(`${t.title}|${t.dueDate}`);
+    }
+
+    const isOverdue = Boolean(t.dueDate && t.dueDate < today);
+    const isUrgent = t.urgency === "high" || isOverdue;
+
+    let dateLabel = "待处理";
+    let dateBadgeClass = "badge-muted";
+    if (isOverdue && t.dueDate) {
+      dateLabel = `已逾期 · ${t.dueDate.slice(5)}`;
+      dateBadgeClass = "badge-err";
+    } else if (t.dueDate === today) {
+      dateLabel = "今天";
+      dateBadgeClass = isUrgent ? "badge-err" : "badge-degraded";
+    } else if (t.dueDate === tomorrow) {
+      dateLabel = "明天";
+      dateBadgeClass = isUrgent ? "badge-err" : "badge-degraded";
+    } else if (t.dueDate) {
+      dateLabel = t.dueDate;
+      dateBadgeClass = isUrgent ? "badge-err" : "badge-muted";
+    } else if (isUrgent) {
+      dateLabel = "紧急";
+      dateBadgeClass = "badge-err";
+    }
+
+    let amountText = "-";
+    if (t.kind === "low_balance") {
+      const acct =
+        (coreId ? accountById.get(coreId) : undefined) ??
+        accountByName.get(t.title.replace(/^账户余额不足：/, "").trim());
+      if (acct && acct.suggestedTopUpMinor > 0) {
+        amountText = `建议充值 ${fmtMoney(acct.suggestedTopUpMinor, acct.currencyCode)}`;
+      }
+    }
+
+    rows.push({
+      key: `todo:${t.id}`,
+      dateLabel,
+      dateBadgeClass,
+      typeLabel: todoTypeLabel(t.kind),
+      title: t.title,
+      detail: t.detail,
+      amountText,
+      urgent: isUrgent,
+      sortRank: isUrgent ? 0 : t.urgency === "medium" ? 1 : 2,
+      sortDate: t.dueDate ?? "0000-00-00",
+      targetTab: t.targetTab,
+    });
+  }
+
+  for (const ag of overview.agenda) {
+    const coreId = extractCoreEntityId(ag.id);
+    if (coreId && seenEntityIds.has(coreId)) continue;
+    if (seenTitleDates.has(`${ag.title}|${ag.date}`)) continue;
+
+    const isOverdue = ag.date < today;
+    const isSoon = ag.date <= tomorrow;
+    let dateLabel = ag.date;
+    let dateBadgeClass = "badge-muted";
+    if (isOverdue) {
+      dateLabel = `已逾期 · ${ag.date.slice(5)}`;
+      dateBadgeClass = "badge-err";
+    } else if (ag.date === today) {
+      dateLabel = "今天";
+      dateBadgeClass = "badge-degraded";
+    } else if (ag.date === tomorrow) {
+      dateLabel = "明天";
+      dateBadgeClass = "badge-degraded";
+    }
+
+    const typeLabel =
+      ag.kind === "renewal"
+        ? "付款"
+        : ag.kind === "receivable"
+          ? "收款"
+          : "下车";
+
+    rows.push({
+      key: `ag:${ag.id}`,
+      dateLabel,
+      dateBadgeClass,
+      typeLabel,
+      title: ag.title,
+      detail: ag.statusLabel,
+      amountText: ag.amountLabel ?? "-",
+      urgent: isOverdue,
+      sortRank: isOverdue ? 0 : isSoon ? 1 : 2,
+      sortDate: ag.date,
+      targetTab: ag.targetTab,
+    });
+  }
+
+  return rows.sort((a, b) => {
+    if (a.sortRank !== b.sortRank) return a.sortRank - b.sortRank;
+    return a.sortDate.localeCompare(b.sortDate);
+  });
+});
 
 let overviewSeq = 0;
 
@@ -225,18 +341,12 @@ onBeforeUnmount(() => {
           <span class="skeleton-line" style="width: 55%"></span>
         </div>
       </div>
-      <div class="two-col">
-        <section class="card stack">
-          <span class="skeleton-line" style="width: 40%"></span>
-          <span class="skeleton-line" style="width: 100%; height: 2.2rem"></span>
-          <span class="skeleton-line" style="width: 92%; height: 2.2rem"></span>
-        </section>
-        <section class="card stack">
-          <span class="skeleton-line" style="width: 40%"></span>
-          <span class="skeleton-line" style="width: 100%; height: 2.2rem"></span>
-          <span class="skeleton-line" style="width: 88%; height: 2.2rem"></span>
-        </section>
-      </div>
+      <section class="card stack">
+        <span class="skeleton-line" style="width: 32%"></span>
+        <span class="skeleton-line" style="width: 100%; height: 2.2rem"></span>
+        <span class="skeleton-line" style="width: 96%; height: 2.2rem"></span>
+        <span class="skeleton-line" style="width: 90%; height: 2.2rem"></span>
+      </section>
     </template>
 
     <section v-else-if="!data && errorMessage" class="card">
@@ -256,7 +366,7 @@ onBeforeUnmount(() => {
 
         <div class="kpi-card">
           <span class="kpi-label">待处理事项</span>
-          <strong class="kpi-value">{{ data.todosTotal }} 项</strong>
+          <strong class="kpi-value">{{ unifiedActionRows.length }} 项</strong>
           <span class="kpi-sub">
             <span v-if="highUrgencyCount > 0" class="badge badge-err">含 {{ highUrgencyCount }} 项紧急</span>
             <template v-else>暂无紧急事项</template>
@@ -291,84 +401,61 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 主内容两栏：左日程（什么时候） + 右待办（要做什么） -->
-      <div class="two-col">
-        <!-- 日程：按日期分组 -->
-        <section class="card stack">
-          <div class="card-header">
-            <h3 class="card-title">近期日程（未来 {{ data.windowDays }} 天）</h3>
-            <select v-model="agendaKind" style="width: auto">
-              <option value="all">全部事件</option>
-              <option value="renewal">续费应付</option>
-              <option value="receivable">合租收款</option>
-              <option value="member_change">成员变动</option>
-            </select>
+      <!-- 统一待处理事项表格（合并充值、付款、收款、审核、下车与系统异常） -->
+      <section class="card stack">
+        <div class="card-header">
+          <div class="row-gap" style="flex-wrap: wrap">
+            <h3 class="card-title">
+              待处理事项（未来 {{ data.windowDays }} 天 · {{ unifiedActionRows.length }}）
+            </h3>
+            <span v-if="highUrgencyCount > 0" class="badge badge-err">
+              {{ highUrgencyCount }} 项紧急
+            </span>
           </div>
-          <p v-if="agendaGroups.length === 0" class="notice">
-            未来 {{ data.windowDays }} 天内暂无日程安排。
-          </p>
-          <div v-else class="stack">
-            <div v-for="grp in agendaGroups" :key="grp.date" class="agenda-group">
-              <div class="agenda-date-header">{{ grp.label }}</div>
-              <div v-for="ag in grp.items" :key="ag.id" class="list-item">
-                <div class="row-gap" style="flex-wrap: wrap; min-width: 0; flex: 1">
-                  <span class="badge badge-muted">{{ agendaKindLabel(ag.kind) }}</span>
-                  <strong>{{ ag.title }}</strong>
-                  <span v-if="ag.amountLabel" class="muted small tabular-nums">{{ ag.amountLabel }}</span>
-                </div>
-                <div class="row-gap" style="flex-shrink: 0">
-                  <span class="badge badge-degraded">{{ ag.statusLabel }}</span>
-                  <button
-                    class="button button-small button-ghost"
-                    type="button"
-                    @click="emit('navigate', ag.targetTab)"
-                  >
-                    查看
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
+        </div>
 
-        <!-- 待办：按紧急度排序，讲要做什么 -->
-        <section class="card stack">
-          <div class="card-header">
-            <h3 class="card-title">待处理事项（{{ data.todosTotal }}）</h3>
-          </div>
-          <p v-if="data.todos.length === 0" class="notice">暂无待处理事项。</p>
-          <div v-else class="stack">
-            <div v-for="t in data.todos" :key="t.id" class="list-item">
-              <div style="min-width: 0; flex: 1">
-                <div class="row-gap" style="flex-wrap: wrap">
-                  <span
-                    class="badge"
-                    :class="
-                      t.urgency === 'high'
-                        ? 'badge-err'
-                        : t.urgency === 'medium'
-                          ? 'badge-degraded'
-                          : 'badge-muted'
-                    "
+        <p v-if="unifiedActionRows.length === 0" class="notice">
+          未来 {{ data.windowDays }} 天内暂无待处理事项。
+        </p>
+        <div v-else class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>时间 / 状态</th>
+                <th>类型</th>
+                <th>事项说明</th>
+                <th>金额 / 缺口</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in unifiedActionRows" :key="row.key">
+                <td>
+                  <span class="badge" :class="row.dateBadgeClass">{{ row.dateLabel }}</span>
+                </td>
+                <td>
+                  <span class="badge badge-muted">{{ row.typeLabel }}</span>
+                </td>
+                <td>
+                  <div><strong>{{ row.title }}</strong></div>
+                  <div v-if="row.detail" class="muted small">{{ row.detail }}</div>
+                </td>
+                <td class="tabular-nums">{{ row.amountText }}</td>
+                <td>
+                  <button
+                    class="button button-small"
+                    :class="{ 'button-ghost': !row.urgent }"
+                    type="button"
+                    @click="emit('navigate', row.targetTab)"
                   >
-                    {{ t.urgency === "high" ? "紧急" : t.urgency === "medium" ? "待办" : "提示" }}
-                  </span>
-                  <strong>{{ t.title }}</strong>
-                </div>
-                <div class="muted small tabular-nums">{{ t.detail }}</div>
-              </div>
-              <button
-                class="button button-small"
-                :class="{ 'button-ghost': t.urgency !== 'high' }"
-                type="button"
-                @click="emit('navigate', t.targetTab)"
-              >
-                {{ t.urgency === "high" ? "立即处理" : "前往处理" }}
-              </button>
-            </div>
-          </div>
-        </section>
-      </div>
+                    {{ row.urgent ? "立即处理" : "前往处理" }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <!-- 订阅、合租与账户概览 -->
       <section class="card stack">
