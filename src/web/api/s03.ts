@@ -49,6 +49,8 @@ export function updateAccountApi(
     accountKind?: string;
     balanceEnabled?: boolean;
     safetyMarginMinor?: number;
+    initialPurchaseCostMinor?: number | null;
+    initialPurchaseCostCurrencyCode?: string | null;
     isActive?: boolean;
     notes?: string;
   },

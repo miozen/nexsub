@@ -82,6 +82,7 @@ const editAccountForm = reactive({
   accountKind: "wallet" as AccountKind,
   balanceEnabled: true,
   safetyMarginInput: "0",
+  initialCostCnyInput: "",
   notes: "",
 });
 
@@ -180,9 +181,12 @@ function formatPurchaseCostHint(
   return `实付 ${costText}（1 ${faceCurrencyCode} ≈ ${perOne.toFixed(4)} ${costCurrencyCode}）`;
 }
 
+const createIsForeignAccount = computed(
+  () => accountForm.balanceEnabled && accountForm.currencyCode !== baseCurrency.value,
+);
+
 const createNeedsInitialCost = computed(() => {
-  if (!accountForm.balanceEnabled) return false;
-  if (accountForm.currencyCode === baseCurrency.value) return false;
+  if (!createIsForeignAccount.value) return false;
   const parsed = parseDisplayAmountToMinor(
     accountForm.initialBalanceInput.trim() || "0",
     getMinorUnits(accountForm.currencyCode),
@@ -209,6 +213,31 @@ const createInitialCostPreview = computed<string | null>(() => {
   const perOne = costMajor / faceMajor;
   const baseSym = currencies.value.find((c) => c.code === baseCurrency.value)?.symbol ?? baseCurrency.value;
   return `初始基准汇率：1 ${accountForm.currencyCode} ≈ ${baseSym}${perOne.toFixed(4)} ${baseCurrency.value}`;
+});
+
+const editCanEditInitialCost = computed(() => {
+  const acct = editingAccount.value;
+  if (!acct) return false;
+  if (acct.currencyCode === baseCurrency.value) return false;
+  return (acct.initialBalanceMinor ?? 0) > 0;
+});
+
+const editInitialCostPreview = computed<string | null>(() => {
+  const acct = editingAccount.value;
+  if (!acct || !editCanEditInitialCost.value) return null;
+  const initBalanceMinor = acct.initialBalanceMinor ?? 0;
+  if (initBalanceMinor <= 0) return null;
+  const costParsed = parseDisplayAmountToMinor(
+    editAccountForm.initialCostCnyInput.trim(),
+    getMinorUnits(baseCurrency.value),
+  );
+  if (!costParsed.ok || costParsed.minor <= 0) return null;
+  const faceMajor = initBalanceMinor / 10 ** getMinorUnits(acct.currencyCode);
+  const costMajor = costParsed.minor / 10 ** getMinorUnits(baseCurrency.value);
+  if (faceMajor <= 0 || costMajor <= 0) return null;
+  const perOne = costMajor / faceMajor;
+  const baseSym = currencies.value.find((c) => c.code === baseCurrency.value)?.symbol ?? baseCurrency.value;
+  return `期初基准汇率：1 ${acct.currencyCode} ≈ ${baseSym}${perOne.toFixed(4)} ${baseCurrency.value}`;
 });
 
 const rechargeCostPreview = computed<string | null>(() => {
@@ -400,6 +429,13 @@ function openEditAccountModal(acct: PaymentAccountItem): void {
     acct.safetyMarginMinor,
     getMinorUnits(acct.currencyCode),
   );
+  editAccountForm.initialCostCnyInput =
+    acct.initialPurchaseCostMinor !== null && acct.initialPurchaseCostMinor > 0
+      ? formatMinorToInputString(
+          acct.initialPurchaseCostMinor,
+          getMinorUnits(acct.initialPurchaseCostCurrencyCode || baseCurrency.value),
+        )
+      : "";
   editAccountForm.notes = acct.notes;
 }
 
@@ -429,6 +465,27 @@ async function handleSaveEditAccount(): Promise<void> {
     safetyMarginMinor = safetyParsed.minor;
   }
 
+  let initialPurchaseCostMinor: number | undefined;
+  let initialPurchaseCostCurrencyCode: string | undefined;
+  if (editCanEditInitialCost.value) {
+    const initCostText = editAccountForm.initialCostCnyInput.trim();
+    if (initCostText) {
+      const costParsed = parseDisplayAmountToMinor(
+        initCostText,
+        getMinorUnits(baseCurrency.value),
+      );
+      if (!costParsed.ok || costParsed.minor <= 0) {
+        errorMessage.value = `期初实付 ${baseCurrency.value} 金额必须大于 0。`;
+        return;
+      }
+      initialPurchaseCostMinor = costParsed.minor;
+      initialPurchaseCostCurrencyCode = baseCurrency.value;
+    } else if (acct.initialPurchaseCostMinor !== null) {
+      errorMessage.value = `期初实付 ${baseCurrency.value} 金额必须大于 0。`;
+      return;
+    }
+  }
+
   saving.value = true;
   try {
     await updateAccountApi(acct.id, {
@@ -437,6 +494,12 @@ async function handleSaveEditAccount(): Promise<void> {
       accountKind: editAccountForm.accountKind,
       balanceEnabled: editAccountForm.balanceEnabled,
       safetyMarginMinor,
+      ...(initialPurchaseCostMinor !== undefined
+        ? {
+            initialPurchaseCostMinor,
+            initialPurchaseCostCurrencyCode,
+          }
+        : {}),
       notes: editAccountForm.notes.trim(),
     });
     editingAccount.value = null;
@@ -1110,13 +1173,19 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
                   :disabled="props.maintenanceMode"
                 />
               </label>
-              <label v-if="createNeedsInitialCost" class="field">
-                <span>期初实付金额（{{ baseCurrency }}）*</span>
+              <label v-if="createIsForeignAccount" class="field">
+                <span>
+                  期初实付金额（{{ baseCurrency }}）{{ createNeedsInitialCost ? " *" : "" }}
+                </span>
                 <input
                   v-model="accountForm.initialCostCnyInput"
-                  placeholder="输入对应实付人民币金额"
-                  required
-                  :disabled="props.maintenanceMode"
+                  :placeholder="
+                    createNeedsInitialCost
+                      ? `必填：输入对应实付 ${baseCurrency} 金额`
+                      : '期初余额大于 0 时填写'
+                  "
+                  :required="createNeedsInitialCost"
+                  :disabled="props.maintenanceMode || !createNeedsInitialCost"
                 />
               </label>
               <label class="field">
@@ -1414,6 +1483,27 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
               :disabled="props.maintenanceMode"
             />
           </label>
+          <template v-if="editCanEditInitialCost">
+            <label class="field">
+              <span>
+                期初实付金额（{{ baseCurrency }} · 对应期初
+                {{
+                  formatMoney(
+                    editingAccount.initialBalanceMinor ?? 0,
+                    editingAccount.currencyCode,
+                  )
+                }}）
+              </span>
+              <input
+                v-model="editAccountForm.initialCostCnyInput"
+                :placeholder="`输入期初余额对应的实付 ${baseCurrency} 金额`"
+                :disabled="props.maintenanceMode"
+              />
+            </label>
+            <div v-if="editInitialCostPreview" class="warn-box small">
+              {{ editInitialCostPreview }}
+            </div>
+          </template>
           <label class="field">
             <span>备注</span>
             <input v-model="editAccountForm.notes" :disabled="props.maintenanceMode" />

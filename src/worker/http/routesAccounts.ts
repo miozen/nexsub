@@ -170,6 +170,11 @@ export function registerAccountAndQrRoutes(app: NexSubHonoApp): void {
       accountKind: readOptionalString(body, "accountKind"),
       balanceEnabled: readOptionalBoolean(body, "balanceEnabled"),
       safetyMarginMinor: readOptionalInt(body, "safetyMarginMinor"),
+      initialPurchaseCostMinor: readOptionalNullableInt(body, "initialPurchaseCostMinor"),
+      initialPurchaseCostCurrencyCode: readOptionalNullableString(
+        body,
+        "initialPurchaseCostCurrencyCode",
+      ),
       isActive: readOptionalBoolean(body, "isActive"),
       notes: readOptionalString(body, "notes"),
       requestId: c.get("requestId"),

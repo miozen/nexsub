@@ -174,9 +174,14 @@ export async function listAccounts(db: D1Database): Promise<PaymentAccountItem[]
     .prepare(
       `SELECT a.*,
               c.name AS channel_name,
-              (SELECT COALESCE(SUM(l.signed_minor), 0) FROM account_ledger l WHERE l.account_id = a.id) AS ledger_sum
+              (SELECT COALESCE(SUM(l.signed_minor), 0) FROM account_ledger l WHERE l.account_id = a.id) AS ledger_sum,
+              init_l.signed_minor AS initial_balance_minor,
+              init_l.purchase_cost_minor AS initial_purchase_cost_minor,
+              init_l.purchase_cost_currency_code AS initial_purchase_cost_currency_code
        FROM payment_accounts a
        LEFT JOIN payment_channels c ON c.id = a.channel_id
+       LEFT JOIN account_ledger init_l
+         ON init_l.account_id = a.id AND init_l.kind = 'initial'
        ORDER BY a.is_active DESC, a.name ASC`,
     )
     .all<{
@@ -195,6 +200,9 @@ export async function listAccounts(db: D1Database): Promise<PaymentAccountItem[]
       created_at: string;
       updated_at: string;
       ledger_sum: number;
+      initial_balance_minor: number | null;
+      initial_purchase_cost_minor: number | null;
+      initial_purchase_cost_currency_code: string | null;
     }>();
 
   return rows.results.map((r) => ({
@@ -207,6 +215,9 @@ export async function listAccounts(db: D1Database): Promise<PaymentAccountItem[]
     balanceEnabled: r.balance_enabled === 1,
     // AC-L02 / D277: never fabricate a balance when balance_enabled is off
     currentBalanceMinor: r.balance_enabled === 1 ? r.ledger_sum : null,
+    initialBalanceMinor: r.initial_balance_minor,
+    initialPurchaseCostMinor: r.initial_purchase_cost_minor,
+    initialPurchaseCostCurrencyCode: r.initial_purchase_cost_currency_code,
     safetyMarginMinor: r.safety_margin_minor,
     lowBalanceRemindDaysOverride: r.low_balance_remind_days_override,
     isActive: r.is_active === 1,
@@ -275,6 +286,48 @@ export async function createAccount(params: {
     }
   }
 
+  const prefs = await readPreferences(params.db);
+  const baseCurrency = (prefs.baseCurrency || "CNY").toUpperCase();
+
+  let initCostMinor: number | null = null;
+  let initCostCurrency: string | null = null;
+  if (params.balanceEnabled && initialBalanceMinor > 0 && currencyCode !== baseCurrency) {
+    if (
+      params.initialPurchaseCostMinor !== undefined &&
+      params.initialPurchaseCostMinor !== null
+    ) {
+      if (
+        !Number.isSafeInteger(params.initialPurchaseCostMinor) ||
+        params.initialPurchaseCostMinor <= 0 ||
+        params.initialPurchaseCostMinor > MAX_SAFE_MINOR_AMOUNT
+      ) {
+        return {
+          ok: false,
+          code: "BAD_INPUT",
+          message: `期初实付 ${baseCurrency} 金额必须为大于 0 的整数。`,
+        };
+      }
+      const requestedCostCurrency = (
+        params.initialPurchaseCostCurrencyCode?.trim() || baseCurrency
+      ).toUpperCase();
+      if (requestedCostCurrency !== baseCurrency) {
+        return {
+          ok: false,
+          code: "BAD_INPUT",
+          message: `期初实付金额币种须为系统本位币 ${baseCurrency}。`,
+        };
+      }
+      initCostMinor = params.initialPurchaseCostMinor;
+      initCostCurrency = baseCurrency;
+    } else {
+      return {
+        ok: false,
+        code: "BAD_INPUT",
+        message: `外币账户期初余额大于 0 时，必须填写实付 ${baseCurrency} 金额。`,
+      };
+    }
+  }
+
   const accountId = `acct_${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
   const statements: D1PreparedStatement[] = [
@@ -302,17 +355,6 @@ export async function createAccount(params: {
   ];
 
   if (params.balanceEnabled && initialBalanceMinor !== 0) {
-    const initCostMinor =
-      params.initialPurchaseCostMinor !== undefined &&
-      params.initialPurchaseCostMinor !== null &&
-      params.initialPurchaseCostMinor > 0
-        ? params.initialPurchaseCostMinor
-        : null;
-    const initCostCurrency =
-      initCostMinor !== null && params.initialPurchaseCostCurrencyCode?.trim()
-        ? params.initialPurchaseCostCurrencyCode.trim().toUpperCase()
-        : null;
-
     statements.push(
       params.db
         .prepare(
@@ -360,6 +402,8 @@ export async function updateAccount(params: {
   accountKind?: string;
   balanceEnabled?: boolean;
   safetyMarginMinor?: number;
+  initialPurchaseCostMinor?: number | null;
+  initialPurchaseCostCurrencyCode?: string | null;
   isActive?: boolean;
   notes?: string;
   requestId: string;
@@ -373,7 +417,7 @@ export async function updateAccount(params: {
 > {
   const existing = await params.db
     .prepare(
-      `SELECT id, name, account_kind, balance_enabled, safety_margin_minor, is_active, notes, version
+      `SELECT id, name, account_kind, currency_code, balance_enabled, safety_margin_minor, is_active, notes, version
        FROM payment_accounts WHERE id = ? LIMIT 1`,
     )
     .bind(params.id)
@@ -381,6 +425,7 @@ export async function updateAccount(params: {
       id: string;
       name: string;
       account_kind: AccountKind;
+      currency_code: string;
       balance_enabled: number;
       safety_margin_minor: number;
       is_active: number;
@@ -414,46 +459,129 @@ export async function updateAccount(params: {
   const notes =
     params.notes !== undefined ? params.notes.trim().slice(0, 300) : existing.notes;
 
+  let initialLedgerIdToUpdate: string | null = null;
+  let updatedInitCostMinor: number | null = null;
+  let updatedInitCostCurrency: string | null = null;
+
+  if (params.initialPurchaseCostMinor !== undefined) {
+    const prefs = await readPreferences(params.db);
+    const baseCurrency = (prefs.baseCurrency || "CNY").toUpperCase();
+    if (existing.currency_code.toUpperCase() === baseCurrency) {
+      if (params.initialPurchaseCostMinor !== null) {
+        return {
+          ok: false,
+          code: "BAD_INPUT",
+          message: `本位币（${baseCurrency}）账户无需设置期初实付本位币金额。`,
+        };
+      }
+    } else if (params.initialPurchaseCostMinor !== null) {
+      if (
+        !Number.isSafeInteger(params.initialPurchaseCostMinor) ||
+        params.initialPurchaseCostMinor <= 0 ||
+        params.initialPurchaseCostMinor > MAX_SAFE_MINOR_AMOUNT
+      ) {
+        return {
+          ok: false,
+          code: "BAD_INPUT",
+          message: `期初实付 ${baseCurrency} 金额必须为大于 0 的整数。`,
+        };
+      }
+      const costCurrency = (
+        params.initialPurchaseCostCurrencyCode?.trim() || baseCurrency
+      ).toUpperCase();
+      if (costCurrency !== baseCurrency) {
+        return {
+          ok: false,
+          code: "BAD_INPUT",
+          message: `期初实付金额币种须为系统本位币 ${baseCurrency}。`,
+        };
+      }
+      const initLedger = await params.db
+        .prepare(
+          `SELECT id, signed_minor
+           FROM account_ledger
+           WHERE account_id = ? AND kind = 'initial'
+           LIMIT 1`,
+        )
+        .bind(params.id)
+        .first<{ id: string; signed_minor: number }>();
+      if (!initLedger || initLedger.signed_minor <= 0) {
+        return {
+          ok: false,
+          code: "UNPROCESSABLE_ENTITY",
+          message: "该账户没有正数期初余额记录，无法设置期初实付本位币金额。",
+        };
+      }
+      initialLedgerIdToUpdate = initLedger.id;
+      updatedInitCostMinor = params.initialPurchaseCostMinor;
+      updatedInitCostCurrency = baseCurrency;
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const guardId = crypto.randomUUID();
-  try {
-    await params.db.batch([
+  const batchStatements: D1PreparedStatement[] = [
+    params.db
+      .prepare(
+        `INSERT INTO _d1_guards (id, must_be_one)
+         SELECT ?, CASE WHEN (SELECT version FROM payment_accounts WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+      )
+      .bind(guardId, params.id, params.expectedVersion),
+    params.db
+      .prepare(
+        `UPDATE payment_accounts
+         SET name = ?, account_kind = ?, balance_enabled = ?,
+             safety_margin_minor = ?, is_active = ?, notes = ?,
+             version = version + 1, updated_at = ?
+         WHERE id = ? AND version = ?`,
+      )
+      .bind(
+        name,
+        accountKind,
+        balanceEnabled,
+        safetyMarginMinor,
+        isActive,
+        notes,
+        nowIso,
+        params.id,
+        params.expectedVersion,
+      ),
+  ];
+
+  if (initialLedgerIdToUpdate && updatedInitCostMinor !== null && updatedInitCostCurrency) {
+    batchStatements.push(
       params.db
         .prepare(
-          `INSERT INTO _d1_guards (id, must_be_one)
-           SELECT ?, CASE WHEN (SELECT version FROM payment_accounts WHERE id = ?) = ? THEN 1 ELSE 0 END`,
-        )
-        .bind(guardId, params.id, params.expectedVersion),
-      params.db
-        .prepare(
-          `UPDATE payment_accounts
-           SET name = ?, account_kind = ?, balance_enabled = ?,
-               safety_margin_minor = ?, is_active = ?, notes = ?,
-               version = version + 1, updated_at = ?
-           WHERE id = ? AND version = ?`,
+          `UPDATE account_ledger
+           SET purchase_cost_minor = ?, purchase_cost_currency_code = ?
+           WHERE id = ? AND account_id = ? AND kind = 'initial'`,
         )
         .bind(
-          name,
-          accountKind,
-          balanceEnabled,
-          safetyMarginMinor,
-          isActive,
-          notes,
-          nowIso,
+          updatedInitCostMinor,
+          updatedInitCostCurrency,
+          initialLedgerIdToUpdate,
           params.id,
-          params.expectedVersion,
         ),
-      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
-      prepareAuditStatement(params.db, {
-        actor: "owner",
-        action: "account.update",
-        entityType: "payment_account",
-        entityId: params.id,
-        summary: `更新账户：${name}`,
-        requestId: params.requestId,
-        createdAt: nowIso,
-      }),
-    ]);
+    );
+  }
+
+  batchStatements.push(
+    params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "account.update",
+      entityType: "payment_account",
+      entityId: params.id,
+      summary: initialLedgerIdToUpdate
+        ? `更新账户：${name}（同步更新期初实付成本）`
+        : `更新账户：${name}`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  );
+
+  try {
+    await params.db.batch(batchStatements);
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : "";
     if (msg.includes("check") || msg.includes("constraint")) {

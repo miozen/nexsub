@@ -392,6 +392,8 @@ describe("S03 Settlements, Concurrency, Idempotency, Claims, Multi-Currency & Re
       currencyCode: "USD",
       balanceEnabled: true,
       initialBalanceMinor: 10000, // 100.00 USD
+      initialPurchaseCostMinor: 72000, // 720.00 CNY
+      initialPurchaseCostCurrencyCode: "CNY",
       requestId: "req_usd_card",
     });
     if (!usdAcc.ok) throw new Error(usdAcc.message);

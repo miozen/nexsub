@@ -409,6 +409,9 @@ export interface PaymentAccountItem {
   currencyCode: string;
   balanceEnabled: boolean;
   currentBalanceMinor: number | null;
+  initialBalanceMinor: number | null;
+  initialPurchaseCostMinor: number | null;
+  initialPurchaseCostCurrencyCode: string | null;
   safetyMarginMinor: number;
   lowBalanceRemindDaysOverride: number | null;
   isActive: boolean;

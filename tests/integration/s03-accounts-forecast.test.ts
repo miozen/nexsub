@@ -27,6 +27,7 @@ import {
 } from "../../src/worker/db/settlements";
 import { buildReferenceSeedStatements } from "../../src/worker/db/seed";
 import { createSubscription } from "../../src/worker/db/subscriptions";
+import { readEffectiveCurrencyRates } from "../../src/worker/db/weightedRates";
 import type { WorkerBindings } from "../../src/worker/env";
 import { createApp } from "../../src/worker/http/app";
 
@@ -169,6 +170,8 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
       currencyCode: "PHP",
       balanceEnabled: true,
       initialBalanceMinor: 50000, // 500 PHP
+      initialPurchaseCostMinor: 6200, // 62 CNY
+      initialPurchaseCostCurrencyCode: "CNY",
       requestId: "req_php",
     });
     if (!phpAcc.ok) throw new Error(phpAcc.message);
@@ -387,6 +390,8 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
       currencyCode: "USD",
       balanceEnabled: true,
       initialBalanceMinor: 500,
+      initialPurchaseCostMinor: 3600,
+      initialPurchaseCostCurrencyCode: "CNY",
       requestId: "req_usd",
     });
     if (!cny.ok || !usd.ok) throw new Error("Account setup failed");
@@ -517,6 +522,8 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
           currencyCode: "INR",
           balanceEnabled: true,
           initialBalanceMinor: 50000,
+          initialPurchaseCostMinor: 4200,
+          initialPurchaseCostCurrencyCode: "CNY",
           safetyMarginMinor: 10000,
           notes: "印度区",
         }),
@@ -623,5 +630,153 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
       client.env,
     );
     expect(qrDel.status).toBe(200);
+  });
+
+  it("D291: enforces foreign initial base cost on create and supports editing initial base cost on existing foreign accounts", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    // 1. Foreign account with initialBalanceMinor > 0 without initialPurchaseCostMinor -> 400
+    const missingCostResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/accounts", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "USD 无期初成本",
+          accountKind: "wallet",
+          currencyCode: "USD",
+          balanceEnabled: true,
+          initialBalanceMinor: 10000,
+        }),
+      }),
+      client.env,
+    );
+    expect(missingCostResp.status).toBe(400);
+
+    // 2. Foreign account with initialBalanceMinor > 0 + CNY cost -> 201 and weighted rate immediately available
+    const createUsdResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/accounts", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "USD 钱包",
+          accountKind: "wallet",
+          currencyCode: "USD",
+          balanceEnabled: true,
+          initialBalanceMinor: 10000, // 100 USD
+          initialPurchaseCostMinor: 70000, // 700 CNY -> rate 7
+          initialPurchaseCostCurrencyCode: "CNY",
+        }),
+      }),
+      client.env,
+    );
+    expect(createUsdResp.status).toBe(201);
+    const usdId = ((await createUsdResp.json()) as ApiSuccess<{ accountId: string }>).data
+      .accountId;
+
+    const accountsBefore = await listAccounts(testEnv.DB);
+    const usdBefore = accountsBefore.find((a) => a.id === usdId);
+    expect(usdBefore?.initialBalanceMinor).toBe(10000);
+    expect(usdBefore?.initialPurchaseCostMinor).toBe(70000);
+    expect(usdBefore?.initialPurchaseCostCurrencyCode).toBe("CNY");
+
+    const ratesBefore = await readEffectiveCurrencyRates(testEnv.DB, "CNY");
+    expect(ratesBefore.rateMap.get("USD->CNY")).toBe("7");
+
+    // 3. Edit existing foreign account to update initialPurchaseCostMinor -> 720 CNY (rate 7.2), balance unchanged
+    const patchUsdResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/accounts/${usdId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 1,
+          initialPurchaseCostMinor: 72000,
+          initialPurchaseCostCurrencyCode: "CNY",
+        }),
+      }),
+      client.env,
+    );
+    expect(patchUsdResp.status).toBe(200);
+
+    const accountsAfter = await listAccounts(testEnv.DB);
+    const usdAfter = accountsAfter.find((a) => a.id === usdId);
+    expect(usdAfter?.currentBalanceMinor).toBe(10000);
+    expect(usdAfter?.initialPurchaseCostMinor).toBe(72000);
+    expect(usdAfter?.initialPurchaseCostCurrencyCode).toBe("CNY");
+
+    const ratesAfter = await readEffectiveCurrencyRates(testEnv.DB, "CNY");
+    expect(ratesAfter.rateMap.get("USD->CNY")).toBe("7.2");
+
+    // 4. Base currency (CNY) account needs no initialPurchaseCostMinor and rejects setting it on edit
+    const createCnyResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/accounts", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "人民币微信",
+          accountKind: "wallet",
+          currencyCode: "CNY",
+          balanceEnabled: true,
+          initialBalanceMinor: 50000,
+        }),
+      }),
+      client.env,
+    );
+    expect(createCnyResp.status).toBe(201);
+    const cnyId = ((await createCnyResp.json()) as ApiSuccess<{ accountId: string }>).data
+      .accountId;
+
+    const patchCnyResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/accounts/${cnyId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 1,
+          initialPurchaseCostMinor: 45000,
+          initialPurchaseCostCurrencyCode: "CNY",
+        }),
+      }),
+      client.env,
+    );
+    expect(patchCnyResp.status).toBe(400);
+
+    // 5. Foreign account created with 0 initial balance -> editing initialPurchaseCostMinor returns 422
+    const createZeroTryResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/accounts", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "TRY 空期初",
+          accountKind: "gift_card",
+          currencyCode: "TRY",
+          balanceEnabled: true,
+          initialBalanceMinor: 0,
+        }),
+      }),
+      client.env,
+    );
+    expect(createZeroTryResp.status).toBe(201);
+    const tryId = ((await createZeroTryResp.json()) as ApiSuccess<{ accountId: string }>).data
+      .accountId;
+
+    const patchTryResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/accounts/${tryId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 1,
+          initialPurchaseCostMinor: 10000,
+          initialPurchaseCostCurrencyCode: "CNY",
+        }),
+      }),
+      client.env,
+    );
+    expect(patchTryResp.status).toBe(422);
   });
 });
