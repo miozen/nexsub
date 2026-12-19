@@ -26,6 +26,7 @@ import { TelegramApiClient, type TelegramTransport } from "../telegram/client";
 import { prepareAuditStatement } from "./audit";
 import { verifyOwnerCurrentPassword } from "./auth";
 import { readInstallationState } from "./installation";
+import { buildReferenceSeedStatements } from "./seed";
 import { readTelegramConfig, resolveTelegramCredentials } from "./telegram";
 
 /**
@@ -941,4 +942,123 @@ export async function clearBackupAndRestoreLogs(params: {
   ]);
 
   return { deletedBackups, deletedRestores };
+}
+
+/**
+ * Controlled factory reset to clean initial state (D295):
+ * - Re-authenticates owner password + explicit confirmation
+ * - Clears all business data, QR assets, Telegram bot secrets/config/bindings, queues, and logs
+ * - Preserves owner_auth & active sessions so owner is never locked out
+ * - Re-seeds default preferences, telegram_config, notification_rules, message_templates & reference data
+ * - Bumps runtime_epoch so all legacy TG callback buttons fail immediately
+ */
+export async function resetSystemToInitialState(params: {
+  db: D1Database;
+  currentPassword: string;
+  confirmed: boolean;
+  requestId: string;
+}): Promise<
+  | { ok: true; previousEpoch: number; newEpoch: number }
+  | { ok: false; code: "BAD_INPUT" | "UNAUTHORIZED" | "INTERNAL_ERROR"; message: string }
+> {
+  if (!params.confirmed) {
+    return {
+      ok: false,
+      code: "BAD_INPUT",
+      message: "恢复初始状态必须明确传入确认标志 confirmed: true。",
+    };
+  }
+  if (!(await verifyOwnerCurrentPassword(params.db, params.currentPassword))) {
+    return { ok: false, code: "UNAUTHORIZED", message: "当前管理员密码校验失败。" };
+  }
+
+  const installRes = await readInstallationState(params.db);
+  if (installRes.status !== "connected" || !installRes.installation) {
+    return { ok: false, code: "INTERNAL_ERROR", message: "数据库安装状态异常。" };
+  }
+
+  const prevEpoch = installRes.installation.runtimeEpoch;
+  const nextEpoch = prevEpoch + 1;
+  const nowIso = new Date().toISOString();
+
+  const stmts: D1PreparedStatement[] = [
+    // Clear queues, tokens, secrets, logs, and QR assets (qr_assets before payment_channels!)
+    params.db.prepare(`DELETE FROM outbox_events`),
+    params.db.prepare(`DELETE FROM telegram_callback_tokens`),
+    params.db.prepare(`DELETE FROM telegram_bind_codes`),
+    params.db.prepare(`DELETE FROM reminder_dispatches`),
+    params.db.prepare(`DELETE FROM job_leases`),
+    params.db.prepare(`DELETE FROM job_runs`),
+    params.db.prepare(`DELETE FROM backup_records`),
+    params.db.prepare(`DELETE FROM restore_jobs`),
+    params.db.prepare(`DELETE FROM import_batches`),
+    params.db
+      .prepare(
+        `UPDATE telegram_bot_secrets
+         SET bot_token_enc = NULL, bot_token_hint = NULL, webhook_secret_enc = NULL, updated_at = ?
+         WHERE id = 1`,
+      )
+      .bind(nowIso),
+    params.db.prepare(`DELETE FROM qr_assets`),
+  ];
+
+  // Clear all business tables in reverse dependency order (child before parent)
+  for (let i = BACKUP_BUSINESS_TABLES.length - 1; i >= 0; i -= 1) {
+    const tbl = BACKUP_BUSINESS_TABLES[i];
+    if (tbl) {
+      stmts.push(params.db.prepare(`DELETE FROM ${tbl}`));
+    }
+  }
+
+  // Re-initialize default singletons & builtin reference data
+  stmts.push(
+    params.db
+      .prepare(`INSERT INTO preferences (id, updated_at) VALUES (1, ?)`)
+      .bind(nowIso),
+    params.db
+      .prepare(`INSERT INTO telegram_config (id, updated_at) VALUES (1, ?)`)
+      .bind(nowIso),
+    params.db
+      .prepare(`INSERT INTO notification_rules (id, updated_at) VALUES (1, ?)`)
+      .bind(nowIso),
+    params.db
+      .prepare(`INSERT INTO message_templates (id, updated_at) VALUES (1, ?)`)
+      .bind(nowIso),
+    params.db
+      .prepare(
+        `UPDATE backup_schedule_config
+         SET auto_backup_enabled = 0,
+             frequency = 'weekly',
+             last_sent_at = NULL,
+             last_status = NULL,
+             version = version + 1,
+             updated_at = ?
+         WHERE id = 1`,
+      )
+      .bind(nowIso),
+    ...buildReferenceSeedStatements(params.db),
+    params.db
+      .prepare(
+        `UPDATE installation
+         SET runtime_epoch = ?,
+             maintenance_mode = 0,
+             automation_paused = 0,
+             restore_state = 'normal',
+             updated_at = ?
+         WHERE id = 1`,
+      )
+      .bind(nextEpoch, nowIso),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "system.factory_reset",
+      entityType: "installation",
+      entityId: "1",
+      summary: `恢复系统至初始状态（清空全部业务数据与 Telegram 配置，代次 #${prevEpoch} -> #${nextEpoch}）`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  );
+
+  await params.db.batch(stmts);
+  return { ok: true, previousEpoch: prevEpoch, newEpoch: nextEpoch };
 }

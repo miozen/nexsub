@@ -4,6 +4,7 @@ import {
   createEncryptedBackupSnapshot,
   previewEncryptedRestore,
   readBackupModuleStatus,
+  resetSystemToInitialState,
   sendEncryptedBackupToAdminDm,
   updateBackupScheduleConfig,
 } from "../db/backup";
@@ -193,5 +194,38 @@ export function registerBackupAndRestoreRoutes(app: NexSubHonoApp): void {
       throw new AppHttpError(mapFailureCodeToStatus(res.code), res.code, res.message);
     }
     return c.json(successEnvelope(res.result, c.get("requestId")), 200);
+  });
+
+  app.post("/api/v1/system/reset", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: true });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const body = await parseJsonObject(c);
+    const currentPassword = readRequiredString(
+      body,
+      "currentPassword",
+      "currentPassword",
+    );
+    const confirmed = readOptionalBoolean(body, "confirmed") ?? false;
+
+    const res = await resetSystemToInitialState({
+      db,
+      currentPassword,
+      confirmed,
+      requestId: c.get("requestId"),
+    });
+    if (!res.ok) {
+      throw new AppHttpError(mapFailureCodeToStatus(res.code), res.code, res.message);
+    }
+    return c.json(
+      successEnvelope(
+        {
+          reset: true,
+          previousEpoch: res.previousEpoch,
+          newEpoch: res.newEpoch,
+        },
+        c.get("requestId"),
+      ),
+      200,
+    );
   });
 }

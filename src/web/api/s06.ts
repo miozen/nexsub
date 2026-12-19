@@ -44,6 +44,19 @@ export function clearBackupLogsApi(): Promise<{
   );
 }
 
+export function resetSystemToInitialApi(input: {
+  currentPassword: string;
+  confirmed: boolean;
+}): Promise<{ reset: boolean; previousEpoch: number; newEpoch: number }> {
+  return requestJson<{ reset: boolean; previousEpoch: number; newEpoch: number }>(
+    "/api/v1/system/reset",
+    {
+      method: "POST",
+      body: input,
+    },
+  );
+}
+
 export function previewRestoreApi(input: {
   backupBase64: string;
   keyPassphrase?: string;

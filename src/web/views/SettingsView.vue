@@ -55,6 +55,7 @@ import {
   commitRestoreApi,
   getBackupStatusApi,
   previewRestoreApi,
+  resetSystemToInitialApi,
   sendBackupToTelegramApi,
   updateBackupScheduleApi,
 } from "../api/s06";
@@ -229,6 +230,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   "backup.export": "导出全量备份",
   "backup.restore": "执行替换恢复",
   "backup.logs.clear": "清理备份恢复日志",
+  "system.factory_reset": "恢复系统初始状态",
 };
 
 function auditActionLabel(action: string): string {
@@ -757,6 +759,8 @@ const restoreFileInputRef = ref<HTMLInputElement | null>(null);
 const restorePreview = ref<RestorePreviewResult | null>(null);
 const restoreConfirmChecked = ref(false);
 const restoreConfirmPassword = ref("");
+const factoryResetPassword = ref("");
+const factoryResetConfirmed = ref(false);
 
 interface MergedBackupLogEntry {
   key: string;
@@ -966,6 +970,29 @@ async function handleCommitRestore(): Promise<void> {
     opsStatus.value = await getOpsStatus();
     return `恢复完成（批次 #${res.newEpoch}），已自动进入维护模式，核对无误后请手动退出。`;
   }, "替换式恢复已完成。");
+}
+
+async function handleFactoryReset(): Promise<void> {
+  if (
+    !window.confirm(
+      "高危确认：即将清空全部业务数据、二维码与 Telegram 机器人配置并恢复出厂初始状态（仅保留当前登录密码）。确定继续吗？",
+    )
+  ) {
+    return;
+  }
+  await runAction(async () => {
+    const res = await resetSystemToInitialApi({
+      currentPassword: factoryResetPassword.value,
+      confirmed: factoryResetConfirmed.value,
+    });
+    factoryResetPassword.value = "";
+    factoryResetConfirmed.value = false;
+    restorePreview.value = null;
+    restoreFileBase64.value = "";
+    emit("maintenanceChanged", false);
+    await loadAll();
+    return `系统已恢复至初始状态（新代次 #${res.newEpoch}），全部业务数据与 Telegram 配置已清空。`;
+  }, "系统已恢复至初始状态。");
 }
 
 function closeAllModals(): void {
@@ -1746,6 +1773,41 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- 恢复系统初始状态（高危操作） -->
+      <div class="card stack">
+        <div>
+          <h2 class="card-title">恢复系统初始状态</h2>
+          <p class="subtitle">
+            清空全部订阅、合租、成员、账单、资金流水、收款二维码、汇率及 Telegram 机器人配置与密钥，恢复默认设置与预置资料（仅保留当前管理员登录密码与会话）。操作不可撤销，建议先在上方导出备份。
+          </p>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>当前管理员密码</span>
+            <input
+              v-model="factoryResetPassword"
+              type="password"
+              autocomplete="current-password"
+              placeholder="输入当前管理员密码以验证身份"
+            />
+          </label>
+          <label class="checkbox-row">
+            <input v-model="factoryResetConfirmed" type="checkbox" />
+            <span>我已知晓将清空全部业务数据与 Telegram 配置并恢复出厂初始状态</span>
+          </label>
+        </div>
+        <div>
+          <button
+            class="button button-small button-danger"
+            type="button"
+            :disabled="saving || !factoryResetConfirmed || !factoryResetPassword"
+            @click="handleFactoryReset"
+          >
+            恢复系统初始状态
+          </button>
         </div>
       </div>
     </section>

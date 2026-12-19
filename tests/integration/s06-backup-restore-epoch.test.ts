@@ -633,4 +633,107 @@ describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace
     expect(afterClear.backups).toHaveLength(0);
     expect(afterClear.restores).toHaveLength(0);
   });
+
+  it("D295: factory resets all business data and Telegram config while preserving owner auth/session and re-seeding defaults", async () => {
+    const inst = await setupAuth();
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: inst.cookie,
+      "X-CSRF-Token": inst.csrf,
+    };
+
+    // Seed some business data + QR + telegram_bot_secrets
+    const sub = await createSubscription({
+      db: inst.env.DB,
+      name: "To Be Wiped Sub",
+      businessType: "personal",
+      billingMode: "one_time",
+      amountMinor: 2500,
+      currencyCode: "CNY",
+      anchorDate: "2026-07-01",
+      requestId: "req_reset_sub",
+    });
+    if (!sub.ok) throw new Error(sub.message);
+
+    await createQrAsset({
+      db: inst.env.DB,
+      label: "To Be Wiped QR",
+      contentType: "image/png",
+      imageBase64:
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      requestId: "req_reset_qr",
+    });
+
+    await inst.env.DB.prepare(
+      `UPDATE telegram_bot_secrets
+       SET bot_token_enc = 'enc_tok', bot_token_hint = '123...456', webhook_secret_enc = 'enc_sec', updated_at = '2026-12-19T00:00:00Z'
+       WHERE id = 1`,
+    ).run();
+
+    // Unconfirmed -> 400
+    const badConfirm = await inst.app.fetch(
+      new Request("https://nexsub.local/api/v1/system/reset", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ currentPassword: OWNER_PASSWORD, confirmed: false }),
+      }),
+      inst.env,
+    );
+    expect(badConfirm.status).toBe(400);
+
+    // Wrong password -> 401
+    const badPwd = await inst.app.fetch(
+      new Request("https://nexsub.local/api/v1/system/reset", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ currentPassword: "WrongPassword#123", confirmed: true }),
+      }),
+      inst.env,
+    );
+    expect(badPwd.status).toBe(401);
+
+    // Valid factory reset -> 200
+    const resetResp = await inst.app.fetch(
+      new Request("https://nexsub.local/api/v1/system/reset", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ currentPassword: OWNER_PASSWORD, confirmed: true }),
+      }),
+      inst.env,
+    );
+    expect(resetResp.status).toBe(200);
+    const resetBody = (await resetResp.json()) as ApiSuccess<{
+      reset: boolean;
+      previousEpoch: number;
+      newEpoch: number;
+    }>;
+    expect(resetBody.data.reset).toBe(true);
+    expect(resetBody.data.newEpoch).toBe(resetBody.data.previousEpoch + 1);
+
+    // Business tables & TG secrets wiped, builtin reference data re-seeded
+    const [subCnt, qrCnt, tgSecRow, curCnt] = await Promise.all([
+      inst.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM subscriptions`).first<{ cnt: number }>(),
+      inst.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM qr_assets`).first<{ cnt: number }>(),
+      inst.env.DB.prepare(
+        `SELECT bot_token_enc, webhook_secret_enc FROM telegram_bot_secrets WHERE id = 1`,
+      ).first<{ bot_token_enc: string | null; webhook_secret_enc: string | null }>(),
+      inst.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM reference_currencies`).first<{ cnt: number }>(),
+    ]);
+    expect(subCnt?.cnt).toBe(0);
+    expect(qrCnt?.cnt).toBe(0);
+    expect(tgSecRow?.bot_token_enc).toBeNull();
+    expect(tgSecRow?.webhook_secret_enc).toBeNull();
+    expect(curCnt?.cnt).toBeGreaterThanOrEqual(10);
+
+    // Existing owner session remains valid after reset
+    const sessResp = await inst.app.fetch(
+      new Request("https://nexsub.local/api/v1/auth/session", {
+        headers: { Cookie: inst.cookie },
+      }),
+      inst.env,
+    );
+    expect(sessResp.status).toBe(200);
+    const sessBody = (await sessResp.json()) as ApiSuccess<SessionStatusData>;
+    expect(sessBody.data.authenticated).toBe(true);
+  });
 });
