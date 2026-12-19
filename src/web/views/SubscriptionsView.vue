@@ -30,6 +30,7 @@ import {
   updateSubscriptionApi,
 } from "../api/s02";
 import { listAccountsApi } from "../api/s03";
+import DateInput from "../components/DateInput.vue";
 import FloatingNotice from "../components/FloatingNotice.vue";
 import LocalIcon from "../components/LocalIcon.vue";
 
@@ -665,11 +666,10 @@ onBeforeUnmount(() => {
                 暂停
               </button>
               <template v-if="sub.status === 'paused'">
-                <input
+                <DateInput
                   v-model="resumeDates[sub.id]"
-                  type="date"
                   title="恢复后账单日期"
-                  style="width: auto"
+                  style="width: 150px"
                   :disabled="props.maintenanceMode"
                 />
                 <button
@@ -844,9 +844,8 @@ onBeforeUnmount(() => {
 
               <label class="field">
                 <span>账单日期</span>
-                <input
+                <DateInput
                   v-model="form.anchorDate"
-                  type="date"
                   required
                   :disabled="props.maintenanceMode"
                 />
@@ -1032,18 +1031,16 @@ onBeforeUnmount(() => {
               </label>
               <label v-if="editingSub.billCount === 0" class="field">
                 <span>账单日期</span>
-                <input
+                <DateInput
                   v-model="editForm.anchorDate"
-                  type="date"
                   required
                   :disabled="props.maintenanceMode"
                 />
               </label>
               <label v-else class="field">
                 <span>调价改期生效日期</span>
-                <input
+                <DateInput
                   v-model="editForm.effectiveFrom"
-                  type="date"
                   required
                   :disabled="props.maintenanceMode"
                 />

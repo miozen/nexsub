@@ -8,6 +8,7 @@ import {
   listCars,
   listMemberships,
   updateCar,
+  updateCarMembership,
 } from "../db/cars";
 import {
   bindTgIdentityToMember,
@@ -404,6 +405,40 @@ export function registerCarsAndMembersRoutes(app: NexSubHonoApp): void {
       successEnvelope({ membershipId: result.membershipId }, c.get("requestId")),
       201,
     );
+  });
+
+  app.patch("/api/v1/memberships/:id", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const body = await parseJsonObject(c);
+    const expectedVersion = readOptionalInt(body, "expectedVersion");
+    if (expectedVersion === undefined) {
+      throw new AppHttpError(400, "BAD_INPUT", "缺少版本号 expectedVersion。");
+    }
+
+    const result = await updateCarMembership({
+      db,
+      membershipId: c.req.param("id"),
+      expectedVersion,
+      platformAccount: readOptionalString(body, "platformAccount"),
+      privateNote: readOptionalString(body, "privateNote"),
+      priceMinorOverride: readOptionalNullableInt(body, "priceMinorOverride"),
+      currencyOverride: readOptionalNullableString(body, "currencyOverride"),
+      cycleUnit: readOptionalString(body, "cycleUnit"),
+      cycleInterval: readOptionalInt(body, "cycleInterval"),
+      anchorDate: readOptionalString(body, "anchorDate"),
+      requestId: c.get("requestId"),
+    });
+
+    if (!result.ok) {
+      throw new AppHttpError(
+        mapFailureCodeToStatus(result.code),
+        result.code,
+        result.message,
+      );
+    }
+
+    return c.json(successEnvelope({ updated: true }, c.get("requestId")), 200);
   });
 
   app.post("/api/v1/memberships/:id/leave", async (c) => {

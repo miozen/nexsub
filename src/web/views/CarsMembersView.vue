@@ -46,10 +46,12 @@ import {
   unbindTgFromMemberApi,
   updateCarApi,
   updateMemberApi,
+  updateMembershipApi,
   updateSubscriptionApi,
 } from "../api/s02";
 import { listAccountsApi } from "../api/s03";
 import { listTelegramDiscoveriesApi, lookupTelegramMemberApi } from "../api/s04";
+import DateInput from "../components/DateInput.vue";
 import FloatingNotice from "../components/FloatingNotice.vue";
 import LocalIcon from "../components/LocalIcon.vue";
 
@@ -94,7 +96,8 @@ const todayStr = new Intl.DateTimeFormat("en-CA", {
   month: "2-digit",
   day: "2-digit",
 }).format(new Date());
-const leaveDates = reactive<Record<string, string>>({});
+const leavingMembership = ref<MembershipItem | null>(null);
+const leaveModalDate = ref(todayStr);
 const joinedResumeDates = reactive<Record<string, string>>({});
 
 // --- 1. 我开的车（一步建车 + 上车）---
@@ -108,6 +111,7 @@ const carForm = reactive({
   defaultCycleUnit: "month" as CycleUnit,
   defaultCycleInterval: 1,
   defaultAnchorDate: todayStr,
+  trustModeOverride: "" as "" | "trust" | "review",
   notes: "",
 });
 const initialMembers = ref<InitialMemberDraft[]>([]);
@@ -145,6 +149,26 @@ function removeInitialMemberRow(index: number): void {
   initialMembers.value.splice(index, 1);
 }
 
+interface EditMemberDraft {
+  id: string;
+  version: number;
+  memberId: string;
+  memberDisplayName: string;
+  platformAccount: string;
+  origPlatformAccount: string;
+  privateNote: string;
+  origPrivateNote: string;
+  priceOverrideInput: string;
+  origPriceOverrideInput: string;
+  cycleUnit: CycleUnit;
+  origCycleUnit: CycleUnit;
+  cycleInterval: number;
+  origCycleInterval: number;
+  nextBillDate: string;
+  origNextBillDate: string;
+  hasSchedule: boolean;
+}
+
 // 编辑合租车
 const editingCarId = ref<string | null>(null);
 const editCarForm = reactive({
@@ -160,6 +184,21 @@ const editCarForm = reactive({
   trustModeOverride: "" as "" | "trust" | "review",
   notes: "",
 });
+const editCarMembers = ref<EditMemberDraft[]>([]);
+const editCarNewMembers = ref<InitialMemberDraft[]>([]);
+
+function addEditCarMemberRow(): void {
+  const totalCount = editCarMembers.value.length + editCarNewMembers.value.length;
+  if (totalCount >= editCarForm.memberCapacity) {
+    errorMessage.value = `车友席位为 ${editCarForm.memberCapacity}，不能超过可用车友席位。`;
+    return;
+  }
+  editCarNewMembers.value.push(createInitialMemberDraft());
+}
+
+function removeEditCarMemberRow(index: number): void {
+  editCarNewMembers.value.splice(index, 1);
+}
 
 function handleEditTotalCapacityChange(): void {
   if (
@@ -510,11 +549,6 @@ async function loadAll(): Promise<void> {
     refData.value = r;
     accounts.value = accts;
     tgDiscoveries.value = disc;
-    for (const item of ms) {
-      if (!leaveDates[item.id]) {
-        leaveDates[item.id] = todayStr;
-      }
-    }
     for (const sub of s) {
       if (!joinedResumeDates[sub.id]) {
         joinedResumeDates[sub.id] = todayStr;
@@ -562,7 +596,7 @@ async function resolveMemberId(
   return created.id;
 }
 
-// --- 1. 一步新建合租车 + 合组成员 ---
+// --- 1. 一步新建合租车 + 合租成员 ---
 async function handleCreateCar(): Promise<void> {
   errorMessage.value = null;
   notice.value = null;
@@ -580,7 +614,7 @@ async function handleCreateCar(): Promise<void> {
     return;
   }
   if (initialMembers.value.length > carForm.memberCapacity) {
-    errorMessage.value = `合组成员人数 (${initialMembers.value.length}) 不能超过车友席位 (${carForm.memberCapacity})。`;
+    errorMessage.value = `合租成员人数 (${initialMembers.value.length}) 不能超过车友席位 (${carForm.memberCapacity})。`;
     return;
   }
 
@@ -602,12 +636,12 @@ async function handleCreateCar(): Promise<void> {
         ? row.memberId
         : row.newMemberName.trim().toLowerCase();
     if (!label) {
-      errorMessage.value = "请为每位合组成员选择已有成员或填写新成员名称。";
+      errorMessage.value = "请为每位合租成员选择已有成员或填写新成员名称。";
       return;
     }
     const dedupKey = `${row.memberMode}:${label}`;
     if (seenKeys.has(dedupKey)) {
-      errorMessage.value = "合组成员列表中存在重复成员，请检查。";
+      errorMessage.value = "合租成员列表中存在重复成员，请检查。";
       return;
     }
     seenKeys.add(dedupKey);
@@ -638,6 +672,7 @@ async function handleCreateCar(): Promise<void> {
       defaultCycleUnit: carForm.defaultCycleUnit,
       defaultCycleInterval: carForm.defaultCycleInterval,
       defaultAnchorDate: carForm.defaultAnchorDate || null,
+      trustModeOverride: carForm.trustModeOverride || null,
       notes: carForm.notes,
     });
 
@@ -675,12 +710,13 @@ async function handleCreateCar(): Promise<void> {
     carForm.defaultCycleUnit = "month";
     carForm.defaultCycleInterval = 1;
     carForm.defaultAnchorDate = todayStr;
+    carForm.trustModeOverride = "";
     carForm.notes = "";
     initialMembers.value = [];
     showCreateCarModal.value = false;
     notice.value =
       joinedCount > 0
-        ? `合租车已创建，并完成 ${joinedCount} 位合组成员登记。`
+        ? `合租车已创建，并完成 ${joinedCount} 位合租成员登记。`
         : "合租车已创建。";
     await loadAll();
   } catch (err) {
@@ -713,6 +749,42 @@ function openEditCar(car: CarItem): void {
   editCarForm.defaultAnchorDate = car.defaultAnchorDate ?? todayStr;
   editCarForm.trustModeOverride = car.trustModeOverride ?? "";
   editCarForm.notes = car.notes;
+
+  const activeMs = memberships.value.filter(
+    (m) => m.carId === car.id && m.status !== "ended",
+  );
+  editCarMembers.value = activeMs.map((m) => {
+    const priceStr =
+      m.priceMinorOverride !== null
+        ? formatMinorToInputString(
+            m.priceMinorOverride,
+            getMinorUnits(m.currencyOverride ?? car.currencyCode),
+          )
+        : "";
+    const unit = (m.schedule?.cycleUnit ?? car.defaultCycleUnit) as CycleUnit;
+    const interval = m.schedule?.cycleInterval ?? car.defaultCycleInterval;
+    const nextDate = m.schedule?.nextStartDate ?? m.schedule?.anchorDate ?? car.defaultAnchorDate ?? todayStr;
+    return {
+      id: m.id,
+      version: m.version,
+      memberId: m.memberId,
+      memberDisplayName: m.memberDisplayName,
+      platformAccount: m.platformAccount,
+      origPlatformAccount: m.platformAccount,
+      privateNote: m.privateNote,
+      origPrivateNote: m.privateNote,
+      priceOverrideInput: priceStr,
+      origPriceOverrideInput: priceStr,
+      cycleUnit: unit,
+      origCycleUnit: unit,
+      cycleInterval: interval,
+      origCycleInterval: interval,
+      nextBillDate: nextDate,
+      origNextBillDate: nextDate,
+      hasSchedule: Boolean(m.schedule),
+    };
+  });
+  editCarNewMembers.value = [];
 }
 
 async function handleSaveCarEdit(): Promise<void> {
@@ -736,13 +808,113 @@ async function handleSaveCarEdit(): Promise<void> {
     errorMessage.value = `车友席位须为 1 至总车位（${editCarForm.totalCapacity}）之间的整数。`;
     return;
   }
+  const totalMemberCount = editCarMembers.value.length + editCarNewMembers.value.length;
+  if (totalMemberCount > editCarForm.memberCapacity) {
+    errorMessage.value = `合租成员人数 (${totalMemberCount}) 不能超过车友席位 (${editCarForm.memberCapacity})。`;
+    return;
+  }
+  const carMinorUnits = getMinorUnits(editCarForm.currencyCode);
   const parsedPrice = parseDisplayAmountToMinor(
     editCarForm.defaultAmountInput,
-    getMinorUnits(editCarForm.currencyCode),
+    carMinorUnits,
   );
   if (!parsedPrice.ok) {
     errorMessage.value = parsedPrice.message;
     return;
+  }
+
+  // 校验在车成员改动
+  const memberPayloads: Array<{
+    id: string;
+    payload: Parameters<typeof updateMembershipApi>[1];
+  }> = [];
+  for (const row of editCarMembers.value) {
+    const trimmedPrice = row.priceOverrideInput.trim();
+    let priceMinorOverride: number | null | undefined = undefined;
+    if (trimmedPrice !== row.origPriceOverrideInput.trim()) {
+      if (!trimmedPrice) {
+        priceMinorOverride = null;
+      } else {
+        const parsed = parseDisplayAmountToMinor(trimmedPrice, carMinorUnits);
+        if (!parsed.ok) {
+          errorMessage.value = `成员「${row.memberDisplayName}」单独单价无效：${parsed.message}`;
+          return;
+        }
+        priceMinorOverride = parsed.minor;
+      }
+    }
+
+    const scheduleChanged =
+      row.hasSchedule &&
+      (row.cycleUnit !== row.origCycleUnit ||
+        row.cycleInterval !== row.origCycleInterval ||
+        row.nextBillDate !== row.origNextBillDate);
+    if (scheduleChanged) {
+      if (!Number.isInteger(row.cycleInterval) || row.cycleInterval < 1 || row.cycleInterval > 120) {
+        errorMessage.value = `成员「${row.memberDisplayName}」收款间隔须为 1–120 的整数。`;
+        return;
+      }
+      if (!isValidIsoDate(row.nextBillDate)) {
+        errorMessage.value = `成员「${row.memberDisplayName}」下次账单日期格式须为 YYYY-MM-DD。`;
+        return;
+      }
+    }
+
+    const changed =
+      row.platformAccount.trim() !== row.origPlatformAccount.trim() ||
+      row.privateNote.trim() !== row.origPrivateNote.trim() ||
+      priceMinorOverride !== undefined ||
+      scheduleChanged;
+    if (changed) {
+      memberPayloads.push({
+        id: row.id,
+        payload: {
+          expectedVersion: row.version,
+          platformAccount: row.platformAccount.trim(),
+          privateNote: row.privateNote.trim(),
+          ...(priceMinorOverride !== undefined ? { priceMinorOverride } : {}),
+          ...(scheduleChanged
+            ? {
+                cycleUnit: row.cycleUnit,
+                cycleInterval: row.cycleInterval,
+                anchorDate: row.nextBillDate,
+              }
+            : {}),
+        },
+      });
+    }
+  }
+
+  // 校验新添加成员
+  const seenKeys = new Set<string>(editCarMembers.value.map((m) => `id:${m.memberId}`));
+  const parsedNewCustomAmounts: Array<number | null> = [];
+  for (const row of editCarNewMembers.value) {
+    const dedupKey =
+      row.memberMode === "existing"
+        ? `id:${row.memberId}`
+        : `name:${row.newMemberName.trim().toLowerCase()}`;
+    if (
+      (row.memberMode === "existing" && !row.memberId) ||
+      (row.memberMode === "new" && !row.newMemberName.trim())
+    ) {
+      errorMessage.value = "请为每位新增合租成员选择已有成员或填写新成员名称。";
+      return;
+    }
+    if (seenKeys.has(dedupKey)) {
+      errorMessage.value = "合租成员列表中存在重复成员，请检查。";
+      return;
+    }
+    seenKeys.add(dedupKey);
+    if (row.joinChargeMode === "custom") {
+      const p = parseDisplayAmountToMinor(row.joinCustomAmountInput, carMinorUnits);
+      if (!p.ok) {
+        errorMessage.value = p.message;
+        return;
+      }
+      parsedNewCustomAmounts.push(p.minor);
+    } else {
+      parsedNewCustomAmounts.push(null);
+    }
   }
 
   saving.value = true;
@@ -762,11 +934,48 @@ async function handleSaveCarEdit(): Promise<void> {
       trustModeOverride: editCarForm.trustModeOverride || null,
       notes: editCarForm.notes,
     });
-    notice.value = `已保存合租车「${editCarForm.title}」的更新。`;
+
+    for (const item of memberPayloads) {
+      await updateMembershipApi(item.id, item.payload);
+    }
+
+    let currentCarVersion = editCarForm.version + 1;
+    let joinedCount = 0;
+    for (let i = 0; i < editCarNewMembers.value.length; i += 1) {
+      const row = editCarNewMembers.value[i];
+      if (!row) continue;
+      const memberId = await resolveMemberId(
+        row.memberMode,
+        row.memberId,
+        row.newMemberName,
+      );
+      await joinCarMemberApi(id, {
+        memberId,
+        platformAccount: row.platformAccount,
+        privateNote: row.privateNote,
+        startDate: row.startDate,
+        joinChargeMode: row.joinChargeMode,
+        joinCustomAmountMinor: parsedNewCustomAmounts[i] ?? null,
+        cycleUnit: editCarForm.defaultCycleUnit,
+        cycleInterval: editCarForm.defaultCycleInterval,
+        priceConfirmed: true,
+        expectedCarVersion: currentCarVersion,
+      });
+      currentCarVersion += 1;
+      joinedCount += 1;
+    }
+
+    const parts: string[] = [`已保存合租车「${editCarForm.title}」`];
+    if (memberPayloads.length > 0) parts.push(`更新 ${memberPayloads.length} 位成员`);
+    if (joinedCount > 0) parts.push(`新增 ${joinedCount} 位成员`);
+    notice.value = `${parts.join("，")}。`;
     editingCarId.value = null;
+    editCarMembers.value = [];
+    editCarNewMembers.value = [];
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "保存合租车失败。";
+    await loadAll();
   } finally {
     saving.value = false;
   }
@@ -865,23 +1074,34 @@ async function handleCarJoinSubmit(car: CarItem): Promise<void> {
   }
 }
 
-async function handleLeave(mship: MembershipItem): Promise<void> {
-  if (!window.confirm(`确定为成员「${mship.memberDisplayName}」办理下车吗？`)) {
+function openLeaveModal(mship: MembershipItem): void {
+  errorMessage.value = null;
+  notice.value = null;
+  leavingMembership.value = mship;
+  leaveModalDate.value = mship.leaveEffectiveDate || todayStr;
+}
+
+async function handleConfirmLeave(): Promise<void> {
+  const mship = leavingMembership.value;
+  if (!mship) return;
+  const effective = leaveModalDate.value.trim() || todayStr;
+  if (!isValidIsoDate(effective)) {
+    errorMessage.value = "下车生效日期格式须为 YYYY-MM-DD。";
     return;
   }
   saving.value = true;
   errorMessage.value = null;
   notice.value = null;
   try {
-    const effective = leaveDates[mship.id] || todayStr;
     const res = await leaveCarMemberApi(
       mship.id,
       effective,
       mship.version,
     );
+    leavingMembership.value = null;
     notice.value = res.immediate
-      ? "已立即下车并释放席位。"
-      : `已设置计划下车日期（${effective}）。`;
+      ? `成员「${mship.memberDisplayName}」已立即下车并释放席位。`
+      : `已为「${mship.memberDisplayName}」设置计划下车日期（${effective}）。`;
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "下车操作失败。";
@@ -1507,18 +1727,11 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <div v-if="ms.status !== 'ended'" class="row-gap">
-                  <input
-                    v-model="leaveDates[ms.id]"
-                    type="date"
-                    title="下车生效日期"
-                    style="width: auto"
-                    :disabled="props.maintenanceMode"
-                  />
                   <button
                     class="button button-small button-warn"
                     type="button"
                     :disabled="saving || props.maintenanceMode"
-                    @click="handleLeave(ms)"
+                    @click="openLeaveModal(ms)"
                   >
                     下车
                   </button>
@@ -1616,11 +1829,10 @@ onBeforeUnmount(() => {
                   暂停
                 </button>
                 <template v-if="sub.status === 'paused'">
-                  <input
+                  <DateInput
                     v-model="joinedResumeDates[sub.id]"
-                    type="date"
                     title="恢复后账单日期"
-                    style="width: auto"
+                    style="width: 150px"
                     :disabled="props.maintenanceMode"
                   />
                   <button
@@ -1753,7 +1965,7 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
-    <!-- 弹窗 0A：新建合租车（含同步登记合组成员） -->
+    <!-- 弹窗 0A：新建合租车（含同步登记合租成员） -->
     <div
       v-if="showCreateCarModal"
       class="modal-backdrop"
@@ -1789,7 +2001,7 @@ onBeforeUnmount(() => {
 
         <form v-else class="modal-body" @submit.prevent="handleCreateCar">
           <div class="form-section">
-            <h4 class="form-section-title">基本信息</h4>
+            <h4 class="form-section-title">基本信息与确认模式</h4>
             <div class="form-grid">
               <label class="field">
                 <span>关联订阅</span>
@@ -1813,6 +2025,14 @@ onBeforeUnmount(() => {
                   placeholder="例如 Apple One 季度车"
                   :disabled="props.maintenanceMode"
                 />
+              </label>
+              <label class="field">
+                <span>付款确认模式</span>
+                <select v-model="carForm.trustModeOverride" :disabled="props.maintenanceMode">
+                  <option value="">跟随系统默认</option>
+                  <option value="trust">自助确认（免审核）</option>
+                  <option value="review">先报后审（需审核）</option>
+                </select>
               </label>
             </div>
           </div>
@@ -1870,9 +2090,8 @@ onBeforeUnmount(() => {
               </label>
               <label class="field">
                 <span>合租车账单日期</span>
-                <input
+                <DateInput
                   v-model="carForm.defaultAnchorDate"
-                  type="date"
                   required
                   :disabled="props.maintenanceMode"
                 />
@@ -1906,7 +2125,7 @@ onBeforeUnmount(() => {
 
           <div class="form-section">
             <div class="row-between">
-              <h4 class="form-section-title">合组成员（可选，共 {{ initialMembers.length }} 位）</h4>
+              <h4 class="form-section-title">合租成员（可选，共 {{ initialMembers.length }} 位）</h4>
               <button
                 class="button button-small button-ghost"
                 type="button"
@@ -1917,7 +2136,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <div v-if="initialMembers.length === 0" class="muted small">
-              可在建车时一并登记合组成员（默认对齐合租车账单日统一收款），也可创建后在车卡内随时添加。
+              可在建车时一并登记合租成员（默认对齐合租车账单日统一收款），也可创建后在编辑弹窗或车卡内随时添加。
             </div>
             <div
               v-for="(row, idx) in initialMembers"
@@ -1978,9 +2197,8 @@ onBeforeUnmount(() => {
                 </label>
                 <label class="field">
                   <span>上车日期</span>
-                  <input
+                  <DateInput
                     v-model="row.startDate"
-                    type="date"
                     required
                     :disabled="props.maintenanceMode"
                   />
@@ -2164,9 +2382,8 @@ onBeforeUnmount(() => {
               </label>
               <label class="field">
                 <span>账单日期</span>
-                <input
+                <DateInput
                   v-model="joinedForm.anchorDate"
-                  type="date"
                   required
                   :disabled="props.maintenanceMode"
                 />
@@ -2317,9 +2534,8 @@ onBeforeUnmount(() => {
             <div class="form-grid">
               <label class="field">
                 <span>上车日期</span>
-                <input
+                <DateInput
                   v-model="carJoinForm.startDate"
-                  type="date"
                   required
                   :disabled="props.maintenanceMode"
                 />
@@ -2409,6 +2625,10 @@ onBeforeUnmount(() => {
           <div class="form-section">
             <h4 class="form-section-title">基本信息与确认模式</h4>
             <div class="form-grid">
+              <div class="field">
+                <span>关联订阅</span>
+                <div class="field-static">{{ editingCar.subscriptionName }}</div>
+              </div>
               <label class="field">
                 <span>合租车名称</span>
                 <input v-model="editCarForm.title" required :disabled="props.maintenanceMode" />
@@ -2475,9 +2695,8 @@ onBeforeUnmount(() => {
               </label>
               <label class="field">
                 <span>合租车账单日期</span>
-                <input
+                <DateInput
                   v-model="editCarForm.defaultAnchorDate"
-                  type="date"
                   required
                   :disabled="props.maintenanceMode"
                 />
@@ -2508,6 +2727,190 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+
+          <div class="form-section">
+            <div class="row-between">
+              <h4 class="form-section-title">
+                合租成员（共 {{ editCarMembers.length + editCarNewMembers.length }} 位）
+              </h4>
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                :disabled="props.maintenanceMode || editCarMembers.length + editCarNewMembers.length >= editCarForm.memberCapacity"
+                @click="addEditCarMemberRow"
+              >
+                + 添加成员
+              </button>
+            </div>
+            <div
+              v-if="editCarMembers.length === 0 && editCarNewMembers.length === 0"
+              class="muted small"
+            >
+              当前暂无在车成员，可点击右侧「+ 添加成员」直接上车。
+            </div>
+            <div
+              v-for="(mRow, idx) in editCarMembers"
+              :key="mRow.id"
+              class="car-card"
+            >
+              <div class="row-between">
+                <strong class="small">成员 #{{ idx + 1 }} · {{ mRow.memberDisplayName }}</strong>
+                <span class="muted small">单价留空跟随车价（改价改期仅影响后续未出账单）</span>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>平台账号</span>
+                  <input
+                    v-model="mRow.platformAccount"
+                    placeholder="例如 member@gmail.com（选填）"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>单独单价（选填，留空跟随车价）</span>
+                  <input
+                    v-model="mRow.priceOverrideInput"
+                    type="text"
+                    inputmode="decimal"
+                    :placeholder="`默认 ${editCarForm.defaultAmountInput} ${editCarForm.currencyCode}`"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label v-if="mRow.hasSchedule" class="field">
+                  <span>下次账单日</span>
+                  <DateInput
+                    v-model="mRow.nextBillDate"
+                    required
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label v-if="mRow.hasSchedule" class="field">
+                  <span>收款周期单位</span>
+                  <select v-model="mRow.cycleUnit" :disabled="props.maintenanceMode">
+                    <option value="day">天</option>
+                    <option value="week">周</option>
+                    <option value="month">月</option>
+                    <option value="quarter">季</option>
+                    <option value="year">年</option>
+                  </select>
+                </label>
+                <label v-if="mRow.hasSchedule" class="field">
+                  <span>收款间隔（每 {{ mRow.cycleInterval }} {{ formatCycleUnit(mRow.cycleUnit) }}）</span>
+                  <input
+                    v-model.number="mRow.cycleInterval"
+                    type="number"
+                    min="1"
+                    max="120"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>备注</span>
+                  <input
+                    v-model="mRow.privateNote"
+                    placeholder="例如 微信联系（选填）"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div
+              v-for="(row, idx) in editCarNewMembers"
+              :key="row.key"
+              class="car-card"
+            >
+              <div class="row-between">
+                <strong class="small">新增成员 #{{ idx + 1 }}</strong>
+                <button
+                  class="floating-toast-close"
+                  type="button"
+                  aria-label="移除该行新增成员"
+                  @click="removeEditCarMemberRow(idx)"
+                >
+                  ✕
+                </button>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>选择方式</span>
+                  <select v-model="row.memberMode" :disabled="props.maintenanceMode">
+                    <option v-if="hasSelectableMembers" value="existing">选择已有 / TG 登记成员</option>
+                    <option value="new">直接输入新成员</option>
+                  </select>
+                </label>
+                <label v-if="row.memberMode === 'existing'" class="field">
+                  <span>选择成员</span>
+                  <select v-model="row.memberId" required :disabled="props.maintenanceMode">
+                    <option value="">请选择成员</option>
+                    <optgroup v-if="activeMembers.length > 0" label="成员通讯录">
+                      <option v-for="m in activeMembers" :key="m.id" :value="m.id">
+                        {{ m.displayName }}{{ m.tgIdentity ? " (已绑 TG)" : "" }}
+                      </option>
+                    </optgroup>
+                    <optgroup v-if="unboundTgDiscoveries.length > 0" label="TG 自助登记成员（上车自动建档绑定）">
+                      <option v-for="d in unboundTgDiscoveries" :key="d.id" :value="`tg:${d.id}`">
+                        {{ d.tgDisplayName || d.tgUserId }}{{ d.tgUsername ? ` (@${d.tgUsername})` : "" }}
+                      </option>
+                    </optgroup>
+                  </select>
+                </label>
+                <label v-else class="field">
+                  <span>新成员名称</span>
+                  <input
+                    v-model="row.newMemberName"
+                    required
+                    placeholder="例如 小明"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>平台账号</span>
+                  <input
+                    v-model="row.platformAccount"
+                    placeholder="例如 member@gmail.com（选填）"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>上车日期</span>
+                  <DateInput
+                    v-model="row.startDate"
+                    required
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>首期收费方式</span>
+                  <select v-model="row.joinChargeMode" :disabled="props.maintenanceMode">
+                    <option value="next_cycle">下期开始计费</option>
+                    <option value="full_current">本期全额计费</option>
+                    <option value="custom">自定义首期金额</option>
+                  </select>
+                </label>
+                <label v-if="row.joinChargeMode === 'custom'" class="field">
+                  <span>自定义首期金额</span>
+                  <input
+                    v-model="row.joinCustomAmountInput"
+                    type="text"
+                    inputmode="decimal"
+                    required
+                    placeholder="例如 10 或 12.5"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+                <label class="field">
+                  <span>备注</span>
+                  <input
+                    v-model="row.privateNote"
+                    placeholder="例如 微信联系（选填）"
+                    :disabled="props.maintenanceMode"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
+
           <div class="form-section">
             <h4 class="form-section-title">备注信息</h4>
             <label class="field">
@@ -2813,18 +3216,16 @@ onBeforeUnmount(() => {
               </label>
               <label v-if="editingJoinedSub.billCount === 0" class="field">
                 <span>账单日期</span>
-                <input
+                <DateInput
                   v-model="editJoinedForm.anchorDate"
-                  type="date"
                   required
                   :disabled="props.maintenanceMode"
                 />
               </label>
               <label v-else class="field">
                 <span>调价改期生效日期</span>
-                <input
+                <DateInput
                   v-model="editJoinedForm.effectiveFrom"
-                  type="date"
                   required
                   :disabled="props.maintenanceMode"
                 />
@@ -2888,6 +3289,58 @@ onBeforeUnmount(() => {
               class="button button-small button-ghost"
               type="button"
               @click="editingJoinedId = null"
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 5：成员办理下车确认 -->
+    <div
+      v-if="leavingMembership"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="leavingMembership = null"
+    >
+      <div class="modal-dialog" style="max-width: 440px">
+        <div class="modal-header">
+          <h3 class="card-title">办理下车：{{ leavingMembership.memberDisplayName }}</h3>
+          <button
+            class="floating-toast-close"
+            type="button"
+            aria-label="关闭办理下车弹窗"
+            @click="leavingMembership = null"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="modal-body" @submit.prevent="handleConfirmLeave">
+          <p class="muted small" style="margin: 0">
+            选择当天或过去日期将立即下车并释放车位；选择未来日期将设为计划下车（不会自动踢出平台账号）。
+          </p>
+          <label class="field">
+            <span>下车生效日期 *</span>
+            <DateInput
+              v-model="leaveModalDate"
+              required
+              :disabled="props.maintenanceMode"
+            />
+          </label>
+          <div class="actions-row">
+            <button
+              class="button button-small button-warn"
+              type="submit"
+              :disabled="saving || props.maintenanceMode"
+            >
+              {{ saving ? "处理中..." : "确认下车" }}
+            </button>
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              @click="leavingMembership = null"
             >
               取消
             </button>

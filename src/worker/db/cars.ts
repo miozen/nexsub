@@ -1393,3 +1393,233 @@ export async function confirmMembershipPlatformRemoval(params: {
 
   return { ok: true };
 }
+
+export async function updateCarMembership(params: {
+  db: D1Database;
+  membershipId: string;
+  expectedVersion: number;
+  platformAccount?: string;
+  privateNote?: string;
+  priceMinorOverride?: number | null;
+  currencyOverride?: string | null;
+  cycleUnit?: string;
+  cycleInterval?: number;
+  anchorDate?: string;
+  requestId: string;
+}): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      code: "BAD_INPUT" | "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY";
+      message: string;
+    }
+> {
+  const existing = await params.db
+    .prepare(
+      `SELECT ms.id, ms.car_id, ms.member_id, ms.platform_account, ms.private_note,
+              ms.price_minor_override, ms.currency_override, ms.status, ms.version,
+              m.display_name AS member_name,
+              cs.id AS schedule_id, cs.anchor_date, cs.cycle_unit, cs.cycle_interval, cs.next_index
+       FROM memberships ms
+       INNER JOIN members m ON m.id = ms.member_id
+       LEFT JOIN cycle_schedules cs ON cs.subject_type = 'membership' AND cs.subject_id = ms.id
+       WHERE ms.id = ? LIMIT 1`,
+    )
+    .bind(params.membershipId)
+    .first<{
+      id: string;
+      car_id: string;
+      member_id: string;
+      platform_account: string;
+      private_note: string;
+      price_minor_override: number | null;
+      currency_override: string | null;
+      status: MembershipStatus;
+      version: number;
+      member_name: string;
+      schedule_id: string | null;
+      anchor_date: string | null;
+      cycle_unit: CycleUnit | null;
+      cycle_interval: number | null;
+      next_index: number | null;
+    }>();
+
+  if (!existing) {
+    return { ok: false, code: "NOT_FOUND", message: "合租成员记录不存在。" };
+  }
+  if (existing.status === "ended") {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "已下车的成员记录不可编辑。" };
+  }
+  if (existing.version !== params.expectedVersion) {
+    return { ok: false, code: "CONFLICT", message: "合租成员版本冲突，请刷新重试。" };
+  }
+
+  const platformAccount =
+    params.platformAccount !== undefined
+      ? params.platformAccount.trim().slice(0, 120)
+      : existing.platform_account;
+  const privateNote =
+    params.privateNote !== undefined
+      ? params.privateNote.trim().slice(0, 300)
+      : existing.private_note;
+
+  const priceMinorOverride =
+    params.priceMinorOverride !== undefined
+      ? params.priceMinorOverride
+      : existing.price_minor_override;
+  if (priceMinorOverride !== null && !validateMinorAmount(priceMinorOverride)) {
+    return { ok: false, code: "BAD_INPUT", message: "成员单独单价不合法。" };
+  }
+
+  let currencyOverride =
+    params.currencyOverride !== undefined
+      ? params.currencyOverride?.trim().toUpperCase() || null
+      : existing.currency_override;
+  if (priceMinorOverride === null && params.currencyOverride === undefined) {
+    // Clearing price override also clears stale currency override unless explicitly set
+    currencyOverride = null;
+  }
+  if (currencyOverride !== null) {
+    const curRow = await params.db
+      .prepare(`SELECT code FROM reference_currencies WHERE code = ? LIMIT 1`)
+      .bind(currencyOverride)
+      .first<{ code: string }>();
+    if (!curRow) {
+      return {
+        ok: false,
+        code: "UNPROCESSABLE_ENTITY",
+        message: `币种 ${currencyOverride} 不存在。`,
+      };
+    }
+  }
+
+  const hasSchedulePatch =
+    params.cycleUnit !== undefined ||
+    params.cycleInterval !== undefined ||
+    params.anchorDate !== undefined;
+
+  let nextScheduleUpdate: {
+    scheduleId: string;
+    anchorDate: string;
+    cycleUnit: CycleUnit;
+    cycleInterval: number;
+    nextIndex: number;
+  } | null = null;
+
+  if (hasSchedulePatch && existing.schedule_id && existing.anchor_date && existing.cycle_unit) {
+    const nextUnit = params.cycleUnit ?? existing.cycle_unit;
+    if (!isValidCycleUnit(nextUnit)) {
+      return { ok: false, code: "BAD_INPUT", message: "无效的周期单位。" };
+    }
+    const nextInterval = params.cycleInterval ?? existing.cycle_interval ?? 1;
+    if (!Number.isInteger(nextInterval) || nextInterval < 1 || nextInterval > 120) {
+      return { ok: false, code: "BAD_INPUT", message: "收款间隔须为 1–120 的正整数。" };
+    }
+    const nextAnchor = (params.anchorDate ?? existing.anchor_date).trim();
+    if (!isValidIsoDate(nextAnchor)) {
+      return { ok: false, code: "BAD_INPUT", message: "账单日期必须为 yyyy-MM-dd。" };
+    }
+
+    const prefs = await readPreferences(params.db);
+    const todayIso = getLocalDateInTimezone(prefs.timezone);
+    const nextIndex =
+      nextAnchor >= todayIso
+        ? 0
+        : computeInitialScheduleIndex({
+            anchorDate: nextAnchor,
+            unit: nextUnit,
+            interval: nextInterval,
+            referenceToday: todayIso,
+            advancePastPeriods: true,
+          }).nextIndex;
+
+    nextScheduleUpdate = {
+      scheduleId: existing.schedule_id,
+      anchorDate: nextAnchor,
+      cycleUnit: nextUnit,
+      cycleInterval: nextInterval,
+      nextIndex,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const guardId = crypto.randomUUID();
+  const statements: D1PreparedStatement[] = [
+    params.db
+      .prepare(
+        `INSERT INTO _d1_guards (id, must_be_one)
+         SELECT ?, CASE WHEN (SELECT version FROM memberships WHERE id = ?) = ?
+                         AND (SELECT status FROM memberships WHERE id = ?) <> 'ended'
+                    THEN 1 ELSE 0 END`,
+      )
+      .bind(guardId, params.membershipId, params.expectedVersion, params.membershipId),
+    params.db
+      .prepare(
+        `UPDATE memberships
+         SET platform_account = ?,
+             private_note = ?,
+             price_minor_override = ?,
+             currency_override = ?,
+             version = version + 1,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        platformAccount,
+        privateNote,
+        priceMinorOverride,
+        currencyOverride,
+        nowIso,
+        params.membershipId,
+      ),
+  ];
+
+  if (nextScheduleUpdate) {
+    statements.push(
+      params.db
+        .prepare(
+          `UPDATE cycle_schedules
+           SET anchor_date = ?,
+               cycle_unit = ?,
+               cycle_interval = ?,
+               next_index = ?,
+               version = version + 1,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(
+          nextScheduleUpdate.anchorDate,
+          nextScheduleUpdate.cycleUnit,
+          nextScheduleUpdate.cycleInterval,
+          nextScheduleUpdate.nextIndex,
+          nowIso,
+          nextScheduleUpdate.scheduleId,
+        ),
+    );
+  }
+
+  statements.push(
+    params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+    prepareAuditStatement(params.db, {
+      actor: "owner",
+      action: "membership.update",
+      entityType: "membership",
+      entityId: params.membershipId,
+      summary: `更新合租成员 ${existing.member_name} 信息`,
+      requestId: params.requestId,
+      createdAt: nowIso,
+    }),
+  );
+
+  try {
+    await params.db.batch(statements);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("check") || msg.includes("constraint")) {
+      return { ok: false, code: "CONFLICT", message: "合租成员并发版本冲突，请刷新重试。" };
+    }
+    throw err;
+  }
+
+  return { ok: true };
+}

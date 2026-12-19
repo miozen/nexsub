@@ -765,4 +765,183 @@ describe("S02 Cars, Concurrent Seats, Join/Leave, Batches, and Global Members (A
     expect(mships[0]?.schedule?.nextStartDate).toBe("2027-02-01");
     expect(mships[1]?.schedule?.nextStartDate).toBe("2027-02-01");
   });
+
+  it("edits active membership account, note, price override, and schedule with optimistic lock", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const client = await authClient(app);
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: client.cookie,
+      "X-CSRF-Token": client.csrf,
+    };
+
+    const subResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/subscriptions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Spotify Family",
+          businessType: "shared_host",
+          billingMode: "recurring",
+          amountMinor: 12000,
+          currencyCode: "CNY",
+          anchorDate: "2027-01-01",
+          cycleUnit: "month",
+          cycleInterval: 1,
+        }),
+      }),
+      client.env,
+    );
+    const subId = ((await subResp.json()) as ApiSuccess<{ subscriptionId: string }>).data
+      .subscriptionId;
+
+    const carResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/cars", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          subscriptionId: subId,
+          title: "Spotify 车",
+          totalCapacity: 6,
+          reservedOwnerSeats: 1,
+          reservedPendingSeats: 0,
+          disabledSeats: 0,
+          defaultAmountMinor: 2000,
+          currencyCode: "CNY",
+          defaultCycleUnit: "month",
+          defaultCycleInterval: 1,
+          defaultAnchorDate: "2027-01-01",
+          trustModeOverride: "trust",
+        }),
+      }),
+      client.env,
+    );
+    expect(carResp.status).toBe(201);
+    const carId = ((await carResp.json()) as ApiSuccess<{ carId: string }>).data.carId;
+
+    const memResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/members", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ displayName: "Bob" }),
+      }),
+      client.env,
+    );
+    const memberId = ((await memResp.json()) as ApiSuccess<MemberItem>).data.id;
+
+    const joinResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${carId}/memberships`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          memberId,
+          platformAccount: "bob.old@example.com",
+          privateNote: "old note",
+          startDate: "2026-12-01",
+          joinChargeMode: "next_cycle",
+        }),
+      }),
+      client.env,
+    );
+    expect(joinResp.status).toBe(201);
+    const membershipId = (
+      (await joinResp.json()) as ApiSuccess<{ membershipId: string }>
+    ).data.membershipId;
+
+    // 1. Update platform account, note, price override, and schedule
+    const patch1 = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/memberships/${membershipId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 1,
+          platformAccount: "bob.new@example.com",
+          privateNote: "季度付",
+          priceMinorOverride: 5500,
+          cycleUnit: "quarter",
+          cycleInterval: 1,
+          anchorDate: "2027-03-06",
+        }),
+      }),
+      client.env,
+    );
+    expect(patch1.status).toBe(200);
+
+    // 2. Stale expectedVersion rejected with 409 CONFLICT
+    const patchStale = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/memberships/${membershipId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 1,
+          privateNote: "stale",
+        }),
+      }),
+      client.env,
+    );
+    expect(patchStale.status).toBe(409);
+
+    // Verify updated fields
+    const listResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/memberships?carId=${carId}`, {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const updated = ((await listResp.json()) as ApiSuccess<MembershipItem[]>).data[0];
+    expect(updated?.platformAccount).toBe("bob.new@example.com");
+    expect(updated?.privateNote).toBe("季度付");
+    expect(updated?.priceMinorOverride).toBe(5500);
+    expect(updated?.effectiveAmountMinor).toBe(5500);
+    expect(updated?.schedule?.cycleUnit).toBe("quarter");
+    expect(updated?.schedule?.nextStartDate).toBe("2027-03-06");
+    expect(updated?.version).toBe(2);
+
+    // 3. Clearing price override falls back to car default price
+    const patchClear = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/memberships/${membershipId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          expectedVersion: 2,
+          priceMinorOverride: null,
+        }),
+      }),
+      client.env,
+    );
+    expect(patchClear.status).toBe(200);
+
+    const listResp2 = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/memberships?carId=${carId}`, {
+        headers: { Cookie: client.cookie },
+      }),
+      client.env,
+    );
+    const cleared = ((await listResp2.json()) as ApiSuccess<MembershipItem[]>).data[0];
+    expect(cleared?.priceMinorOverride).toBeNull();
+    expect(cleared?.effectiveAmountMinor).toBe(2000);
+    expect(cleared?.version).toBe(3);
+
+    // 4. Ended membership cannot be edited
+    const leaveResp = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/memberships/${membershipId}/leave`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ effectiveDate: "2026-12-19", expectedVersion: 3 }),
+      }),
+      client.env,
+    );
+    expect(leaveResp.status).toBe(200);
+
+    const patchEnded = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/memberships/${membershipId}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ expectedVersion: 4, privateNote: "after leave" }),
+      }),
+      client.env,
+    );
+    expect(patchEnded.status).toBe(422);
+  });
 });

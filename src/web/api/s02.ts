@@ -239,6 +239,7 @@ export function createCarApi(payload: {
   defaultCycleUnit?: string;
   defaultCycleInterval?: number;
   defaultAnchorDate?: string | null;
+  trustModeOverride?: "trust" | "review" | null;
   notes?: string;
 }): Promise<{ carId: string }> {
   return requestJson<{ carId: string }>("/api/v1/cars", {
@@ -306,6 +307,25 @@ export function joinCarMemberApi(
   return requestJson<{ membershipId: string }>(
     `/api/v1/cars/${encodeURIComponent(carId)}/memberships`,
     { method: "POST", body: payload },
+  );
+}
+
+export function updateMembershipApi(
+  membershipId: string,
+  payload: {
+    expectedVersion: number;
+    platformAccount?: string;
+    privateNote?: string;
+    priceMinorOverride?: number | null;
+    currencyOverride?: string | null;
+    cycleUnit?: string;
+    cycleInterval?: number;
+    anchorDate?: string;
+  },
+): Promise<{ updated: boolean }> {
+  return requestJson<{ updated: boolean }>(
+    `/api/v1/memberships/${encodeURIComponent(membershipId)}`,
+    { method: "PATCH", body: payload },
   );
 }
 

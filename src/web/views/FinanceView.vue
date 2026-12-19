@@ -14,6 +14,7 @@ import { ApiClientError, getReferenceData } from "../api/client";
 import { formatMinorMoney } from "../api/s02";
 import { listAccountsApi } from "../api/s03";
 import { getFinancialReportApi } from "../api/s05";
+import DateInput from "../components/DateInput.vue";
 import FloatingNotice from "../components/FloatingNotice.vue";
 
 type FinanceTab = "summary" | "dimensions" | "forecast";
@@ -242,11 +243,11 @@ onMounted(() => {
         </label>
         <label class="field">
           <span>开始日期</span>
-          <input v-model="filters.startDate" type="date" @change="loadReport" />
+          <DateInput v-model="filters.startDate" @change="loadReport" />
         </label>
         <label class="field">
           <span>结束日期</span>
-          <input v-model="filters.endDate" type="date" @change="loadReport" />
+          <DateInput v-model="filters.endDate" @change="loadReport" />
         </label>
         <label class="field">
           <span>所属平台</span>
