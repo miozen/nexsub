@@ -878,7 +878,7 @@ textarea {
 }
 
 .kpi-label {
-  font-size: 0.78rem;
+  font-size: 0.82rem;
   color: var(--muted);
   font-weight: 500;
 }
@@ -891,7 +891,7 @@ textarea {
 }
 
 .kpi-sub {
-  font-size: 0.76rem;
+  font-size: 0.82rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -937,19 +937,19 @@ textarea {
 .data-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   font-variant-numeric: tabular-nums;
 }
 
 .data-table th,
 .data-table td {
   text-align: left;
-  padding: 0.45rem 0.55rem;
+  padding: 0.55rem 0.65rem;
   border-bottom: 1px solid var(--border);
 }
 
 .data-table th {
-  font-size: 0.78rem;
+  font-size: 0.82rem;
   font-weight: 600;
   color: var(--muted);
   white-space: nowrap;

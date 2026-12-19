@@ -196,6 +196,12 @@ const unifiedActionRows = computed<UnifiedActionRow[]>(() => {
         amountText = `建议充值 ${fmtMoney(acct.suggestedTopUpMinor, acct.currencyCode)}`;
       }
     }
+    if (amountText === "-") {
+      const amtMatch = /(?:待付|逾期|金额|建议充值)\s*([0-9.,]+\s*[A-Z]{3})/.exec(t.detail);
+      if (amtMatch?.[1]) {
+        amountText = amtMatch[1];
+      }
+    }
 
     rows.push({
       key: `todo:${t.id}`,
@@ -471,7 +477,7 @@ onBeforeUnmount(() => {
         </div>
         <dl class="grid">
           <div class="item">
-            <dt>进行中订阅（个人 / 我开的车 / 我上的车）</dt>
+            <dt>进行中订阅（个人 / 开车 / 上车）</dt>
             <dd>
               {{ data.subscriptionCounts.personal }} /
               {{ data.subscriptionCounts.sharedHost }} /
