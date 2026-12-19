@@ -613,7 +613,7 @@ export async function deleteAccount(params: {
     return { ok: false, code: "CONFLICT", message: "账户版本冲突，请刷新重试。" };
   }
 
-  const [ledgerRow, allocRow, subRow] = await Promise.all([
+  const [ledgerRow, allocRow, subRow, transferRow] = await Promise.all([
     params.db
       .prepare(`SELECT COUNT(*) AS cnt FROM account_ledger WHERE account_id = ?`)
       .bind(params.id)
@@ -626,9 +626,21 @@ export async function deleteAccount(params: {
       .prepare(`SELECT COUNT(*) AS cnt FROM subscriptions WHERE default_account_id = ?`)
       .bind(params.id)
       .first<{ cnt: number }>(),
+    params.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM account_transfers
+         WHERE from_account_id = ? OR to_account_id = ? OR fee_account_id = ?`,
+      )
+      .bind(params.id, params.id, params.id)
+      .first<{ cnt: number }>(),
   ]);
 
-  if ((ledgerRow?.cnt ?? 0) > 0 || (allocRow?.cnt ?? 0) > 0 || (subRow?.cnt ?? 0) > 0) {
+  if (
+    (ledgerRow?.cnt ?? 0) > 0 ||
+    (allocRow?.cnt ?? 0) > 0 ||
+    (subRow?.cnt ?? 0) > 0 ||
+    (transferRow?.cnt ?? 0) > 0
+  ) {
     return {
       ok: false,
       code: "UNPROCESSABLE_ENTITY",
@@ -648,9 +660,20 @@ export async function deleteAccount(params: {
               AND (SELECT COUNT(*) FROM account_ledger WHERE account_id = ?) = 0
               AND (SELECT COUNT(*) FROM cash_allocations WHERE account_id = ?) = 0
               AND (SELECT COUNT(*) FROM subscriptions WHERE default_account_id = ?) = 0
+              AND (SELECT COUNT(*) FROM account_transfers WHERE from_account_id = ? OR to_account_id = ? OR fee_account_id = ?) = 0
              THEN 1 ELSE 0 END`,
         )
-        .bind(guardId, params.id, params.expectedVersion, params.id, params.id, params.id),
+        .bind(
+          guardId,
+          params.id,
+          params.expectedVersion,
+          params.id,
+          params.id,
+          params.id,
+          params.id,
+          params.id,
+          params.id,
+        ),
       params.db
         .prepare(`DELETE FROM payment_accounts WHERE id = ? AND version = ?`)
         .bind(params.id, params.expectedVersion),
@@ -1195,6 +1218,13 @@ export async function transferBetweenAccounts(params: {
   }
 
   const feeAccountId = feeMinor > 0 ? (params.feeAccountId?.trim() || fromAcct.id) : null;
+  if (feeAccountId !== null && feeAccountId !== fromAcct.id && feeAccountId !== toAcct.id) {
+    return {
+      ok: false,
+      code: "BAD_INPUT",
+      message: "手续费账户仅支持选择转出账户或转入账户。",
+    };
+  }
   const feeCurrency =
     feeAccountId === toAcct.id ? toAcct.currency_code : fromAcct.currency_code;
 

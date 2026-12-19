@@ -858,17 +858,18 @@ async function handleSendBackupDm(): Promise<void> {
   }, "已发送全量加密备份至管理员 Telegram 私聊。");
 }
 
-async function handleRestoreFileSelect(event: Event): Promise<void> {
+function handleRestoreFileSelect(event: Event): void {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
-  const buf = new Uint8Array(await file.arrayBuffer());
-  let bin = "";
-  for (let i = 0; i < buf.length; i += 1) {
-    bin += String.fromCharCode(buf[i] ?? 0);
-  }
-  restoreFileBase64.value = btoa(bin);
   restorePreview.value = null;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const result = typeof reader.result === "string" ? reader.result : "";
+    const commaIdx = result.indexOf(",");
+    restoreFileBase64.value = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
+  };
+  reader.readAsDataURL(file);
 }
 
 async function handlePreviewRestore(): Promise<void> {
@@ -1430,8 +1431,8 @@ onBeforeUnmount(() => {
               <template
                 v-if="
                   item.source === 'weighted' &&
-                  item.remainingNativeMinor !== null &&
-                  item.remainingCostBaseMinor !== null
+                    item.remainingNativeMinor !== null &&
+                    item.remainingCostBaseMinor !== null
                 "
               >
                 当前余额：{{ formatMoneyByRef(item.remainingNativeMinor, item.currencyCode) }}

@@ -88,7 +88,11 @@ const showCreateCarModal = ref(false);
 const showCreateJoinedModal = ref(false);
 const showCreateMemberModal = ref(false);
 
-const todayStr = new Date().toISOString().slice(0, 10);
+const todayStr = new Intl.DateTimeFormat("en-CA", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+}).format(new Date());
 const leaveDates = reactive<Record<string, string>>({});
 const joinedResumeDates = reactive<Record<string, string>>({});
 

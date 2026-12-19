@@ -49,5 +49,9 @@ describe("Shared decimal display money parser and formatter", () => {
       formatMinorMoney(27000, "PHP", currenciesFixture, { showCode: true }),
     ).toBe("₱270.00 PHP");
     expect(formatMinorMoney(279, "TRY", currenciesFixture)).toBe("₺2.79");
+    expect(formatMinorMoney(-1500, "VND", currenciesFixture, { showCode: true })).toBe(
+      "-₫1500 VND",
+    );
+    expect(formatMinorMoney(-279, "TRY", currenciesFixture)).toBe("-₺2.79");
   });
 });

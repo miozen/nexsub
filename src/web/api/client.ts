@@ -10,9 +10,14 @@ import type {
 } from "../../shared/api";
 
 let currentCsrfToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
 
 export function setCsrfToken(token: string | null): void {
   currentCsrfToken = token;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
 }
 
 export function getCsrfToken(): string | null {
@@ -72,6 +77,10 @@ export async function requestJson<T>(
 
   const parsed = (await response.json()) as ApiResponse<T>;
   if (!parsed.ok) {
+    if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
+      setCsrfToken(null);
+      unauthorizedHandler?.();
+    }
     throw new ApiClientError(
       response.status,
       parsed.error.code,

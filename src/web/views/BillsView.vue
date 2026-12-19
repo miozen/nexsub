@@ -13,7 +13,7 @@ import {
   formatMinorToInputString,
   parseDisplayAmountToMinor,
 } from "../../shared/money";
-import { ApiClientError, getReferenceData } from "../api/client";
+import { ApiClientError, getReferenceData, getSettings } from "../api/client";
 import {
   formatMinorMoney,
   issueDueBillsApi,
@@ -56,6 +56,7 @@ const bills = ref<BillItem[]>([]);
 const batches = ref<BillBatchItem[]>([]);
 const pendingClaims = ref<PaymentClaimItem[]>([]);
 const accounts = ref<PaymentAccountItem[]>([]);
+const baseCurrency = ref("CNY");
 const sharedParticipantSubIds = ref<Set<string>>(new Set());
 const refData = ref<ReferenceDataBundle | null>(null);
 
@@ -150,6 +151,16 @@ const filteredBills = computed(() =>
     return true;
   }),
 );
+
+watch([directionFilter, statusFilter], () => {
+  if (selectedBillIds.value.length === 0) return;
+  const visibleIds = new Set(filteredBills.value.map((b) => b.id));
+  const next = selectedBillIds.value.filter((id) => visibleIds.has(id));
+  if (next.length !== selectedBillIds.value.length) {
+    selectedBillIds.value = next;
+    bulkConfirmChecked.value = false;
+  }
+});
 
 const selectedPayAccount = computed(
   () => accounts.value.find((a) => a.id === payForm.accountId) ?? null,
@@ -288,18 +299,20 @@ function handleEscKey(e: KeyboardEvent): void {
 async function loadAll(): Promise<void> {
   loading.value = true;
   try {
-    const [b, bt, cl, ac, subs, r] = await Promise.all([
+    const [b, bt, cl, ac, subs, r, prefs] = await Promise.all([
       listBillsApi(),
       listBillBatchesApi(),
       listPendingClaimsApi(),
       listAccountsApi(),
       listSubscriptionsApi(),
       getReferenceData(),
+      getSettings(),
     ]);
     bills.value = b;
     batches.value = bt;
     pendingClaims.value = cl;
     accounts.value = ac;
+    baseCurrency.value = prefs.baseCurrency || "CNY";
     sharedParticipantSubIds.value = new Set(
       subs.filter((s) => s.businessType === "shared_participant").map((s) => s.id),
     );
@@ -468,7 +481,10 @@ async function handleRecordPayment(): Promise<void> {
 
   let baseCostMinor: number | null = null;
   if (payForm.baseCostInput.trim()) {
-    const baseParsed = parseDisplayAmountToMinor(payForm.baseCostInput, 2);
+    const baseParsed = parseDisplayAmountToMinor(
+      payForm.baseCostInput,
+      getMinorUnits(baseCurrency.value),
+    );
     if (!baseParsed.ok || baseParsed.minor < 0) {
       errorMessage.value = baseParsed.ok ? "本位实际成本不能为负数。" : baseParsed.message;
       return;
@@ -484,7 +500,7 @@ async function handleRecordPayment(): Promise<void> {
       accountMinor,
       feeMinor,
       baseCostMinor,
-      baseCostCurrencyCode: baseCostMinor !== null ? "CNY" : null,
+      baseCostCurrencyCode: baseCostMinor !== null ? baseCurrency.value : null,
       note: payForm.note,
       expectedBillVersion: bill.version,
       commandKey: crypto.randomUUID(),
@@ -1049,12 +1065,12 @@ onBeforeUnmount(() => {
                   </select>
                 </label>
                 <label class="field">
-                  <span>本位实际成本（CNY，选填）</span>
+                  <span>本位实际成本（{{ baseCurrency }}，选填）</span>
                   <input
                     v-model="payForm.baseCostInput"
                     type="text"
                     inputmode="decimal"
-                    placeholder="礼品卡或外币实际折合人民币成本"
+                    :placeholder="`礼品卡或外币实际折合 ${baseCurrency} 成本`"
                     :disabled="props.maintenanceMode"
                   />
                 </label>

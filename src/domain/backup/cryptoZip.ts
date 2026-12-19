@@ -10,6 +10,7 @@ export const FORBIDDEN_BACKUP_TABLES = new Set([
   "sessions",
   "auth_grants",
   "auth_rate_limits",
+  "telegram_bot_secrets",
   "telegram_bind_codes",
   "telegram_callback_tokens",
   "outbox_events",
@@ -17,6 +18,8 @@ export const FORBIDDEN_BACKUP_TABLES = new Set([
   "job_runs",
   "backup_records",
   "restore_jobs",
+  "installation",
+  "_d1_guards",
 ]);
 
 export interface BackupManifest {
@@ -391,6 +394,12 @@ export async function validateUnpackedBackup(params: {
     const adj = Number(b.adjustment_minor ?? 0);
     const net = Number(b.net_settled_minor);
     const rem = Number(b.remaining_minor);
+    if (String(b.status) === "voided") {
+      if (net !== 0 || rem !== 0) {
+        throw new Error(`已作废账单 ${String(b.id)} 金额不变量校验失败。`);
+      }
+      continue;
+    }
     const check = computeBillBalances(orig, adj, net);
     if (!check.ok || check.value.remainingMinor !== rem) {
       throw new Error(`账单 ${String(b.id)} 金额不变量校验失败。`);

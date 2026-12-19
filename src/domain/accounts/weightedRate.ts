@@ -126,7 +126,11 @@ export function computeMovingWeightedAccountStates(params: {
           });
           lastUpdatedAt = entry.occurredAt;
         } else {
-          // Positive inflow without cost info: keep existing rate if any
+          // Positive inflow without cost info: keep existing weighted rate by scaling costPool
+          if (balance > 0n && costPool > 0n) {
+            const addedCost = (costPool * delta + balance / 2n) / balance;
+            costPool += addedCost;
+          }
           balance += delta;
         }
       } else if (delta < 0n) {

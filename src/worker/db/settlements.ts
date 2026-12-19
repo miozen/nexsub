@@ -567,6 +567,13 @@ export async function recordBillPayment(params: {
           occurredAt,
           nowIso,
         ),
+      params.db
+        .prepare(
+          `UPDATE payment_accounts
+           SET version = version + 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(nowIso, account.id),
     );
     if (feeMinor > 0) {
       ledgerStatements.push(
@@ -806,6 +813,9 @@ export async function submitPaymentClaim(params: {
     .bind(params.billId)
     .first<BillDbRow>();
   if (!bill) return { ok: false, code: "NOT_FOUND", message: "账单不存在。" };
+  if (bill.direction !== "receivable") {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "仅合租应收账单支持成员付款申报。" };
+  }
   if (bill.status !== "pending" || bill.remaining_minor <= 0) {
     return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "该账单当前无需付款申报。" };
   }
@@ -1239,6 +1249,7 @@ export async function reviewPaymentClaim(params: {
     );
   }
   if (account && account.balance_enabled === 1 && resolvedAccountMinor !== null) {
+    const claimSign = ledgerSignForBillDirection(bill.direction, "payment");
     ledgerStmts.push(
       params.db
         .prepare(
@@ -1250,7 +1261,7 @@ export async function reviewPaymentClaim(params: {
         .bind(
           `led_${crypto.randomUUID().slice(0, 8)}`,
           account.id,
-          resolvedAccountMinor,
+          claimSign * resolvedAccountMinor,
           account.currency_code,
           settlementId,
           params.commandKey,
@@ -1258,6 +1269,13 @@ export async function reviewPaymentClaim(params: {
           nowIso,
           nowIso,
         ),
+      params.db
+        .prepare(
+          `UPDATE payment_accounts
+           SET version = version + 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(nowIso, account.id),
     );
   }
 
@@ -1498,6 +1516,13 @@ export async function reconcileSettlement(params: {
           nowIso,
           nowIso,
         ),
+      params.db
+        .prepare(
+          `UPDATE payment_accounts
+           SET version = version + 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(nowIso, account.id),
     );
   }
 
@@ -1918,6 +1943,13 @@ export async function refundOrCorrectBill(params: {
           nowIso,
           nowIso,
         ),
+      params.db
+        .prepare(
+          `UPDATE payment_accounts
+           SET version = version + 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(nowIso, account.id),
     );
   }
 
@@ -2233,10 +2265,21 @@ export async function bulkConfirmBills(params: {
           };
           if (parsed.settlementId) {
             const existingSettlement = await params.db
-              .prepare(`SELECT bill_id FROM settlements WHERE id = ? LIMIT 1`)
+              .prepare(
+                `SELECT s.bill_id, s.source, ca.account_id
+                 FROM settlements s
+                 LEFT JOIN cash_allocations ca ON ca.settlement_id = s.id
+                 WHERE s.id = ? LIMIT 1`,
+              )
               .bind(parsed.settlementId)
-              .first<{ bill_id: string }>();
-            if (existingSettlement?.bill_id === item.billId) {
+              .first<{ bill_id: string; source: string; account_id: string | null }>();
+            const expectedSource = item.source ?? "manual_verified";
+            const expectedAccountId = item.accountId ?? null;
+            if (
+              existingSettlement?.bill_id === item.billId &&
+              existingSettlement.source === expectedSource &&
+              (existingSettlement.account_id ?? null) === expectedAccountId
+            ) {
               succeeded += 1;
               results.push({ billId: item.billId, ok: true });
               continue;

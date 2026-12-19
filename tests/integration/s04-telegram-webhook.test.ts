@@ -133,6 +133,19 @@ describe("S04 Telegram Webhook Auth, Bindings, Group Messages, Callbacks & In-Pl
     );
     expect(noSecret.status).toBe(401);
 
+    const wrongSecret = await app.fetch(
+      new Request("https://nexsub.local/telegram/webhook", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Telegram-Bot-Api-Secret-Token": "wrong-non-empty-secret",
+        },
+        body: JSON.stringify({ update_id: 1 }),
+      }),
+      cfgEnv,
+    );
+    expect(wrongSecret.status).toBe(401);
+
     // One-time bind code consumed via DM `/bind`
     const bindCode = await createAdminBindCode({
       db: cfgEnv.DB,

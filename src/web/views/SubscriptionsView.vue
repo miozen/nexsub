@@ -48,7 +48,11 @@ const showArchived = ref(false);
 const showCreateModal = ref(false);
 const currencyManuallyPicked = ref(false);
 
-const todayStr = new Date().toISOString().slice(0, 10);
+const todayStr = new Intl.DateTimeFormat("en-CA", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+}).format(new Date());
 const resumeDates = reactive<Record<string, string>>({});
 
 const form = reactive({

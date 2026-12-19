@@ -11,10 +11,16 @@ import type {
   RestorePreviewResult,
   SessionStatusData,
 } from "../../src/shared/api";
-import { createAccount, createQrAsset, listAccounts } from "../../src/worker/db/accounts";
+import {
+  createAccount,
+  createChannel,
+  createQrAsset,
+  listAccounts,
+} from "../../src/worker/db/accounts";
 import {
   commitEncryptedRestore,
   createEncryptedBackupSnapshot,
+  previewEncryptedRestore,
   readBackupModuleStatus,
   sendEncryptedBackupToAdminDm,
 } from "../../src/worker/db/backup";
@@ -22,7 +28,7 @@ import { issueDueBills } from "../../src/worker/db/bills";
 import { createCar, joinCarMember } from "../../src/worker/db/cars";
 import { readInstallationState } from "../../src/worker/db/installation";
 import { bindTgIdentityToMember, createMember } from "../../src/worker/db/members";
-import { recordBillPayment } from "../../src/worker/db/settlements";
+import { recordBillPayment, voidBill } from "../../src/worker/db/settlements";
 import { createSubscription } from "../../src/worker/db/subscriptions";
 import {
   createAdminBindCode,
@@ -440,5 +446,88 @@ describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace
       },
     });
     expect(cbAfterRestore.code).toBe("CB_NOT_FOUND");
+  });
+
+  it("P0 regression: previews and restores backups containing voided bills and channel-bound QR assets without FK/invariant failures", async () => {
+    const inst = await setupAuth();
+    const ch = await createChannel({
+      db: inst.env.DB,
+      name: "Alipay Channel",
+      kind: "alipay",
+      requestId: "req_ch_p0",
+    });
+    if (!ch.ok) throw new Error(ch.message);
+
+    const qr = await createQrAsset({
+      db: inst.env.DB,
+      channelId: ch.channelId,
+      label: "Channel Bound QR",
+      contentType: "image/png",
+      imageBase64:
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      requestId: "req_qr_p0",
+    });
+    if (!qr.ok) throw new Error(qr.message);
+
+    const sub = await createSubscription({
+      db: inst.env.DB,
+      name: "Voided Bill Sub",
+      businessType: "personal",
+      billingMode: "one_time",
+      amountMinor: 4500,
+      currencyCode: "CNY",
+      anchorDate: "2026-06-01",
+      requestId: "req_sub_p0",
+    });
+    if (!sub.ok) throw new Error(sub.message);
+
+    await issueDueBills({ db: inst.env.DB, asOfDate: "2026-06-01", requestId: "req_iss_p0" });
+    const bill = await inst.env.DB.prepare(
+      `SELECT id FROM bills WHERE subject_id = ? LIMIT 1`,
+    )
+      .bind(sub.subscriptionId)
+      .first<{ id: string }>();
+    if (!bill) throw new Error("Missing bill");
+
+    const voidRes = await voidBill({
+      db: inst.env.DB,
+      billId: bill.id,
+      reason: "Test void before backup",
+      commandKey: "cmd_void_p0",
+      requestId: "req_void_p0",
+    });
+    expect(voidRes.ok).toBe(true);
+
+    const snap = await createEncryptedBackupSnapshot({
+      db: inst.env.DB,
+      env: inst.env,
+      backupKind: "manual_download",
+      requestId: "req_snap_p0",
+    });
+    expect(snap.ok).toBe(true);
+    if (!snap.ok) throw new Error(snap.message);
+
+    const preview = await previewEncryptedRestore({
+      encryptedBytes: snap.encryptedBytes,
+      env: inst.env,
+    });
+    expect(preview.ok).toBe(true);
+    if (preview.ok) {
+      expect(preview.preview.billTotalsByCurrency).toHaveLength(0);
+    }
+
+    // Commit restore over existing instance that still has the channel-bound qr_assets row
+    const restore = await commitEncryptedRestore({
+      db: inst.env.DB,
+      env: inst.env,
+      encryptedBytes: snap.encryptedBytes,
+      currentPassword: OWNER_PASSWORD,
+      confirmed: true,
+      requestId: "req_restore_p0",
+    });
+    expect(restore.ok).toBe(true);
+    if (restore.ok) {
+      expect(restore.result.newEpoch).toBe(2);
+    }
   });
 });

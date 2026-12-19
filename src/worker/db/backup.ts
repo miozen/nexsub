@@ -535,6 +535,7 @@ export async function previewEncryptedRestore(params: {
       { orig: number; final: number; net: number; rem: number }
     >();
     for (const b of validated.data.tables.bills ?? []) {
+      if (String(b.status) === "voided") continue;
       const cur = String(b.currency_code);
       const acc = billByCur.get(cur) ?? { orig: 0, final: 0, net: 0, rem: 0 };
       acc.orig += Number(b.original_amount_minor);
@@ -729,6 +730,9 @@ export async function commitEncryptedRestore(params: {
     params.db.prepare(`DELETE FROM job_leases`),
   ];
 
+  // Delete qr_assets before payment_channels (qr_assets.channel_id REFERENCES payment_channels(id))
+  stmts.push(params.db.prepare(`DELETE FROM qr_assets`));
+
   // Delete business tables in reverse dependency order (child before parent)
   for (let i = BACKUP_BUSINESS_TABLES.length - 1; i >= 0; i -= 1) {
     const tbl = BACKUP_BUSINESS_TABLES[i];
@@ -736,7 +740,6 @@ export async function commitEncryptedRestore(params: {
       stmts.push(params.db.prepare(`DELETE FROM ${tbl}`));
     }
   }
-  stmts.push(params.db.prepare(`DELETE FROM qr_assets`));
 
   // Re-insert restored tables in parent-before-child order
   for (const tbl of BACKUP_BUSINESS_TABLES) {

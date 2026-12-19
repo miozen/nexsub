@@ -144,7 +144,8 @@ function buildTickerEntries(
     }
     const needed = account7DayOutflow.get(acct.id) ?? 0;
     const bal = acct.currentBalanceMinor ?? 0;
-    const shortfall = Math.max(0, needed - bal);
+    const safetyMargin = Math.max(0, acct.safetyMarginMinor ?? 0);
+    const shortfall = Math.max(0, needed + safetyMargin - bal);
     return {
       tracked: true,
       sufficient: shortfall === 0,
@@ -291,7 +292,11 @@ function buildTickerEntries(
   return urgentItems;
 }
 
+let refreshSeq = 0;
+
 async function refreshEntries(): Promise<void> {
+  if (dismissedDate.value === localTodayStr()) return;
+  const seq = ++refreshSeq;
   try {
     const [bills, subs, memberships, accounts, refData] = await Promise.all([
       listBillsApi(),
@@ -300,6 +305,7 @@ async function refreshEntries(): Promise<void> {
       listAccountsApi(),
       getReferenceData(),
     ]);
+    if (seq !== refreshSeq) return;
     entries.value = buildTickerEntries(
       bills,
       subs,

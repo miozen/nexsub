@@ -709,7 +709,7 @@ export async function deleteCar(params: {
     params.db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM memberships
-         WHERE car_id = ? AND status IN ('active', 'leaving_planned')`,
+         WHERE car_id = ? AND status IN ('active', 'paused')`,
       )
       .bind(params.id)
       .first<{ cnt: number }>(),
@@ -745,9 +745,24 @@ export async function deleteCar(params: {
       params.db
         .prepare(
           `INSERT INTO _d1_guards (id, must_be_one)
-           SELECT ?, CASE WHEN (SELECT version FROM cars WHERE id = ?) = ? THEN 1 ELSE 0 END`,
+           SELECT ?, CASE
+             WHEN (SELECT version FROM cars WHERE id = ?) = ?
+              AND (SELECT COUNT(*) FROM memberships WHERE car_id = ? AND status IN ('active', 'paused')) = 0
+              AND (SELECT COUNT(*) FROM bill_batches WHERE car_id = ?) = 0
+              AND (SELECT COUNT(*) FROM bills WHERE car_id = ?) = 0
+             THEN 1 ELSE 0 END`,
         )
-        .bind(guardId, params.id, params.expectedVersion),
+        .bind(guardId, params.id, params.expectedVersion, params.id, params.id, params.id),
+      params.db
+        .prepare(
+          `DELETE FROM cycle_revisions
+           WHERE schedule_id IN (
+             SELECT id FROM cycle_schedules
+             WHERE subject_type = 'membership'
+               AND subject_id IN (SELECT id FROM memberships WHERE car_id = ?)
+           )`,
+        )
+        .bind(params.id),
       params.db
         .prepare(
           `DELETE FROM cycle_schedules

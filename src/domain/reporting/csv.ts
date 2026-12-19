@@ -43,7 +43,7 @@ export function formatCsvDocument(
         if (typeof cell === "number") {
           return Number.isFinite(cell) ? String(cell) : "";
         }
-        return escapeCsvField(sanitizeCsvCell(cell));
+        return escapeCsvField(sanitizeCsvCell(cell, true));
       })
       .join(","),
   );

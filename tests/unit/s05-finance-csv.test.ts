@@ -54,9 +54,12 @@ describe("S05 Financial Accrual Amortization & Safe CSV Logic (AC-M05, AC-M12, A
     expect(sanitizeCsvCell("@SUM(A1:A2)")).toBe("'@SUM(A1:A2)");
     expect(sanitizeCsvCell("Normal Text")).toBe("Normal Text");
 
-    const doc = formatCsvDocument(["name", "amount"], [["=1+1", "10.00"]]);
+    const doc = formatCsvDocument(
+      ["name", "amount", "refund", "malicious"],
+      [["=1+1", "10.00", "-12.34", "-1+1"]],
+    );
     expect(doc.startsWith("\uFEFF")).toBe(true);
-    expect(doc).toContain("'=1+1,10.00");
+    expect(doc).toContain("'=1+1,10.00,-12.34,'-1+1");
 
     const csvInput = [
       "name,businessType,billingMode,amountDecimal,currencyCode,cycleUnit,cycleInterval,anchorDate,platformName,categoryName",

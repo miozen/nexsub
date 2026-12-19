@@ -1,5 +1,6 @@
 import type { InlineKeyboardMarkup } from "grammy/types";
 import {
+  escapeTgHtml,
   renderGroupBatchMessage,
   type BatchMemberRenderLine,
 } from "../../domain/notifications/templates";
@@ -258,20 +259,26 @@ export async function syncBillBatchToTelegram(params: {
   // Case A: Edit existing group message in place (D142, D143, D151, AC-M10)
   if (existingBinding) {
     // Only edit if state version/epoch/buttons changed or refresh requested
-    const editRes: TelegramApiResponse<unknown> =
-      existingBinding.qr_mode === "photo" && rendered.text.length <= 1024
-        ? await params.client.editMessageCaption({
-            chatId: existingBinding.chat_id,
-            messageId: existingBinding.message_id,
-            caption: rendered.text,
-            replyMarkup,
-          })
-        : await params.client.editMessageText({
-            chatId: existingBinding.chat_id,
-            messageId: existingBinding.message_id,
-            text: rendered.chunks[0] ?? rendered.text,
-            replyMarkup,
-          });
+    let editRes: TelegramApiResponse<unknown>;
+    if (existingBinding.qr_mode === "photo") {
+      const safeCaption =
+        rendered.text.length <= 1024
+          ? rendered.text
+          : `${rendered.text.slice(0, 990)}\n…（内容较长，请在后台查看完整明细）`;
+      editRes = await params.client.editMessageCaption({
+        chatId: existingBinding.chat_id,
+        messageId: existingBinding.message_id,
+        caption: safeCaption,
+        replyMarkup,
+      });
+    } else {
+      editRes = await params.client.editMessageText({
+        chatId: existingBinding.chat_id,
+        messageId: existingBinding.message_id,
+        text: rendered.chunks[0] ?? rendered.text,
+        replyMarkup,
+      });
+    }
 
     if (!editRes.ok) {
       return {
@@ -435,7 +442,7 @@ export async function syncBillBatchToTelegram(params: {
     if (qrRow && !params.skipQrResendOnNew) {
       const qrFollowRes = await sendQrHelper({
         qrId: qrRow.id,
-        caption: `💳 ${batch.car_title} · 收款二维码`,
+        caption: `💳 ${escapeTgHtml(batch.car_title)} · 收款二维码`,
         replyToMessageId: mainMessageId,
       });
       if (qrFollowRes.ok) {
@@ -716,7 +723,7 @@ export async function sendCarNotificationTestToAdmin(params: {
     hasQr: Boolean(qrRow),
   });
 
-  const banner = `[测试预览 · 目标群：${targetLabel}（仅发管理员私聊，未发群）]`;
+  const banner = `[测试预览 · 目标群：${escapeTgHtml(targetLabel)}（仅发管理员私聊，未发群）]`;
   const fullPreviewText = `${banner}\n\n${rendered.text}`;
   const nowIso = new Date().toISOString();
 
@@ -798,7 +805,7 @@ export async function sendCarNotificationTestToAdmin(params: {
   const msgId = String(sentText.result.message_id);
 
   if (qrRow) {
-    const qrRes = await sendPhotoToAdmin(qrRow.id, `收款二维码 · ${car.title}`, msgId);
+    const qrRes = await sendPhotoToAdmin(qrRow.id, `收款二维码 · ${escapeTgHtml(car.title)}`, msgId);
     if (!qrRes.ok) {
       return { ok: false, code: "TELEGRAM_API_ERROR", message: qrRes.description };
     }

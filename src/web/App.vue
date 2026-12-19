@@ -5,6 +5,7 @@ import {
   ApiClientError,
   getSessionStatus,
   getSettings,
+  setUnauthorizedHandler,
   submitLogout,
 } from "./api/client";
 import { fetchHealthStatus } from "./api/health";
@@ -139,6 +140,18 @@ async function bootstrap(): Promise<void> {
   }
 }
 
+function handleUnauthorized(): void {
+  mobileMenuOpen.value = false;
+  if (session.value?.authenticated) {
+    session.value = {
+      ...session.value,
+      authenticated: false,
+      csrfToken: null,
+      session: null,
+    };
+  }
+}
+
 function handleAuthenticated(nextSession: SessionStatusData): void {
   session.value = nextSession;
   activePage.value = "overview";
@@ -191,6 +204,7 @@ function handleGlobalEsc(ev: KeyboardEvent): void {
 }
 
 onMounted(() => {
+  setUnauthorizedHandler(handleUnauthorized);
   window.addEventListener("keydown", handleGlobalEsc);
   void bootstrap();
 });

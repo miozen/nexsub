@@ -586,62 +586,74 @@ export async function changeOwnerPassword(params: {
   const csrfToken = generateRandomHex(32);
   const tokenHash = await sha256Hex(sessionToken);
 
-  const batchResult = await db.batch([
-    db
-      .prepare(
-        `UPDATE owner_auth
-         SET kdf_algorithm = ?,
-             kdf_iterations = ?,
-             kdf_salt = ?,
-             password_hash = ?,
-             auth_version = ?,
-             updated_at = ?
-         WHERE id = 1 AND auth_version = ?`,
-      )
-      .bind(
-        kdf.algorithm,
-        kdf.iterations,
-        kdf.saltHex,
-        kdf.hashHex,
-        nextAuthVersion,
-        nowIso,
-        owner.auth_version,
-      ),
-    db
-      .prepare(`UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL`)
-      .bind(nowIso),
-    db
-      .prepare(
-        `INSERT INTO sessions (
-           id, token_hash, csrf_token, auth_version, expires_at, revoked_at, created_at, last_seen_at
-         ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
-      )
-      .bind(
-        sessionId,
-        tokenHash,
-        csrfToken,
-        nextAuthVersion,
-        expiresAt,
-        nowIso,
-        nowIso,
-      ),
-    prepareAuditStatement(db, {
-      actor: "owner",
-      action: "auth.password.change",
-      entityType: "owner_auth",
-      entityId: "1",
-      summary: "修改管理员密码并撤销旧会话",
-      requestId,
-      createdAt: nowIso,
-    }),
-  ]);
-
-  if ((batchResult[0]?.meta.changes ?? 0) !== 1) {
-    return {
-      ok: false,
-      code: "CONFLICT",
-      message: "密码状态已变更，请重试。",
-    };
+  const guardId = crypto.randomUUID();
+  try {
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE WHEN (SELECT auth_version FROM owner_auth WHERE id = 1) = ? THEN 1 ELSE 0 END`,
+        )
+        .bind(guardId, owner.auth_version),
+      db
+        .prepare(
+          `UPDATE owner_auth
+           SET kdf_algorithm = ?,
+               kdf_iterations = ?,
+               kdf_salt = ?,
+               password_hash = ?,
+               auth_version = ?,
+               updated_at = ?
+           WHERE id = 1 AND auth_version = ?`,
+        )
+        .bind(
+          kdf.algorithm,
+          kdf.iterations,
+          kdf.saltHex,
+          kdf.hashHex,
+          nextAuthVersion,
+          nowIso,
+          owner.auth_version,
+        ),
+      db
+        .prepare(`UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL`)
+        .bind(nowIso),
+      db
+        .prepare(
+          `INSERT INTO sessions (
+             id, token_hash, csrf_token, auth_version, expires_at, revoked_at, created_at, last_seen_at
+           ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
+        )
+        .bind(
+          sessionId,
+          tokenHash,
+          csrfToken,
+          nextAuthVersion,
+          expiresAt,
+          nowIso,
+          nowIso,
+        ),
+      db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
+      prepareAuditStatement(db, {
+        actor: "owner",
+        action: "auth.password.change",
+        entityType: "owner_auth",
+        entityId: "1",
+        summary: "修改管理员密码并撤销旧会话",
+        requestId,
+        createdAt: nowIso,
+      }),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (msg.includes("check") || msg.includes("constraint")) {
+      return {
+        ok: false,
+        code: "CONFLICT",
+        message: "密码状态已变更，请重试。",
+      };
+    }
+    throw err;
   }
 
   return {

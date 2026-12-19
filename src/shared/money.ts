@@ -120,12 +120,12 @@ export function formatMinorMoney(
   const minorUnits = cur?.minorUnits ?? 2;
   const symbol = cur?.symbol ?? currencyCode;
   const suffix = options.showCode ? ` ${currencyCode}` : "";
-  if (minorUnits === 0) {
-    return `${symbol}${amountMinor}${suffix}`;
-  }
-  const divisor = 10 ** minorUnits;
   const sign = amountMinor < 0 ? "-" : "";
   const abs = Math.abs(amountMinor);
+  if (minorUnits === 0) {
+    return `${sign}${symbol}${abs}${suffix}`;
+  }
+  const divisor = 10 ** minorUnits;
   const whole = Math.floor(abs / divisor);
   const frac = String(abs % divisor).padStart(minorUnits, "0");
   return `${sign}${symbol}${whole}.${frac}${suffix}`;

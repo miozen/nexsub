@@ -51,7 +51,12 @@ export async function handleTelegramWebhookRequest(params: {
 }): Promise<WebhookHandleResult> {
   const { request, env, transport, waitUntil } = params;
   const runBackground = async (fn: () => Promise<void>): Promise<void> => {
-    const task = fn().catch(() => undefined);
+    const task = fn().catch((err) => {
+      console.error(
+        "[nexsub:webhook:bg]",
+        err instanceof Error ? err.message : String(err),
+      );
+    });
     if (waitUntil) {
       waitUntil(task);
       return;
@@ -90,7 +95,7 @@ export async function handleTelegramWebhookRequest(params: {
   }
 
   const providedSecret = request.headers.get("x-telegram-bot-api-secret-token") ?? "";
-  if (!providedSecret || !timingSafeEqualStrings(providedSecret, webhookSecret)) {
+  if (!providedSecret || !(await timingSafeEqualStrings(providedSecret, webhookSecret))) {
     return {
       httpStatus: 401,
       ok: false,
@@ -445,6 +450,20 @@ export async function handleTelegramWebhookRequest(params: {
           showAlert: true,
         });
         return { httpStatus: 200, ok: true, code: "CB_FORBIDDEN_ACTOR", message: "Actor mismatch" };
+      }
+
+      if (isFirstTimeUnboundClaim) {
+        // Persist unbound clicker identity synchronously before claim/review outbox so admin DM
+        // displays their name and one-click accept+bind always finds the tg_identities row.
+        await recordTelegramMemberDiscovery({
+          db,
+          tgUserId: actorTgUserId,
+          tgUsername: query.from.username ?? null,
+          tgDisplayName: [query.from.first_name, query.from.last_name].filter(Boolean).join(" "),
+          chatId: msgChatId,
+          topicId: msgTopicId,
+          source: "interaction",
+        });
       }
 
       const claimRes = await submitPaymentClaim({

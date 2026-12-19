@@ -109,6 +109,38 @@ describe("Moving Weighted Average FX (D291)", () => {
     expect(states.get("a1")?.rateDecimal).toBe("7.3");
   });
 
+  it("preserves existing weighted rate when a positive recharge has no base purchase cost", () => {
+    const entries: WeightedLedgerEntry[] = [
+      {
+        accountId: "a1",
+        currencyCode: "USD",
+        signedMinor: 10_000, // 100 USD
+        kind: "initial",
+        purchaseCostMinor: 72_000, // 720 CNY -> 7.2
+        purchaseCostCurrencyCode: "CNY",
+        occurredAt: "2026-12-01T00:00:00Z",
+      },
+      {
+        accountId: "a1",
+        currencyCode: "USD",
+        signedMinor: 10_000, // +100 USD without explicit base cost
+        kind: "recharge",
+        purchaseCostMinor: null,
+        purchaseCostCurrencyCode: null,
+        occurredAt: "2026-12-02T00:00:00Z",
+      },
+    ];
+
+    const states = computeMovingWeightedAccountStates({
+      entries,
+      baseCurrency: "CNY",
+      baseMinorUnits: 2,
+      minorUnitsMap,
+    });
+    expect(states.get("a1")?.balanceMinor).toBe(20_000);
+    expect(states.get("a1")?.rateDecimal).toBe("7.2");
+  });
+
   it("handles zero-decimal currency (JPY) and multi-account aggregation", () => {
     const entries: WeightedLedgerEntry[] = [
       {

@@ -749,7 +749,7 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   });
 
   app.post("/api/v1/telegram/diagnostics", async (c) => {
-    const { db } = await requireSchemaGate(c, { allowMaintenance: true });
+    const { db, installation } = await requireSchemaGate(c, { allowMaintenance: true });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
 
     const creds = await resolveTelegramCredentials(db, c.env);
@@ -779,11 +779,6 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       if (me.ok) {
         botReachable = true;
         botUsername = me.result.username ?? null;
-        await updateTelegramBotIdentity({
-          db,
-          botId: String(me.result.id),
-          botUsername: botUsername ?? "",
-        });
       } else {
         issues.push(`Bot getMe 失败：${me.description}`);
       }
@@ -791,14 +786,17 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       const wh = await client.getWebhookInfo();
       if (wh.ok && wh.result.url) {
         webhookConfigured = true;
-        await updateTelegramBotIdentity({
-          db,
-          botId: me.ok ? String(me.result.id) : "",
-          botUsername: botUsername ?? "",
-          webhookUrl: wh.result.url,
-        });
       } else {
         issues.push("Webhook URL 尚未在 Telegram 侧注册或 getWebhookInfo 失败。");
+      }
+
+      if (!installation.maintenanceMode && me.ok) {
+        await updateTelegramBotIdentity({
+          db,
+          botId: String(me.result.id),
+          botUsername: botUsername ?? "",
+          ...(wh.ok && wh.result.url ? { webhookUrl: wh.result.url } : {}),
+        });
       }
 
       const cfg = await readTelegramConfig(db, c.env);

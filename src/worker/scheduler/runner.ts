@@ -185,6 +185,7 @@ export async function runScheduledCycle(params: {
   let outboxUnknown = 0;
   let finalStatus: ScheduledCycleResult["status"] = "succeeded";
   let errorSummary = "";
+  let resolvedBotTokenForSanitize: string | null = params.env.TELEGRAM_BOT_TOKEN ?? null;
 
   try {
     const prefs = await readPreferences(db);
@@ -362,27 +363,29 @@ export async function runScheduledCycle(params: {
               todoHighlights.push(
                 `• 续费待办：${p.title_snapshot}（截止 ${p.due_date}，${formatMinorAmount(p.remaining_minor, p.currency_code, p.minor_units)}）`,
               );
-              const dKey = `renewal:${p.id}:${p.due_date}`;
-              const claimed = await tryClaimDispatch({
-                db,
-                dispatchKey: dKey,
-                ruleKind: "renewal",
-                entityId: p.id,
-                localDate: localToday,
-                outboxId: dKey,
-              });
-              if (claimed && tgConfig.adminBound) {
-                await prepareOutboxStatement(db, {
-                  eventKey: dKey,
-                  eventType: "admin.reminder",
-                  targetType: "admin",
-                  targetId: p.id,
-                  payload: {
-                    text: `📅 <b>平台续费提醒</b>\n订阅账单：${escapeTgHtml(p.title_snapshot)}\n待付金额：<b>${escapeTgHtml(formatMinorAmount(p.remaining_minor, p.currency_code, p.minor_units))}</b>\n到期日：<code>${escapeTgHtml(p.due_date)}</code>${shortfallLine}`,
-                  },
-                  nowIso,
-                }).run();
-                scheduledReminders += 1;
+              if (tgConfig.adminBound) {
+                const dKey = `renewal:${p.id}:${p.due_date}`;
+                const claimed = await tryClaimDispatch({
+                  db,
+                  dispatchKey: dKey,
+                  ruleKind: "renewal",
+                  entityId: p.id,
+                  localDate: localToday,
+                  outboxId: dKey,
+                });
+                if (claimed) {
+                  await prepareOutboxStatement(db, {
+                    eventKey: dKey,
+                    eventType: "admin.reminder",
+                    targetType: "admin",
+                    targetId: p.id,
+                    payload: {
+                      text: `📅 <b>平台续费提醒</b>\n订阅账单：${escapeTgHtml(p.title_snapshot)}\n待付金额：<b>${escapeTgHtml(formatMinorAmount(p.remaining_minor, p.currency_code, p.minor_units))}</b>\n到期日：<code>${escapeTgHtml(p.due_date)}</code>${shortfallLine}`,
+                    },
+                    nowIso,
+                  }).run();
+                  scheduledReminders += 1;
+                }
               }
             }
           }
@@ -409,27 +412,29 @@ export async function runScheduledCycle(params: {
               todoHighlights.push(
                 `• 余额预警：${acct.name} 预计 ${forecast.firstShortfallDate} 缺口（建议充值 ${formatMinorAmount(forecast.suggestedTopUpMinor, acct.currencyCode)}）`,
               );
-              const dKey = `low_bal:${acct.id}:${localToday}`;
-              const claimed = await tryClaimDispatch({
-                db,
-                dispatchKey: dKey,
-                ruleKind: "low_balance",
-                entityId: acct.id,
-                localDate: localToday,
-                outboxId: dKey,
-              });
-              if (claimed && tgConfig.adminBound) {
-                await prepareOutboxStatement(db, {
-                  eventKey: dKey,
-                  eventType: "admin.reminder",
-                  targetType: "admin",
-                  targetId: acct.id,
-                  payload: {
-                    text: `💰 <b>账户余额不足预警</b>\n账户：<b>${escapeTgHtml(acct.name)}</b>\n预计首次缺口日：<code>${escapeTgHtml(forecast.firstShortfallDate)}</code>\n建议补充：<b>${escapeTgHtml(formatMinorAmount(forecast.suggestedTopUpMinor, acct.currencyCode))}</b>`,
-                  },
-                  nowIso,
-                }).run();
-                scheduledReminders += 1;
+              if (tgConfig.adminBound) {
+                const dKey = `low_bal:${acct.id}:${localToday}`;
+                const claimed = await tryClaimDispatch({
+                  db,
+                  dispatchKey: dKey,
+                  ruleKind: "low_balance",
+                  entityId: acct.id,
+                  localDate: localToday,
+                  outboxId: dKey,
+                });
+                if (claimed) {
+                  await prepareOutboxStatement(db, {
+                    eventKey: dKey,
+                    eventType: "admin.reminder",
+                    targetType: "admin",
+                    targetId: acct.id,
+                    payload: {
+                      text: `💰 <b>账户余额不足预警</b>\n账户：<b>${escapeTgHtml(acct.name)}</b>\n预计首次缺口日：<code>${escapeTgHtml(forecast.firstShortfallDate)}</code>\n建议补充：<b>${escapeTgHtml(formatMinorAmount(forecast.suggestedTopUpMinor, acct.currencyCode))}</b>`,
+                    },
+                    nowIso,
+                  }).run();
+                  scheduledReminders += 1;
+                }
               }
             }
           }
@@ -524,13 +529,13 @@ export async function runScheduledCycle(params: {
       }
     }
 
-    // Phase 3: Dispatch Outbox (bounded batch)
+    // Phase 3: Dispatch Outbox (bounded batch to stay well within Workers Free subrequest & lease budgets)
     const dispatchRes = await processOutboxQueue({
       db,
       env: params.env,
       runtimeEpoch: gate.installation.runtimeEpoch,
       transport: params.transport,
-      limit: 20,
+      limit: 10,
       now,
     });
     outboxSent = dispatchRes.sent;
@@ -545,6 +550,9 @@ export async function runScheduledCycle(params: {
 
     // Phase 3.5: Lowest-priority optional encrypted backup to Admin DM (D207, D230)
     const tgCreds = await resolveTelegramCredentials(db, params.env);
+    if (tgCreds.botToken) {
+      resolvedBotTokenForSanitize = tgCreds.botToken;
+    }
     if (
       params.runKind !== "manual_outbox" &&
       params.env.BACKUP_ENCRYPTION_KEY?.trim() &&
@@ -603,39 +611,47 @@ export async function runScheduledCycle(params: {
     finalStatus = "failed";
     errorSummary = sanitizeBotErrorMessage(
       err instanceof Error ? err.message : "Scheduled execution failed",
-      params.env.TELEGRAM_BOT_TOKEN,
+      resolvedBotTokenForSanitize ?? params.env.TELEGRAM_BOT_TOKEN,
     );
   } finally {
-    await db
-      .prepare(
-        `UPDATE job_runs
-         SET status = ?,
-             finished_at = ?,
-             generated_bills = ?,
-             inferred_payments = ?,
-             scheduled_reminders = ?,
-             outbox_sent = ?,
-             outbox_retried = ?,
-             outbox_dead = ?,
-             outbox_unknown = ?,
-             error_summary = ?
-         WHERE id = ?`,
-      )
-      .bind(
-        finalStatus,
-        new Date().toISOString(),
-        generatedBills,
-        inferredPayments,
-        scheduledReminders,
-        outboxSent,
-        outboxRetried,
-        outboxDead,
-        outboxUnknown,
-        errorSummary,
-        jobRunId,
-      )
-      .run();
-    await releaseJobLease(db, "cron_main", holderId);
+    try {
+      await db
+        .prepare(
+          `UPDATE job_runs
+           SET status = ?,
+               finished_at = ?,
+               generated_bills = ?,
+               inferred_payments = ?,
+               scheduled_reminders = ?,
+               outbox_sent = ?,
+               outbox_retried = ?,
+               outbox_dead = ?,
+               outbox_unknown = ?,
+               error_summary = ?
+           WHERE id = ?`,
+        )
+        .bind(
+          finalStatus,
+          new Date().toISOString(),
+          generatedBills,
+          inferredPayments,
+          scheduledReminders,
+          outboxSent,
+          outboxRetried,
+          outboxDead,
+          outboxUnknown,
+          errorSummary,
+          jobRunId,
+        )
+        .run();
+    } catch {
+      // Do not prevent cron_main lease release if job_runs update fails transiently
+    }
+    try {
+      await releaseJobLease(db, "cron_main", holderId);
+    } catch {
+      // Lease will auto-expire via TTL if release fails
+    }
   }
 
   return {

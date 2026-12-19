@@ -84,6 +84,38 @@ export async function processOutboxQueue(params: {
   const maxBatch = Math.min(Math.max(params.limit ?? 20, 1), 50);
 
   try {
+    // Recover stale 'leased' rows whose Worker execution crashed or timed out (D273):
+    // - creation sends -> 'unknown' so we never blindly duplicate external sends
+    // - idempotent in-place syncs / reviews -> 'retry'
+    await params.db.batch([
+      params.db
+        .prepare(
+          `UPDATE outbox_events
+           SET status = 'unknown',
+               lease_until = NULL,
+               last_error = COALESCE(last_error, '派发租约已过期，发送结果未知，请核对后决定是否人工重试'),
+               updated_at = ?
+           WHERE status = 'leased'
+             AND lease_until IS NOT NULL
+             AND lease_until <= ?
+             AND event_type IN ('bill_batch.issued', 'admin.reminder', 'admin.alert', 'daily.summary')`,
+        )
+        .bind(nowIso, nowIso),
+      params.db
+        .prepare(
+          `UPDATE outbox_events
+           SET status = 'retry',
+               lease_until = NULL,
+               next_attempt_at = ?,
+               last_error = COALESCE(last_error, '派发租约已过期，自动回退重试'),
+               updated_at = ?
+           WHERE status = 'leased'
+             AND lease_until IS NOT NULL
+             AND lease_until <= ?`,
+        )
+        .bind(nowIso, nowIso, nowIso),
+    ]);
+
     const dueRows = await params.db
       .prepare(
         `SELECT id, event_key, event_type, target_type, target_id, payload_json,

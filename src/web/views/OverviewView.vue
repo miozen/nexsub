@@ -104,9 +104,13 @@ const shortfallSummaryText = computed(() => {
   return dates[0] ? `最早 ${dates[0]} 出现缺口` : `共 ${list.length} 个账户需补充`;
 });
 
-// 日程按日期分组（今天 / 明天 / 具体日期），不在每行重复日期
+// 日程按日期分组（今天 / 明天 / 具体日期），本地按 agendaKind 过滤而不影响顶部全量 KPI
 const agendaGroups = computed(() => {
-  const list = data.value?.agenda ?? [];
+  const rawList = data.value?.agenda ?? [];
+  const list =
+    agendaKind.value === "all"
+      ? rawList
+      : rawList.filter((item) => item.kind === agendaKind.value);
   const today = localTodayStr();
   const tomorrow = addDays(today, 1);
   const map = new Map<string, AgendaTimelineItem[]>();
@@ -140,27 +144,34 @@ function agendaKindLabel(kind: AgendaTimelineItem["kind"]): string {
   }
 }
 
+let overviewSeq = 0;
+
 async function loadOverview(): Promise<void> {
+  const seq = ++overviewSeq;
   loading.value = true;
   errorMessage.value = null;
   try {
     const [overview, refs] = await Promise.all([
       getDashboardOverviewApi({
         windowDays: windowDays.value,
-        agendaKind: agendaKind.value,
+        agendaKind: "all",
       }),
       refData.value ? Promise.resolve(refData.value) : getReferenceData(),
     ]);
+    if (seq !== overviewSeq) return;
     data.value = overview;
     refData.value = refs;
     nowMs.value = Date.now();
   } catch (err) {
+    if (seq !== overviewSeq) return;
     errorMessage.value =
       err instanceof ApiClientError || err instanceof Error
         ? err.message
         : "概览加载失败";
   } finally {
-    loading.value = false;
+    if (seq === overviewSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -286,7 +297,7 @@ onBeforeUnmount(() => {
         <section class="card stack">
           <div class="card-header">
             <h3 class="card-title">近期日程（未来 {{ data.windowDays }} 天）</h3>
-            <select v-model="agendaKind" style="width: auto" @change="loadOverview">
+            <select v-model="agendaKind" style="width: auto">
               <option value="all">全部事件</option>
               <option value="renewal">续费应付</option>
               <option value="receivable">合租收款</option>
