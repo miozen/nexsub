@@ -1061,3 +1061,36 @@ textarea {
   font-weight: 600;
   user-select: none;
 }
+
+/* Global responsive convergence for action-bearing list rows and card headers */
+.list-item:has(> .actions-row) > :first-child {
+  min-width: min(220px, 100%) !important;
+}
+
+@media (max-width: 640px) {
+  .card-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.45rem;
+  }
+
+  .list-item:has(> .actions-row) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.55rem;
+    padding: 0.6rem 0.72rem;
+  }
+
+  .list-item:has(> .actions-row) > :first-child {
+    width: 100%;
+    min-width: 0 !important;
+    flex: none !important;
+  }
+
+  .list-item > .actions-row {
+    width: 100%;
+    padding-top: 0.45rem;
+    border-top: 1px dashed var(--border);
+    justify-content: flex-start;
+  }
+}
