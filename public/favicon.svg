@@ -1,6 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="16" fill="#0F172A"/>
-  <path d="M16 46V18h8v28h-8Z" fill="#38BDF8"/>
-  <path d="M40 46V18h8v28h-8Z" fill="#0284C7"/>
-  <path d="M16 18h8l24 28h-8L16 18Z" fill="#FFFFFF"/>
+  <defs>
+    <linearGradient id="nexsub-accent" x1="16" y1="16" x2="48" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="#0F172A" stroke="#1E293B" stroke-width="2"/>
+  <path d="M12 20L20 12" stroke="#38BDF8" stroke-width="3.6" stroke-linecap="round"/>
+  <path d="M43 24C40.8 20.2 36.8 18.2 32 18.2C25.8 18.2 21.2 21.6 21.2 26.2C21.2 30.8 25.2 32.8 32 34.1C38.8 35.4 43.2 37.5 43.2 42.4C43.2 47.2 38.4 50.6 31.8 50.6C26.4 50.6 22.2 48.4 20 44.2" stroke="url(#nexsub-accent)" stroke-width="5.6" stroke-linecap="round"/>
+  <path d="M40 18.5L45.2 24.4L37.8 25.4" stroke="#38BDF8" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
