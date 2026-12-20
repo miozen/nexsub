@@ -212,8 +212,10 @@ export async function issueDueBills(params: {
             }),
           ]);
           generatedPayableCount += 1;
-        } catch {
-          // Idempotent skip if occurrence already exists or schedule concurrently updated
+        } catch (err) {
+          if (!(err instanceof Error) || !/constraint|unique|check/i.test(err.message)) throw err;
+          const latest = await params.db.prepare("SELECT version FROM cycle_schedules WHERE id = ?").bind(row.sched_id).first<{version: number}>();
+          if (latest?.version === row.sched_version) throw err;
         }
         continue;
       }
@@ -310,8 +312,10 @@ export async function issueDueBills(params: {
           }),
         ]);
         generatedPayableCount += periods.length;
-      } catch {
-        // Concurrent or duplicate occurrence skipped safely
+      } catch (err) {
+        if (!(err instanceof Error) || !/constraint|unique|check/i.test(err.message)) throw err;
+        const latest = await params.db.prepare("SELECT version FROM cycle_schedules WHERE id = ?").bind(row.sched_id).first<{version: number}>();
+        if (latest?.version === row.sched_version) throw err;
       }
     }
   }
@@ -344,7 +348,7 @@ export async function issueDueBills(params: {
       INNER JOIN members mem ON mem.id = m.member_id
       WHERE cs.subject_type = 'membership'
         AND cs.status = 'active'
-        AND m.status = 'active'
+        AND (m.status = 'active' OR (m.status = 'ended' AND m.leave_effective_date IS NOT NULL))
         AND s.status = 'active'
         ${params.membershipId ? "AND m.id = ?" : ""}
     `;
@@ -490,13 +494,13 @@ export async function issueDueBills(params: {
           .bind(
             lastPeriod ? lastPeriod.index + 1 : row.sched_next_index,
             lastPeriod ? lastPeriod.startDate : null,
-            shouldEndLeaveNow ? "ended" : "active",
+            shouldEndLeaveNow && periods.length < maxPeriods ? "ended" : "active",
             nowIso,
             row.sched_id,
           ),
       );
 
-      if (shouldEndLeaveNow) {
+      if (shouldEndLeaveNow && row.mship_status === "active") {
         batchStatements.push(
           params.db
             .prepare(
@@ -527,11 +531,13 @@ export async function issueDueBills(params: {
       try {
         await params.db.batch(batchStatements);
         generatedReceivableCount += periods.length;
-        if (shouldEndLeaveNow) {
+        if (shouldEndLeaveNow && row.mship_status === "active") {
           endedScheduledLeavesCount += 1;
         }
-      } catch {
-        // Concurrent or duplicate occurrence skipped safely
+      } catch (err) {
+        if (!(err instanceof Error) || !/constraint|unique|check/i.test(err.message)) throw err;
+        const latest = await params.db.prepare("SELECT version FROM cycle_schedules WHERE id = ?").bind(row.sched_id).first<{version: number}>();
+        if (latest?.version === row.sched_version) throw err;
       }
     }
   }
@@ -753,6 +759,11 @@ export async function listBills(
     subjectId?: string;
     asOfInstant?: Date;
     limit?: number;
+    offset?: number;
+    sort?: "priority" | "service_desc" | "due_asc";
+    status?: "pending" | "settled" | "voided";
+    includeVoided?: boolean;
+    businessType?: "personal_or_host" | "shared_participant";
   } = {},
 ): Promise<BillItem[]> {
   const clauses: string[] = [];
@@ -771,26 +782,27 @@ export async function listBills(
     binds.push(filters.subjectId);
   }
 
+  if (filters.status) { clauses.push("b.status = ?"); binds.push(filters.status); }
+  else if (filters.includeVoided === false) clauses.push("b.status <> 'voided'");
+  if (filters.businessType) {
+    clauses.push(`b.direction = 'payable' AND ${filters.businessType === "shared_participant" ? "" : "NOT "}EXISTS
+      (SELECT 1 FROM subscriptions s WHERE s.id = b.subject_id AND s.business_type = 'shared_participant')`);
+  }
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const limit = Math.min(Math.max(filters.limit ?? 100, 1), 200);
-  binds.push(limit);
+  binds.push(limit, Math.max(0, filters.offset ?? 0));
 
+  const order = filters.sort === "service_desc" ? "b.service_start_date DESC, b.created_at DESC, b.id"
+    : filters.sort === "due_asc" ? "b.due_date ASC, b.created_at DESC, b.id"
+    : "CASE b.status WHEN 'pending' THEN 0 WHEN 'settled' THEN 1 ELSE 2 END, CASE WHEN b.status = 'pending' THEN b.due_date END ASC, b.service_start_date DESC, b.created_at DESC, b.id";
   const rows = await db
     .prepare(
       `SELECT b.*,
               EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
        FROM bills b
        ${whereSql}
-       ORDER BY
-         CASE b.status
-           WHEN 'pending' THEN 0
-           WHEN 'settled' THEN 1
-           ELSE 2
-         END ASC,
-         CASE WHEN b.status = 'pending' THEN b.due_date END ASC,
-         b.service_start_date DESC,
-         b.created_at DESC
-       LIMIT ?`,
+       ORDER BY ${order}
+       LIMIT ? OFFSET ?`,
     )
     .bind(...binds)
     .all<BillRow>();
@@ -801,6 +813,7 @@ export async function listBills(
 export async function listBillBatches(
   db: D1Database,
   carId?: string,
+  offset = 0,
 ): Promise<BillBatchItem[]> {
   const batchSql = `
     SELECT b.*, c.title AS car_title
@@ -810,12 +823,12 @@ export async function listBillBatches(
     ORDER BY
       CASE b.status WHEN 'open' THEN 0 ELSE 1 END ASC,
       b.start_date DESC,
-      b.created_at DESC
-    LIMIT 100
+      b.created_at DESC, b.id
+    LIMIT 100 OFFSET ?
   `;
   const batchRows = await (carId
-    ? db.prepare(batchSql).bind(carId)
-    : db.prepare(batchSql)
+    ? db.prepare(batchSql).bind(carId, offset)
+    : db.prepare(batchSql).bind(offset)
   ).all<{
     id: string;
     car_id: string;
@@ -835,7 +848,10 @@ export async function listBillBatches(
     return [];
   }
 
-  const allBills = await listBills(db, { direction: "receivable", carId, limit: 200 });
+  const ids = batchRows.results.map(b => b.id);
+  const allRows = await db.prepare(`SELECT b.*, EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
+    FROM bills b WHERE b.batch_id IN (${ids.map(() => "?").join(",")})`).bind(...ids).all<BillRow>();
+  const allBills = allRows.results.map(row => mapBillRow(row));
   const billsByBatch = new Map<string, BillItem[]>();
   for (const bill of allBills) {
     if (!bill.batchId) continue;

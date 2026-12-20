@@ -2,7 +2,7 @@
 
 私人订阅及合租管理：维护订阅、车友合租与实际平台账号，自动出账、Telegram 群内付款确认、账户余额预测、轻量财务统计与续费提醒。不是收费或自动支付平台。单所有者使用，合租成员无需后台账号。
 
-当前状态（2026-12-18）：**S01.1–S06 核心闭环已上线运行（Schema `v9`）；已完成左侧边栏 UI 架构与全站 8/8 页面（概览 / 订阅 / 合租 / 账单 / 资金 / 财务 / 通知与调度 / 系统设置）的 UI 与术语改造，下一步为生产环境 Telegram Bot 与备份恢复实测验收。**
+当前开发分支（2026-12-20）：S01–S06 核心闭环及后续 UI 改版，独立审查及第二轮定向整改涉及 Schema v12。生产迁移、云构建及真实验收仍须用户批准。
 
 > 跨设备/新会话接力请先阅读：[docs/HANDOFF.md](docs/HANDOFF.md)
 
@@ -12,7 +12,7 @@
 |---|---|
 | [docs/HANDOFF.md](docs/HANDOFF.md) | **当前进度快照、接力起手步骤与待办入口** |
 | [AGENTS.md](AGENTS.md) | 所有协作者必须遵守的工程与安全硬约束 |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | D01–D288 确认决策（后追加优先） |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | D01–D302 确认决策（后追加优先） |
 | [docs/UI_TERMINOLOGY_AND_UX_GUIDE.md](docs/UI_TERMINOLOGY_AND_UX_GUIDE.md) | 全站统一 UI 交互与专业中文术语规范 |
 | [docs/PRODUCT_REQUIREMENTS.md](docs/PRODUCT_REQUIREMENTS.md) | 产品范围、菜单与业务流基线 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 技术架构、数据模型、API、事务与安全设计 |
@@ -23,10 +23,13 @@
 
 ## 快速开发与部署约定
 
+最终财务核算使用人民币 CNY，外币账户保留原币流水与实际加权成本。周期订阅默认手动确认付款。Telegram 页面加密保存需要独立 Worker Secret `TELEGRAM_CREDENTIALS_KEY`（至少 32 个高熵字符）。备份恢复前须开启维护模式并下载、确认保存当前备份。
+
 - **技术栈与运行环境**：TypeScript + Vue 3 + Vite + Hono + grammY，运行在 **Cloudflare Workers Free + 单 D1 (`nexsub-db`) + 单 Cron (`0 * * * *`) + Worker Static Assets**。Telegram Bot 可不配置。
 - **GitHub 仓库与分支**：`https://github.com/miozen/nexsub`（`dev` 日常开发，`main` 仅合入通过门禁的稳定提交）。
 - **本地与 CI 门禁**：
   ```bash
+  # Node.js 22（与 GitHub CI 一致）
   npm ci
   npm run check && test ! -d dist
   ```

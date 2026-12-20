@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CURRENT_SCHEMA_VERSION } from "../../src/domain/system/schema";
 import {
   checkDatabaseWriteGate,
+  fenceBusinessWrites,
   readInstallationState,
 } from "../../src/worker/db/installation";
 import { listAppliedMigrations } from "../../src/worker/db/migrations";
@@ -76,9 +77,37 @@ describe("D1 migrations and installation metadata", () => {
       "0008_s07_car_default_cycle.sql",
       "0009_s07_car_anchor_date.sql",
       "0010_s08_telegram_bot_secrets.sql",
+      "0011_audit_qr_composite.sql",
+      "0012_r2_backup_guard_and_indexes.sql",
     ]);
   });
 
+  it("migrates v10 data to v12 without overwriting existing Telegram ciphertext or runtime epoch", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS.slice(0, 10));
+    expect((await readInstallationState(testEnv.DB)).installation?.schemaVersion).toBe(10);
+    await testEnv.DB.prepare("UPDATE preferences SET base_currency = 'USD', theme = 'dark' WHERE id = 1").run();
+    await testEnv.DB.prepare("UPDATE installation SET runtime_epoch = 7, maintenance_mode = 1 WHERE id = 1").run();
+    await testEnv.DB.prepare("UPDATE telegram_bot_secrets SET bot_token_enc = 'v1:synthetic:legacy' WHERE id = 1").run();
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const install = await readInstallationState(testEnv.DB);
+    expect(install.installation?.schemaVersion).toBe(12);
+    expect(install.installation?.runtimeEpoch).toBe(7);
+    expect(install.installation?.maintenanceMode).toBe(true);
+    const prefs = await testEnv.DB.prepare("SELECT base_currency, theme FROM preferences WHERE id = 1").first();
+    expect(prefs).toEqual({base_currency: "CNY", theme: "dark"});
+    const secret = await testEnv.DB.prepare("SELECT bot_token_enc FROM telegram_bot_secrets WHERE id = 1").first();
+    expect(secret).toEqual({bot_token_enc: "v1:synthetic:legacy"});
+  });
+  it("NXS-AUD-009: rejects an already-admitted write after entering maintenance or changing epoch", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const admitted = fenceBusinessWrites(testEnv.DB, 1);
+    await testEnv.DB.prepare("UPDATE installation SET maintenance_mode = 1 WHERE id = 1").run();
+    await expect(admitted.prepare("UPDATE preferences SET default_lead_days = 99 WHERE id = 1").run()).rejects.toThrow();
+    await testEnv.DB.prepare("UPDATE installation SET maintenance_mode = 0, runtime_epoch = 2 WHERE id = 1").run();
+    await expect(admitted.prepare("UPDATE preferences SET default_lead_days = 99 WHERE id = 1").run()).rejects.toThrow();
+    const row = await testEnv.DB.prepare("SELECT default_lead_days FROM preferences WHERE id = 1").first<{default_lead_days: number}>();
+    expect(row?.default_lead_days).not.toBe(99);
+  });
   it("enforces schema compatibility and maintenance write gates", async () => {
     await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
 

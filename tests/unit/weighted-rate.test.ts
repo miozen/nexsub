@@ -109,7 +109,7 @@ describe("Moving Weighted Average FX (D291)", () => {
     expect(states.get("a1")?.rateDecimal).toBe("7.3");
   });
 
-  it("preserves existing weighted rate when a positive recharge has no base purchase cost", () => {
+  it("marks unknown cost instead of inventing an average", () => {
     const entries: WeightedLedgerEntry[] = [
       {
         accountId: "a1",
@@ -138,7 +138,7 @@ describe("Moving Weighted Average FX (D291)", () => {
       minorUnitsMap,
     });
     expect(states.get("a1")?.balanceMinor).toBe(20_000);
-    expect(states.get("a1")?.rateDecimal).toBe("7.2");
+    expect(states.get("a1")?.rateDecimal).toBeNull();
   });
 
   it("handles zero-decimal currency (JPY) and multi-account aggregation", () => {
@@ -179,5 +179,39 @@ describe("Moving Weighted Average FX (D291)", () => {
     expect(agg.get("JPY")?.rateDecimal).toBe("0.051");
     expect(agg.get("JPY")?.remainingNativeMinor).toBe(4000);
     expect(agg.get("JPY")?.remainingCostBaseMinor).toBe(20400);
+  });
+
+  it("REV-003: ignores bogus manual purchaseCostMinor on ordinary foreign outflows while preserving bill_correction", () => {
+    const entries: WeightedLedgerEntry[] = [
+      {
+        accountId: "php1",
+        currencyCode: "PHP",
+        signedMinor: 10_000,
+        kind: "initial",
+        purchaseCostMinor: 1_000,
+        purchaseCostCurrencyCode: "CNY",
+        occurredAt: "2026-12-01T00:00:00Z",
+      },
+      {
+        accountId: "php1",
+        currencyCode: "PHP",
+        signedMinor: -1_000,
+        kind: "bill_refund",
+        purchaseCostMinor: 900, // bogus manual cost MUST NOT drain pool to 100
+        purchaseCostCurrencyCode: "CNY",
+        occurredAt: "2026-12-02T00:00:00Z",
+      },
+    ];
+    const states = computeMovingWeightedAccountStates({
+      entries,
+      baseCurrency: "CNY",
+      baseMinorUnits: 2,
+      minorUnitsMap: new Map([
+        ["CNY", 2],
+        ["PHP", 2],
+      ]),
+    });
+    expect(states.get("php1")?.balanceMinor).toBe(9_000);
+    expect(states.get("php1")?.costPoolBaseMinor).toBe(900);
   });
 });

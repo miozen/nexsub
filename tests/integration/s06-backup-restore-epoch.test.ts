@@ -1,7 +1,12 @@
 import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  BACKUP_FORMAT_ID,
+  BACKUP_FORMAT_VERSION,
   decryptBackupArchive,
+  encryptBackupArchive,
+  packStoreZip,
+  sha256BytesHex,
   unpackStoreZip,
 } from "../../src/domain/backup/cryptoZip";
 import type {
@@ -89,6 +94,17 @@ async function setupAuth() {
   const body = (await resp.json()) as ApiSuccess<SessionStatusData>;
   const cookie = resp.headers.get("set-cookie")?.split(";")[0] ?? "";
   return { app, env: cfgEnv, cookie, csrf: body.data.csrfToken ?? "" };
+}
+
+async function prepareRestoreCheckpoint(testEnv: TestEnv): Promise<string> {
+  await testEnv.DB.prepare("UPDATE installation SET maintenance_mode = 1, automation_paused = 1, updated_at = ? WHERE id = 1")
+    .bind(new Date().toISOString()).run();
+  const checkpoint = await createEncryptedBackupSnapshot({
+    db: testEnv.DB, env: testEnv, backupKind: "manual_download", requestId: "restore_checkpoint",
+  });
+  if (!checkpoint.ok) throw new Error(checkpoint.message);
+  expect(checkpoint.encryptedBytes.length).toBeGreaterThan(0);
+  return checkpoint.backupId;
 }
 
 describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace Restore (AC-H06, AC-H09, AC-14)", () => {
@@ -272,7 +288,14 @@ describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace
     expect(preview.accountBalanceSums[0]?.ledgerSumMinor).toBe(5000);
 
     // Mid-restore failure keeps original data intact, sets restore_state='failed', and maintains lock (AC-H06 / AC-H09)
+    const withoutCheckpoint = await commitEncryptedRestore({
+      db: cfgEnv.DB, env: cfgEnv, encryptedBytes: encBytes, currentPassword: OWNER_PASSWORD,
+      confirmed: true, requestId: "no-checkpoint",
+    });
+    expect(withoutCheckpoint.ok).toBe(false);
+    const checkpointBackupId = await prepareRestoreCheckpoint(cfgEnv);
     const failRestore = await commitEncryptedRestore({
+      checkpointBackupId,
       db: cfgEnv.DB,
       env: cfgEnv,
       encryptedBytes: encBytes,
@@ -305,6 +328,7 @@ describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace
         },
         body: JSON.stringify({
           backupBase64: b64,
+          checkpointBackupId,
           currentPassword: OWNER_PASSWORD,
           confirmed: true,
         }),
@@ -387,6 +411,7 @@ describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace
     });
 
     const restoreRes = await commitEncryptedRestore({
+      checkpointBackupId: await prepareRestoreCheckpoint(inst2.env),
       db: inst2.env.DB,
       env: inst2.env,
       encryptedBytes: exportedBytes,
@@ -518,6 +543,7 @@ describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace
 
     // Commit restore over existing instance that still has the channel-bound qr_assets row
     const restore = await commitEncryptedRestore({
+      checkpointBackupId: await prepareRestoreCheckpoint(inst.env),
       db: inst.env.DB,
       env: inst.env,
       encryptedBytes: snap.encryptedBytes,
@@ -561,6 +587,7 @@ describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace
 
     // Commit restore from plain .zip without password
     const plainRestore = await commitEncryptedRestore({
+      checkpointBackupId: await prepareRestoreCheckpoint(envWithoutBackupKey),
       db: envWithoutBackupKey.DB,
       env: envWithoutBackupKey,
       encryptedBytes: plainSnap.encryptedBytes,
@@ -735,5 +762,276 @@ describe("S06 Encrypted Backup, Tamper Rejection, Epoch Bump, Rollback & Replace
     expect(sessResp.status).toBe(200);
     const sessBody = (await sessResp.json()) as ApiSuccess<SessionStatusData>;
     expect(sessBody.data.authenticated).toBe(true);
+  });
+
+  it("REV-001: blocks replace-restore when pre-restore checkpoint fails restore validation or data mutates after checkpoint", async () => {
+    const inst = await setupAuth();
+
+    // 1) Export an earlier valid empty-DB backup
+    const oldBackup = await createEncryptedBackupSnapshot({
+      db: inst.env.DB,
+      env: inst.env,
+      backupKind: "manual_download",
+      requestId: "req_rev001_old",
+    });
+    if (!oldBackup.ok) throw new Error(oldBackup.message);
+
+    // 2) Create new subscription, bill (3000), and payment (1000)
+    const sub = await createSubscription({
+      db: inst.env.DB,
+      name: "REV-001 Live Sub",
+      businessType: "personal",
+      billingMode: "one_time",
+      amountMinor: 3000,
+      currencyCode: "CNY",
+      anchorDate: "2026-12-01",
+      requestId: "req_rev001_sub",
+    });
+    if (!sub.ok) throw new Error(sub.message);
+    await issueDueBills({ db: inst.env.DB, asOfDate: "2026-12-01", requestId: "req_rev001_issue" });
+    const bill = await inst.env.DB.prepare(`SELECT id FROM bills LIMIT 1`).first<{ id: string }>();
+    if (!bill) throw new Error("Missing bill");
+    const pay = await recordBillPayment({
+      db: inst.env.DB,
+      billId: bill.id,
+      billMinor: 1000,
+      source: "manual_verified",
+      commandKey: "cmd_rev001_pay",
+      requestId: "req_rev001_pay",
+    });
+    expect(pay.ok).toBe(true);
+
+    // 3) Synthesize historical inconsistency (bill projection net=0, remaining=3000 while settlement=1000)
+    await inst.env.DB.prepare(
+      `UPDATE bills SET net_settled_minor = 0, remaining_minor = 3000 WHERE id = ?`,
+    )
+      .bind(bill.id)
+      .run();
+
+    // 4) Enter maintenance mode and export pre-restore checkpoint (raw diagnostic export allowed)
+    await inst.env.DB.prepare(
+      `UPDATE installation SET maintenance_mode = 1, automation_paused = 1, updated_at = ? WHERE id = 1`,
+    )
+      .bind(new Date().toISOString())
+      .run();
+    const badCheckpoint = await createEncryptedBackupSnapshot({
+      db: inst.env.DB,
+      env: inst.env,
+      backupKind: "manual_download",
+      requestId: "req_rev001_bad_cp",
+    });
+    expect(badCheckpoint.ok).toBe(true);
+    if (!badCheckpoint.ok) throw new Error(badCheckpoint.message);
+
+    // Previewing this diagnostic export must fail validation
+    const previewBad = await previewEncryptedRestore({
+      encryptedBytes: badCheckpoint.encryptedBytes,
+      env: inst.env,
+    });
+    expect(previewBad.ok).toBe(false);
+
+    // 5) Attempting to authorize overwrite restore with the unrecoverable checkpoint MUST be rejected
+    const blockedRestore = await commitEncryptedRestore({
+      db: inst.env.DB,
+      env: inst.env,
+      encryptedBytes: oldBackup.encryptedBytes,
+      currentPassword: OWNER_PASSWORD,
+      confirmed: true,
+      checkpointBackupId: badCheckpoint.backupId,
+      requestId: "req_rev001_commit_blocked",
+    });
+    expect(blockedRestore.ok).toBe(false);
+
+    // Existing subscription must remain intact
+    const subCnt = await inst.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM subscriptions`,
+    ).first<{ cnt: number }>();
+    expect(subCnt?.cnt).toBe(1);
+
+    // 6) Repair synthetic inconsistency -> fresh checkpoint succeeds & validates -> but if data mutates after checkpoint, restore is blocked
+    await inst.env.DB.prepare(
+      `UPDATE bills SET net_settled_minor = 1000, remaining_minor = 2000 WHERE id = ?`,
+    )
+      .bind(bill.id)
+      .run();
+    const goodCheckpoint = await createEncryptedBackupSnapshot({
+      db: inst.env.DB,
+      env: inst.env,
+      backupKind: "manual_download",
+      requestId: "req_rev001_good_cp",
+    });
+    expect(goodCheckpoint.ok).toBe(true);
+    if (!goodCheckpoint.ok) throw new Error(goodCheckpoint.message);
+
+    // Mutate data after checkpoint was validated
+    await inst.env.DB.prepare(`UPDATE subscriptions SET name = 'Mutated After Checkpoint' WHERE id = ?`)
+      .bind(sub.subscriptionId)
+      .run();
+    const staleRestore = await commitEncryptedRestore({
+      db: inst.env.DB,
+      env: inst.env,
+      encryptedBytes: oldBackup.encryptedBytes,
+      currentPassword: OWNER_PASSWORD,
+      confirmed: true,
+      checkpointBackupId: goodCheckpoint.backupId,
+      requestId: "req_rev001_stale_cp",
+    });
+    expect(staleRestore.ok).toBe(false);
+
+    // Fresh checkpoint after final state allows clean restore
+    const freshCheckpoint = await createEncryptedBackupSnapshot({
+      db: inst.env.DB,
+      env: inst.env,
+      backupKind: "manual_download",
+      requestId: "req_rev001_fresh_cp",
+    });
+    if (!freshCheckpoint.ok) throw new Error(freshCheckpoint.message);
+    const okRestore = await commitEncryptedRestore({
+      db: inst.env.DB,
+      env: inst.env,
+      encryptedBytes: oldBackup.encryptedBytes,
+      currentPassword: OWNER_PASSWORD,
+      confirmed: true,
+      checkpointBackupId: freshCheckpoint.backupId,
+      requestId: "req_rev001_ok",
+    });
+    expect(okRestore.ok).toBe(true);
+  });
+
+  it("REV-004: rejects malformed backup rows/missing tables without getting stuck in restoring state and allows safe retry", async () => {
+    const inst = await setupAuth();
+    const sub = await createSubscription({
+      db: inst.env.DB,
+      name: "REV-004 Intact Sub",
+      businessType: "personal",
+      billingMode: "one_time",
+      amountMinor: 1500,
+      currencyCode: "CNY",
+      anchorDate: "2026-12-01",
+      requestId: "req_rev004_sub",
+    });
+    if (!sub.ok) throw new Error(sub.message);
+
+    // Take a valid baseline backup
+    const validSnap = await createEncryptedBackupSnapshot({
+      db: inst.env.DB,
+      env: inst.env,
+      backupKind: "manual_download",
+      requestId: "req_rev004_valid",
+    });
+    if (!validSnap.ok) throw new Error(validSnap.message);
+
+    // Helper to build a tampered-yet-checksum-valid backup archive
+    const encoder = new TextEncoder();
+    const buildCustomArchive = async (
+      mutateTables: (tables: Record<string, unknown>) => void,
+    ): Promise<Uint8Array> => {
+      const zip = await decryptBackupArchive(validSnap.encryptedBytes, BACKUP_KEY);
+      const files = unpackStoreZip(zip);
+      const dataObj = JSON.parse(new TextDecoder().decode(files.get("data.json"))) as {
+        tables: Record<string, unknown>;
+      };
+      const qrBytes = files.get("qr_assets.json")!;
+      mutateTables(dataObj.tables);
+      const dataBytes = encoder.encode(JSON.stringify(dataObj));
+      const [dataHash, qrHash] = await Promise.all([
+        sha256BytesHex(dataBytes),
+        sha256BytesHex(qrBytes),
+      ]);
+      const counts: Record<string, number> = {};
+      for (const [k, v] of Object.entries(dataObj.tables)) {
+        if (Array.isArray(v)) counts[k] = v.length;
+      }
+      counts.qr_assets = (JSON.parse(new TextDecoder().decode(qrBytes)) as unknown[]).length;
+      const manifest = {
+        format: BACKUP_FORMAT_ID,
+        formatVersion: BACKUP_FORMAT_VERSION,
+        schemaVersion: validSnap.manifest.schemaVersion,
+        runtimeEpoch: validSnap.manifest.runtimeEpoch,
+        snapshotAt: validSnap.manifest.snapshotAt,
+        counts,
+        fileChecksums: {
+          "data.json": dataHash,
+          "qr_assets.json": qrHash,
+        },
+      };
+      const manifestBytes = encoder.encode(JSON.stringify(manifest));
+      const repacked = packStoreZip([
+        { name: "manifest.json", bytes: manifestBytes },
+        { name: "data.json", bytes: dataBytes },
+        { name: "qr_assets.json", bytes: qrBytes },
+      ]);
+      return encryptBackupArchive(repacked, BACKUP_KEY);
+    };
+
+    const checkpointId = await prepareRestoreCheckpoint(inst.env);
+
+    // Case 1: Empty object row `{}` (previously threw outside try/catch and stuck restore_state='restoring')
+    const emptyRowArchive = await buildCustomArchive((tables) => {
+      tables.members = [{}];
+    });
+    const resEmpty = await commitEncryptedRestore({
+      db: inst.env.DB,
+      env: inst.env,
+      encryptedBytes: emptyRowArchive,
+      currentPassword: OWNER_PASSWORD,
+      confirmed: true,
+      checkpointBackupId: checkpointId,
+      requestId: "req_rev004_empty",
+    });
+    expect(resEmpty.ok).toBe(false);
+    const statusAfterEmpty = await readBackupModuleStatus(inst.env.DB, inst.env);
+    expect(statusAfterEmpty.restoreState).not.toBe("restoring");
+
+    // Case 2: Missing required table
+    const missingTableArchive = await buildCustomArchive((tables) => {
+      delete tables.subscriptions;
+    });
+    const resMissing = await commitEncryptedRestore({
+      db: inst.env.DB,
+      env: inst.env,
+      encryptedBytes: missingTableArchive,
+      currentPassword: OWNER_PASSWORD,
+      confirmed: true,
+      checkpointBackupId: checkpointId,
+      requestId: "req_rev004_missing",
+    });
+    expect(resMissing.ok).toBe(false);
+    const statusAfterMissing = await readBackupModuleStatus(inst.env.DB, inst.env);
+    expect(statusAfterMissing.restoreState).not.toBe("restoring");
+
+    // Case 3: Incomplete columns (missing NOT NULL display_name)
+    const badColArchive = await buildCustomArchive((tables) => {
+      tables.members = [{ id: "mem_incomplete" }];
+    });
+    const resBadCol = await commitEncryptedRestore({
+      db: inst.env.DB,
+      env: inst.env,
+      encryptedBytes: badColArchive,
+      currentPassword: OWNER_PASSWORD,
+      confirmed: true,
+      checkpointBackupId: checkpointId,
+      requestId: "req_rev004_badcol",
+    });
+    expect(resBadCol.ok).toBe(false);
+    const statusAfterBadCol = await readBackupModuleStatus(inst.env.DB, inst.env);
+    expect(statusAfterBadCol.restoreState).not.toBe("restoring");
+
+    // Original data intact & safe retry with valid backup succeeds!
+    const subCnt = await inst.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM subscriptions`,
+    ).first<{ cnt: number }>();
+    expect(subCnt?.cnt).toBe(1);
+
+    const retryOk = await commitEncryptedRestore({
+      db: inst.env.DB,
+      env: inst.env,
+      encryptedBytes: validSnap.encryptedBytes,
+      currentPassword: OWNER_PASSWORD,
+      confirmed: true,
+      checkpointBackupId: checkpointId,
+      requestId: "req_rev004_retry_ok",
+    });
+    expect(retryOk.ok).toBe(true);
   });
 });

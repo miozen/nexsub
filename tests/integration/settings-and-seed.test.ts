@@ -148,7 +148,7 @@ describe("Settings, Reference Data Seed, Exchange Rates, and Maintenance Gate (A
         body: JSON.stringify({
           expectedVersion: 1,
           timezone: "Asia/Tokyo",
-          baseCurrency: "USD",
+          baseCurrency: "CNY",
           theme: "dark",
           defaultLeadDays: 10,
           defaultDueOffsetDays: 3,
@@ -159,7 +159,7 @@ describe("Settings, Reference Data Seed, Exchange Rates, and Maintenance Gate (A
     expect(patchResp.status).toBe(200);
     const updated = ((await patchResp.json()) as ApiSuccess<SystemPreferences>).data;
     expect(updated.version).toBe(2);
-    expect(updated.baseCurrency).toBe("USD");
+    expect(updated.baseCurrency).toBe("CNY");
     expect(updated.timezone).toBe("Asia/Tokyo");
 
     // Stale expectedVersion rejected with 409 CONFLICT
@@ -177,9 +177,9 @@ describe("Settings, Reference Data Seed, Exchange Rates, and Maintenance Gate (A
     );
     expect(staleResp.status).toBe(409);
 
-    // Cannot deactivate current baseCurrency (USD)
+    // Cannot deactivate current baseCurrency (CNY)
     const disableBaseResp = await app.fetch(
-      new Request("https://nexsub.local/api/v1/reference-data/currencies/USD", {
+      new Request("https://nexsub.local/api/v1/reference-data/currencies/CNY", {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",

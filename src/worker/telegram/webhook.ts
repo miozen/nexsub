@@ -1,7 +1,7 @@
 import type { Update } from "grammy/types";
 import { timingSafeEqualStrings } from "../../domain/auth/password";
 import type { ApiErrorCode } from "../../shared/api";
-import { checkDatabaseWriteGate } from "../db/installation";
+import { checkDatabaseWriteGate, fenceBusinessWrites } from "../db/installation";
 import { reviewPaymentClaim, submitPaymentClaim } from "../db/settlements";
 import {
   consumeAdminBindCode,
@@ -13,7 +13,6 @@ import {
 } from "../db/telegram";
 import { resolveRuntimeConfig, type WorkerBindings } from "../env";
 import { processOutboxQueue } from "../scheduler/outbox";
-import { syncBillBatchToTelegram } from "./batchSync";
 import { TelegramApiClient, type TelegramTransport } from "./client";
 
 interface CallbackTokenRow {
@@ -123,7 +122,7 @@ export async function handleTelegramWebhookRequest(params: {
   }
   const update = parsedUpdate.value;
 
-  const db = env.DB;
+  const db = fenceBusinessWrites(env.DB, gate.installation.runtimeEpoch);
   const runtimeEpoch = gate.installation.runtimeEpoch;
   const client = new TelegramApiClient({
     botToken,
@@ -408,6 +407,7 @@ export async function handleTelegramWebhookRequest(params: {
             `SELECT id, chat_id, topic_id, message_id
              FROM telegram_message_bindings
              WHERE bill_batch_id = ? AND chat_id = ? AND message_id = ?
+               AND EXISTS(SELECT 1 FROM bill_batches bb JOIN car_notification_configs cfg ON cfg.car_id = bb.car_id WHERE bb.id = telegram_message_bindings.bill_batch_id AND cfg.target_id = telegram_message_bindings.target_id AND cfg.notify_enabled = 1)
              LIMIT 1`,
           )
           .bind(tokenRow.bill_batch_id, msgChatId, msgId)
@@ -473,6 +473,8 @@ export async function handleTelegramWebhookRequest(params: {
         actorTgUserId,
         source: "member_self_report",
         forceReviewMode: isFirstTimeUnboundClaim,
+        expectedBillVersion: tokenRow.expected_version,
+        expectedBatchId: tokenRow.bill_batch_id,
         commandKey: `tg_cb:${token}`,
         requestId: `tg_${query.id}`,
       });
@@ -494,57 +496,15 @@ export async function handleTelegramWebhookRequest(params: {
             ? "✅ 已确认付款"
             : "⏳ 已提交付款申报，等待管理员审核确认。";
 
-      const batchId = tokenRow.bill_batch_id;
       const syncAndDispatch = async (): Promise<void> => {
-        // Direct immediate group message edit in parallel with lightweight metadata updates
-        const [syncRes] = await Promise.all([
-          syncBillBatchToTelegram({
-            db,
-            client,
-            batchId,
-            runtimeEpoch,
-          }),
-          db
-            .prepare(
-              `UPDATE telegram_callback_tokens
-               SET consumed_at = COALESCE(consumed_at, ?)
-               WHERE token = ?`,
-            )
-            .bind(nowIso, token)
-            .run(),
-          recordTelegramMemberDiscovery({
-            db,
-            tgUserId: actorTgUserId,
-            tgUsername: query.from.username ?? null,
-            tgDisplayName: [query.from.first_name, query.from.last_name].filter(Boolean).join(" "),
-            chatId: msgChatId,
-            topicId: msgTopicId,
-            source: "interaction",
-          }),
-        ]);
-
-        if (syncRes.status === "sent" || syncRes.status === "skipped") {
-          // Mark matching batch sync outbox rows as sent so Outbox/Cron won't edit the same message twice
-          await db
-            .prepare(
-              `UPDATE outbox_events
-               SET status = 'sent', lease_until = NULL, updated_at = ?
-               WHERE target_type = 'bill_batch' AND target_id = ? AND status IN ('pending', 'retry')`,
-            )
-            .bind(new Date().toISOString(), batchId)
-            .run();
-        }
-
-        // For review mode (or if direct batch sync failed), flush Outbox to send admin review DM / retry
-        if (claimRes.mode === "review" || (syncRes.status !== "sent" && syncRes.status !== "skipped")) {
-          await processOutboxQueue({
-            db,
-            env,
-            runtimeEpoch,
-            transport,
-            limit: 10,
-          });
-        }
+        await db.prepare("UPDATE telegram_callback_tokens SET consumed_at = COALESCE(consumed_at, ?) WHERE token = ?")
+          .bind(nowIso, token).run();
+        await recordTelegramMemberDiscovery({
+          db, tgUserId: actorTgUserId, tgUsername: query.from.username ?? null,
+          tgDisplayName: [query.from.first_name, query.from.last_name].filter(Boolean).join(" "),
+          chatId: msgChatId, topicId: msgTopicId, source: "interaction",
+        });
+        await processOutboxQueue({ db, env, runtimeEpoch, transport, limit: 10 });
       };
 
       // Fire answerCallbackQuery immediately AND kick off direct group message edit concurrently
@@ -596,56 +556,14 @@ export async function handleTelegramWebhookRequest(params: {
       }
 
       const reviewBg = runBackground(async () => {
-        const directSyncPromise = tokenRow.bill_batch_id
-          ? syncBillBatchToTelegram({
-              db,
-              client,
-              batchId: tokenRow.bill_batch_id,
-              runtimeEpoch,
-            })
-          : Promise.resolve(null);
-
-        const [syncRes] = await Promise.all([
-          directSyncPromise,
-          db
-            .prepare(
-              `UPDATE telegram_callback_tokens
-               SET consumed_at = COALESCE(consumed_at, ?)
-               WHERE token = ?`,
-            )
-            .bind(nowIso, token)
-            .run(),
-          msgId
-            ? client.editMessageText({
-                chatId: msgChatId,
-                messageId: msgId,
-                text:
-                  decision === "accept"
-                    ? "✅ <b>已确认收款</b>，群内账单已同步更新。"
-                    : "❌ <b>已驳回申报</b>，账单保持待付状态并已同步群消息。",
-                replyMarkup: { inline_keyboard: [] },
-              })
-            : Promise.resolve(),
-        ]);
-
-        if (tokenRow.bill_batch_id && syncRes && (syncRes.status === "sent" || syncRes.status === "skipped")) {
-          await db
-            .prepare(
-              `UPDATE outbox_events
-               SET status = 'sent', lease_until = NULL, updated_at = ?
-               WHERE target_type = 'bill_batch' AND target_id = ? AND status IN ('pending', 'retry')`,
-            )
-            .bind(new Date().toISOString(), tokenRow.bill_batch_id)
-            .run();
-        } else {
-          await processOutboxQueue({
-            db,
-            env,
-            runtimeEpoch,
-            transport,
-            limit: 10,
-          });
-        }
+        await db.prepare("UPDATE telegram_callback_tokens SET consumed_at = COALESCE(consumed_at, ?) WHERE token = ?")
+          .bind(nowIso, token).run();
+        if (msgId) await client.editMessageText({
+          chatId: msgChatId, messageId: msgId,
+          text: decision === "accept" ? "✅ <b>已确认收款</b>，群账单将同步更新。" : "❌ <b>已驳回申报</b>，账单保持待付。",
+          replyMarkup: { inline_keyboard: [] },
+        });
+        await processOutboxQueue({ db, env, runtimeEpoch, transport, limit: 10 });
       });
 
       await Promise.all([

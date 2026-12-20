@@ -1,7 +1,6 @@
 import { sha256Hex } from "../../domain/auth/password";
 import {
   computeBillBalances,
-  convertMinorByRate,
   validateNonNegativeMinor,
   validateSignedMinor,
 } from "../../domain/bills/accounting";
@@ -18,7 +17,7 @@ import type {
 } from "../../shared/api";
 import { prepareAuditStatement } from "./audit";
 import { mapBillRow } from "./bills";
-import { readEffectiveCurrencyRates } from "./weightedRates";
+import { readAccountConsumptionCost, readAccountWeightedState } from "./weightedRates";
 
 interface BillDbRow {
   id: string;
@@ -54,7 +53,9 @@ interface AccountRow {
   name: string;
   currency_code: string;
   balance_enabled: number;
+  account_kind: string;
   is_active: number;
+  version: number;
 }
 
 async function checkReceipt(
@@ -297,10 +298,11 @@ export async function listPendingPaymentClaims(
 ): Promise<PaymentClaimItem[]> {
   const rows = await db
     .prepare(
-      `SELECT pc.*, b.title_snapshot AS bill_title, m.display_name AS member_name
+      `SELECT pc.*, b.title_snapshot AS bill_title, m.display_name AS member_name, ti.tg_display_name AS actor_display_name, ti.tg_username AS actor_username
        FROM payment_claims pc
        INNER JOIN bills b ON b.id = pc.bill_id
        LEFT JOIN members m ON m.id = pc.member_id
+       LEFT JOIN tg_identities ti ON ti.tg_user_id = pc.actor_tg_user_id
        WHERE pc.status = 'pending'
        ORDER BY pc.created_at ASC`,
     )
@@ -310,6 +312,9 @@ export async function listPendingPaymentClaims(
       bill_title: string;
       member_id: string | null;
       member_name: string | null;
+      actor_tg_user_id: string | null;
+      actor_display_name: string | null;
+      actor_username: string | null;
       claimed_amount_minor: number;
       currency_code: string;
       status: PaymentClaimItem["status"];
@@ -326,6 +331,9 @@ export async function listPendingPaymentClaims(
     billTitle: r.bill_title,
     memberId: r.member_id,
     memberName: r.member_name,
+    actorTgUserId: r.actor_tg_user_id,
+    actorDisplayName: r.actor_display_name,
+    actorUsername: r.actor_username,
     claimedAmountMinor: r.claimed_amount_minor,
     currencyCode: r.currency_code,
     status: r.status,
@@ -459,7 +467,7 @@ export async function recordBillPayment(params: {
   if (accountId) {
     account = await params.db
       .prepare(
-        `SELECT id, name, currency_code, balance_enabled, is_active FROM payment_accounts WHERE id = ? LIMIT 1`,
+        `SELECT id, name, currency_code, balance_enabled, account_kind, is_active, version FROM payment_accounts WHERE id = ? LIMIT 1`,
       )
       .bind(accountId)
       .first<AccountRow>();
@@ -499,48 +507,37 @@ export async function recordBillPayment(params: {
   const resultJson = JSON.stringify({ settlementId });
   const sign = ledgerSignForBillDirection(bill.direction, "payment");
 
-  // Auto-lock base_cost_minor snapshot using account/currency moving weighted average rate (D291)
-  let resolvedBaseCostMinor: number | null = params.baseCostMinor ?? null;
-  let resolvedBaseCostCurrency: string | null =
-    params.baseCostCurrencyCode?.trim().toUpperCase() || null;
-  let resolvedExchangeRateText: string | null = params.exchangeRateText?.trim() || null;
-  let resolvedExchangeRateSource: string | null = resolvedExchangeRateText ? "manual" : null;
-
-  if (
-    resolvedBaseCostMinor === null &&
-    account &&
-    resolvedAccountMinor !== null &&
-    resolvedAccountMinor > 0
-  ) {
-    const eff = await readEffectiveCurrencyRates(params.db);
-    if (account.currency_code !== eff.baseCurrency) {
-      const rateDec =
-        eff.accountRates.get(account.id) ??
-        eff.rateMap.get(`${account.currency_code}->${eff.baseCurrency}`);
-      if (rateDec) {
-        const curRows = await params.db
-          .prepare(`SELECT code, minor_units FROM reference_currencies WHERE code IN (?, ?)`)
-          .bind(account.currency_code, eff.baseCurrency)
-          .all<{ code: string; minor_units: number }>();
-        const fromUnits =
-          curRows.results.find((r) => r.code === account.currency_code)?.minor_units ?? 2;
-        const toUnits =
-          curRows.results.find((r) => r.code === eff.baseCurrency)?.minor_units ?? 2;
-        const converted = convertMinorByRate(
-          resolvedAccountMinor,
-          fromUnits,
-          toUnits,
-          rateDec,
-        );
-        if (converted !== null && converted > 0) {
-          resolvedBaseCostMinor = converted;
-          resolvedBaseCostCurrency = eff.baseCurrency;
-          resolvedExchangeRateText = rateDec;
-          resolvedExchangeRateSource = eff.accountRates.has(account.id)
-            ? "account_weighted"
-            : "reference";
-        }
-      }
+  // Known cash/weighted acquisition costs are authoritative; manual entry fills unknown costs.
+  const knownCost = account && resolvedAccountMinor !== null
+    ? account.currency_code === "CNY" ? resolvedAccountMinor
+      : bill.direction === "payable" ? await readAccountConsumptionCost(params.db, account.id, resolvedAccountMinor) : null
+    : bill.currency_code === "CNY" && params.baseCostMinor == null ? params.billMinor : null;
+  if (params.baseCostCurrencyCode && params.baseCostCurrencyCode !== "CNY") {
+    return { ok: false, code: "BAD_INPUT", message: "历史财务成本须使用人民币 CNY。" };
+  }
+  if (knownCost !== null && params.baseCostMinor != null && params.baseCostMinor !== knownCost) {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "实付人民币成本须与实际账户金额或移动加权成本一致。" };
+  }
+  if (source === "inferred") {
+    const eligible = await params.db.prepare(`SELECT s.id FROM subscriptions s JOIN payment_accounts a ON a.id = s.default_account_id
+      WHERE s.id = ? AND s.auto_renew = 1 AND s.status = 'active' AND s.billing_mode = 'recurring'
+      AND a.id = ? AND a.is_active = 1 AND a.balance_enabled = 1 AND a.account_kind <> 'gift_card'
+      AND a.currency_code = ? AND (SELECT COALESCE(SUM(signed_minor),0) FROM account_ledger WHERE account_id = a.id) >= ?`)
+      .bind(bill.subject_id, account?.id ?? null, bill.currency_code, params.billMinor + feeMinor).first();
+    if (!eligible || bill.direction !== "payable" || knownCost === null || !account || resolvedAccountMinor !== params.billMinor) {
+      return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "该订阅未满足自动付款推定条件，须人工确认。" };
+    }
+  }
+  const resolvedBaseCostMinor = knownCost ?? params.baseCostMinor ?? null;
+  const resolvedBaseCostCurrency = resolvedBaseCostMinor !== null ? "CNY" : null;
+  const resolvedExchangeRateText = params.exchangeRateText?.trim() || null;
+  const resolvedExchangeRateSource = knownCost !== null && account?.currency_code !== "CNY" ? "account_weighted" : resolvedExchangeRateText ? "manual" : null;
+  let feeCost: number | null = null;
+  if (account && feeMinor > 0) {
+    if (account.currency_code === "CNY") feeCost = feeMinor;
+    else if (bill.direction === "payable" && resolvedAccountMinor !== null && resolvedBaseCostMinor !== null) {
+      const total = await readAccountConsumptionCost(params.db, account.id, resolvedAccountMinor + feeMinor);
+      if (total !== null) feeCost = total - resolvedBaseCostMinor;
     }
   }
 
@@ -582,7 +579,7 @@ export async function recordBillPayment(params: {
             `INSERT INTO account_ledger (
                id, account_id, signed_minor, currency_code, kind, source_type, source_id,
                purchase_cost_minor, purchase_cost_currency_code, command_key, note, occurred_at, created_at
-             ) VALUES (?, ?, ?, ?, 'fee', 'settlement', ?, NULL, NULL, ?, '收付款手续费', ?, ?)`,
+             ) VALUES (?, ?, ?, ?, 'fee', 'settlement', ?, ?, ?, ?, '收付款手续费', ?, ?)`,
           )
           .bind(
             `led_${crypto.randomUUID().slice(0, 8)}`,
@@ -590,6 +587,8 @@ export async function recordBillPayment(params: {
             -feeMinor,
             account.currency_code,
             settlementId,
+            feeCost,
+            feeCost !== null ? "CNY" : null,
             params.commandKey,
             occurredAt,
             nowIso,
@@ -599,21 +598,26 @@ export async function recordBillPayment(params: {
   }
 
   const statements: D1PreparedStatement[] = [
+    ...(account ? [params.db.prepare(
+      `INSERT INTO _d1_guards (id, must_be_one)
+       SELECT ?, CASE WHEN (SELECT version FROM payment_accounts WHERE id = ?) = ? THEN 1 ELSE 0 END`
+    ).bind(guardId + ":account", account.id, account.version),
+      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId + ":account")] : []),
     params.db
       .prepare(
         `INSERT INTO _d1_guards (id, must_be_one)
          SELECT ?, CASE
            WHEN (SELECT status FROM bills WHERE id = ?) <> 'voided'
-            AND (? IS NULL OR (SELECT version FROM bills WHERE id = ?) = ?)
+            AND (SELECT version FROM bills WHERE id = ?) = ?
             AND (SELECT net_settled_minor FROM bills WHERE id = ?) + ? <= (SELECT final_amount_minor FROM bills WHERE id = ?)
            THEN 1 ELSE 0 END`,
       )
       .bind(
         guardId,
         bill.id,
-        params.expectedBillVersion ?? null,
+
         bill.id,
-        params.expectedBillVersion ?? 0,
+        bill.version,
         bill.id,
         params.billMinor,
         bill.id,
@@ -765,6 +769,8 @@ export async function submitPaymentClaim(params: {
   actorTgUserId?: string | null;
   source?: "member_self_report" | "web_manual";
   forceReviewMode?: boolean;
+  expectedBillVersion?: number;
+  expectedBatchId?: string;
   commandKey: string;
   requestId: string;
 }): Promise<
@@ -813,6 +819,17 @@ export async function submitPaymentClaim(params: {
     .bind(params.billId)
     .first<BillDbRow>();
   if (!bill) return { ok: false, code: "NOT_FOUND", message: "账单不存在。" };
+  if (params.expectedBillVersion !== undefined && bill.version !== params.expectedBillVersion) {
+    return { ok: false, code: "CONFLICT", message: "账单已更新，请查看最新群账单再确认付款。" };
+  }
+  if (params.expectedBatchId !== undefined && bill.batch_id !== params.expectedBatchId) {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "账单与群通知不匹配。" };
+  }
+  if (params.memberId) {
+    const membership = await params.db.prepare("SELECT member_id FROM memberships WHERE id = ? AND car_id = ?")
+      .bind(bill.subject_id, bill.car_id).first<{member_id: string}>();
+    if (membership?.member_id !== params.memberId) return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "账单与成员不匹配。" };
+  }
   if (bill.direction !== "receivable") {
     return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "仅合租应收账单支持成员付款申报。" };
   }
@@ -821,8 +838,15 @@ export async function submitPaymentClaim(params: {
   }
 
   // Determine trust vs review mode from car override or system default
-  let trustMode: "trust" | "review" = params.forceReviewMode ? "review" : "trust";
-  if (!params.forceReviewMode && bill.car_id) {
+  const callbackIdentity = params.expectedBatchId && params.actorTgUserId
+    ? await params.db.prepare("SELECT member_id FROM tg_identities WHERE tg_user_id = ?").bind(params.actorTgUserId).first<{member_id: string | null}>()
+    : null;
+  if (callbackIdentity?.member_id && callbackIdentity.member_id !== params.memberId) {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "申报身份与成员不匹配。" };
+  }
+  const requireReview = params.forceReviewMode || Boolean(params.expectedBatchId && !callbackIdentity?.member_id);
+  let trustMode: "trust" | "review" = requireReview ? "review" : "trust";
+  if (!requireReview && bill.car_id) {
     const row = await params.db
       .prepare(
         `SELECT COALESCE(c.trust_mode_override, p.default_trust_mode) AS effective_mode
@@ -853,11 +877,12 @@ export async function submitPaymentClaim(params: {
             `INSERT INTO _d1_guards (id, must_be_one)
              SELECT ?, CASE
                WHEN (SELECT status FROM bills WHERE id = ?) = 'pending'
+                AND (SELECT version FROM bills WHERE id = ?) = ?
                 AND (SELECT remaining_minor FROM bills WHERE id = ?) = ?
                 AND NOT EXISTS (SELECT 1 FROM payment_claims WHERE bill_id = ? AND status = 'pending')
                THEN 1 ELSE 0 END`,
           )
-          .bind(guardId, bill.id, bill.id, claimAmount, bill.id),
+          .bind(guardId, bill.id, bill.id, bill.version, bill.id, claimAmount, bill.id),
         params.db
           .prepare(
             `INSERT INTO command_receipts (command_key, scope, request_hash, result_json, created_at)
@@ -947,15 +972,22 @@ export async function submitPaymentClaim(params: {
 
   try {
     await params.db.batch([
+      ...(params.expectedBatchId ? [
+        params.db.prepare(`INSERT INTO _d1_guards (id,must_be_one) SELECT ?, CASE WHEN EXISTS
+          (SELECT 1 FROM tg_identities WHERE tg_user_id = ? AND member_id = ?) THEN 1 ELSE 0 END`)
+          .bind(guardId + ":actor", params.actorTgUserId, params.memberId),
+        params.db.prepare("DELETE FROM _d1_guards WHERE id = ?").bind(guardId + ":actor"),
+      ] : []),
       params.db
         .prepare(
           `INSERT INTO _d1_guards (id, must_be_one)
            SELECT ?, CASE
              WHEN (SELECT status FROM bills WHERE id = ?) = 'pending'
-              AND (SELECT remaining_minor FROM bills WHERE id = ?) = ?
+              AND (SELECT version FROM bills WHERE id = ?) = ?
+                AND (SELECT remaining_minor FROM bills WHERE id = ?) = ?
              THEN 1 ELSE 0 END`,
         )
-        .bind(guardId, bill.id, bill.id, claimAmount),
+        .bind(guardId, bill.id, bill.id, bill.version, bill.id, claimAmount),
       params.db
         .prepare(
           `INSERT INTO command_receipts (command_key, scope, request_hash, result_json, created_at)
@@ -1195,7 +1227,8 @@ export async function reviewPaymentClaim(params: {
     return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "关联账单不存在或已作废。" };
   }
 
-  const applyAmount = Math.min(claim.claimed_amount_minor, bill.remaining_minor);
+  const applyAmount = claim.claimed_amount_minor;
+  if (applyAmount > bill.remaining_minor) return { ok: false, code: "CONFLICT", message: "账单待付金额已变化，请驳回旧申报后重新确认。" };
   if (applyAmount <= 0) {
     return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "账单剩余待付为 0。" };
   }
@@ -1215,7 +1248,7 @@ export async function reviewPaymentClaim(params: {
   if (accountId) {
     account = await params.db
       .prepare(
-        `SELECT id, name, currency_code, balance_enabled, is_active FROM payment_accounts WHERE id = ? LIMIT 1`,
+        `SELECT id, name, currency_code, balance_enabled, account_kind, is_active, version FROM payment_accounts WHERE id = ? LIMIT 1`,
       )
       .bind(accountId)
       .first<AccountRow>();
@@ -1231,10 +1264,26 @@ export async function reviewPaymentClaim(params: {
     }
   }
 
+  const reviewCost = account?.currency_code === "CNY" ? resolvedAccountMinor
+    : !account && bill.currency_code === "CNY" ? applyAmount : null;
   const settlementId = `stl_${crypto.randomUUID().slice(0, 8)}`;
   const resultJson = JSON.stringify({ settlementId });
   const ledgerStmts: D1PreparedStatement[] = [];
   if (claim.member_id && claim.actor_tg_user_id) {
+    const actor = await params.db.prepare("SELECT member_id FROM tg_identities WHERE tg_user_id = ?")
+      .bind(claim.actor_tg_user_id).first<{member_id: string | null}>();
+    const member = await params.db.prepare("SELECT tg_user_id FROM tg_identities WHERE member_id = ?")
+      .bind(claim.member_id).first<{tg_user_id: string}>();
+    if ((actor?.member_id && actor.member_id !== claim.member_id) || (member && member.tg_user_id !== claim.actor_tg_user_id)) {
+      return { ok: false, code: "CONFLICT", message: "申报者身份关联已变化，请先核对成员身份。" };
+    }
+    ledgerStmts.push(
+      params.db.prepare(`INSERT INTO _d1_guards (id,must_be_one) SELECT ?, CASE
+        WHEN NOT EXISTS (SELECT 1 FROM tg_identities WHERE tg_user_id = ? AND member_id IS NOT NULL AND member_id <> ?)
+        AND NOT EXISTS (SELECT 1 FROM tg_identities WHERE member_id = ? AND tg_user_id <> ?)
+        THEN 1 ELSE 0 END`).bind(guardId + ":identity", claim.actor_tg_user_id, claim.member_id, claim.member_id, claim.actor_tg_user_id),
+      params.db.prepare("DELETE FROM _d1_guards WHERE id = ?").bind(guardId + ":identity"),
+    );
     // Atomically bind first-time unbound TG claimer to the member on admin acceptance
     ledgerStmts.push(
       params.db
@@ -1256,7 +1305,7 @@ export async function reviewPaymentClaim(params: {
           `INSERT INTO account_ledger (
              id, account_id, signed_minor, currency_code, kind, source_type, source_id,
              purchase_cost_minor, purchase_cost_currency_code, command_key, note, occurred_at, created_at
-           ) VALUES (?, ?, ?, ?, 'bill_payment', 'settlement', ?, NULL, NULL, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, 'bill_payment', 'settlement', ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           `led_${crypto.randomUUID().slice(0, 8)}`,
@@ -1264,6 +1313,8 @@ export async function reviewPaymentClaim(params: {
           claimSign * resolvedAccountMinor,
           account.currency_code,
           settlementId,
+          reviewCost,
+          reviewCost !== null ? "CNY" : null,
           params.commandKey,
           `核准申报：${bill.title_snapshot}`.slice(0, 200),
           nowIso,
@@ -1287,10 +1338,11 @@ export async function reviewPaymentClaim(params: {
            SELECT ?, CASE
              WHEN (SELECT status FROM payment_claims WHERE id = ?) = 'pending'
               AND (SELECT status FROM bills WHERE id = ?) <> 'voided'
+              AND (SELECT version FROM bills WHERE id = ?) = ?
               AND (SELECT net_settled_minor FROM bills WHERE id = ?) + ? <= (SELECT final_amount_minor FROM bills WHERE id = ?)
              THEN 1 ELSE 0 END`,
         )
-        .bind(guardId, claim.id, bill.id, bill.id, applyAmount, bill.id),
+        .bind(guardId, claim.id, bill.id, bill.id, bill.version, bill.id, applyAmount, bill.id),
       params.db
         .prepare(
           `INSERT INTO command_receipts (command_key, scope, request_hash, result_json, created_at)
@@ -1321,7 +1373,7 @@ export async function reviewPaymentClaim(params: {
              id, settlement_id, account_id, signed_account_minor, account_currency_code,
              fee_minor, base_cost_minor, base_cost_currency_code, exchange_rate_text,
              exchange_rate_source, reconciled_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?)`,
         )
         .bind(
           `ca_${crypto.randomUUID().slice(0, 8)}`,
@@ -1329,6 +1381,8 @@ export async function reviewPaymentClaim(params: {
           account ? account.id : null,
           resolvedAccountMinor,
           account ? account.currency_code : null,
+          reviewCost,
+          reviewCost !== null ? "CNY" : null,
           account ? nowIso : null,
           nowIso,
         ),
@@ -1435,7 +1489,9 @@ export async function reconcileSettlement(params: {
   const row = await params.db
     .prepare(
       `SELECT s.id, s.bill_id, s.kind, s.signed_bill_minor, s.bill_currency_code,
-              s.verification_status, b.direction, ca.account_id AS existing_account_id
+              s.verification_status, b.direction, b.status AS bill_status, b.version AS bill_version,
+              ca.account_id AS existing_account_id, ca.signed_account_minor AS existing_amount,
+              ca.base_cost_minor AS existing_cost, ca.base_cost_currency_code AS existing_cost_currency
        FROM settlements s
        INNER JOIN bills b ON b.id = s.bill_id
        INNER JOIN cash_allocations ca ON ca.settlement_id = s.id
@@ -1450,31 +1506,91 @@ export async function reconcileSettlement(params: {
       bill_currency_code: string;
       verification_status: VerificationStatus;
       direction: "payable" | "receivable";
+      bill_status: string;
+      bill_version: number;
       existing_account_id: string | null;
+      existing_amount: number | null;
+      existing_cost: number | null;
+      existing_cost_currency: string | null;
     }>();
 
   if (!row) return { ok: false, code: "NOT_FOUND", message: "收付款记录不存在。" };
+  if (row.bill_status === "voided") {
+    return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "已作废账单的收付款记录不能核实。" };
+  }
   if (row.verification_status === "verified" && row.existing_account_id !== null) {
     return { ok: false, code: "CONFLICT", message: "该收付款记录已核实归属账户，不能重复入账。" };
   }
 
+  let reversedMinor = 0;
+  if (row.kind === "payment") {
+    const ambiguousHistory = await params.db
+      .prepare(
+        `SELECT 1 AS found FROM settlements
+         WHERE bill_id = ? AND kind <> 'payment' AND related_settlement_id IS NULL
+           AND (SELECT COUNT(*) FROM settlements p WHERE p.bill_id = ? AND p.kind = 'payment') > 1
+         LIMIT 1`,
+      )
+      .bind(row.bill_id, row.bill_id)
+      .first();
+    if (ambiguousHistory) {
+      return {
+        ok: false,
+        code: "UNPROCESSABLE_ENTITY",
+        message: "历史冲销或退款缺少原付款关联，请先人工核查后再核实。",
+      };
+    }
+    const revRow = await params.db
+      .prepare(
+        `SELECT COALESCE(SUM(-r.signed_bill_minor), 0) AS reversed
+         FROM settlements r
+         WHERE r.related_settlement_id = ?
+            OR (r.bill_id = ? AND r.kind <> 'payment' AND r.related_settlement_id IS NULL
+                AND (SELECT COUNT(*) FROM settlements p WHERE p.bill_id = ? AND p.kind = 'payment') = 1)`,
+      )
+      .bind(row.id, row.bill_id, row.bill_id)
+      .first<{ reversed: number }>();
+    reversedMinor = Math.max(0, revRow?.reversed ?? 0);
+  }
+
+  const absBillMinor = Math.abs(row.signed_bill_minor);
+  const effectiveBillMinor =
+    row.kind === "payment" ? Math.max(0, absBillMinor - reversedMinor) : absBillMinor;
+  if (row.kind === "payment" && effectiveBillMinor <= 0) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "该收付款记录已全额冲销或退款，无法核实入账。",
+    };
+  }
+
   const account = await params.db
     .prepare(
-      `SELECT id, name, currency_code, balance_enabled, is_active FROM payment_accounts WHERE id = ? LIMIT 1`,
+      `SELECT id, name, currency_code, balance_enabled, account_kind, is_active, version FROM payment_accounts WHERE id = ? LIMIT 1`,
     )
     .bind(params.accountId)
     .first<AccountRow>();
   if (!account) return { ok: false, code: "NOT_FOUND", message: "目标账户不存在。" };
 
-  const absBillMinor = Math.abs(row.signed_bill_minor);
   let resolvedAccountMinor: number;
   if (params.accountMinor !== undefined && params.accountMinor !== null) {
     if (!Number.isSafeInteger(params.accountMinor) || params.accountMinor <= 0) {
       return { ok: false, code: "BAD_INPUT", message: "账户金额必须为正整数。" };
     }
+    if (
+      row.kind === "payment" &&
+      account.currency_code === row.bill_currency_code &&
+      params.accountMinor > effectiveBillMinor
+    ) {
+      return {
+        ok: false,
+        code: "UNPROCESSABLE_ENTITY",
+        message: "核实金额不能超过当前有效未冲销金额。",
+      };
+    }
     resolvedAccountMinor = params.accountMinor;
   } else if (account.currency_code === row.bill_currency_code) {
-    resolvedAccountMinor = absBillMinor;
+    resolvedAccountMinor = effectiveBillMinor;
   } else {
     return {
       ok: false,
@@ -1483,6 +1599,35 @@ export async function reconcileSettlement(params: {
     };
   }
 
+  if (row.existing_account_id && (row.existing_account_id !== account.id || Math.abs(row.existing_amount ?? 0) !== resolvedAccountMinor)) {
+    return { ok: false, code: "CONFLICT", message: "原款已关联资金，金额或账户不同须先冲销原记录再重新登记。" };
+  }
+  if (params.baseCostCurrencyCode && params.baseCostCurrencyCode !== "CNY") return { ok: false, code: "BAD_INPUT", message: "历史人民币成本必须为 CNY。" };
+  if (params.baseCostMinor != null && !validateNonNegativeMinor(params.baseCostMinor)) {
+    return { ok: false, code: "BAD_INPUT", message: "历史人民币成本必须为非负整数。" };
+  }
+  const knownReconciliationCost =
+    row.existing_cost_currency === "CNY" && row.existing_cost !== null
+      ? row.existing_cost
+      : account.currency_code === "CNY"
+        ? resolvedAccountMinor
+        : (row.direction === "payable" && row.kind === "payment") ||
+            (row.direction === "receivable" && row.kind === "refund")
+          ? await readAccountConsumptionCost(params.db, account.id, resolvedAccountMinor)
+          : null;
+  if (
+    knownReconciliationCost !== null &&
+    params.baseCostMinor != null &&
+    params.baseCostMinor !== knownReconciliationCost
+  ) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "已确定人民币成本或外币加权成本，不能手工覆盖。",
+    };
+  }
+  const reconciliationCost = knownReconciliationCost ?? params.baseCostMinor ?? null;
+  const reconciliationCurrency = reconciliationCost !== null ? "CNY" : null;
   const sign = ledgerSignForBillDirection(row.direction, row.kind);
   const nowIso = new Date().toISOString();
   const guardId = crypto.randomUUID();
@@ -1510,8 +1655,8 @@ export async function reconcileSettlement(params: {
           account.currency_code,
           ledgerKind,
           row.id,
-          params.baseCostMinor ?? null,
-          params.baseCostCurrencyCode?.trim().toUpperCase() || null,
+          reconciliationCost,
+          reconciliationCurrency,
           params.commandKey,
           nowIso,
           nowIso,
@@ -1531,9 +1676,41 @@ export async function reconcileSettlement(params: {
       params.db
         .prepare(
           `INSERT INTO _d1_guards (id, must_be_one)
-           SELECT ?, CASE WHEN (SELECT verification_status FROM settlements WHERE id = ?) <> 'verified' THEN 1 ELSE 0 END`,
+           SELECT ?, CASE
+             WHEN (SELECT verification_status FROM settlements WHERE id = ?) = ?
+              AND (SELECT account_id FROM cash_allocations WHERE settlement_id = ?) IS ?
+              AND (SELECT version FROM payment_accounts WHERE id = ?) = ?
+              AND (SELECT status FROM bills WHERE id = ?) <> 'voided'
+              AND (SELECT version FROM bills WHERE id = ?) = ?
+              AND (
+                ? <> 'payment'
+                OR COALESCE((
+                  SELECT SUM(-r.signed_bill_minor)
+                  FROM settlements r
+                  WHERE r.related_settlement_id = ?
+                     OR (r.bill_id = ? AND r.kind <> 'payment' AND r.related_settlement_id IS NULL
+                         AND (SELECT COUNT(*) FROM settlements p WHERE p.bill_id = ? AND p.kind = 'payment') = 1)
+                ), 0) = ?
+              )
+             THEN 1 ELSE 0 END`,
         )
-        .bind(guardId, row.id),
+        .bind(
+          guardId,
+          row.id,
+          row.verification_status,
+          row.id,
+          row.existing_account_id,
+          account.id,
+          account.version,
+          row.bill_id,
+          row.bill_id,
+          row.bill_version,
+          row.kind,
+          row.id,
+          row.bill_id,
+          row.bill_id,
+          reversedMinor,
+        ),
       params.db
         .prepare(
           `INSERT INTO command_receipts (command_key, scope, request_hash, result_json, created_at)
@@ -1545,6 +1722,11 @@ export async function reconcileSettlement(params: {
           `UPDATE settlements SET verification_status = 'verified' WHERE id = ?`,
         )
         .bind(row.id),
+      params.db
+        .prepare(
+          `UPDATE bills SET version = version + 1, updated_at = ? WHERE id = ?`,
+        )
+        .bind(nowIso, row.bill_id),
       params.db
         .prepare(
           `UPDATE cash_allocations
@@ -1560,8 +1742,8 @@ export async function reconcileSettlement(params: {
           account.id,
           sign * resolvedAccountMinor,
           account.currency_code,
-          params.baseCostMinor ?? null,
-          params.baseCostCurrencyCode?.trim().toUpperCase() || null,
+          reconciliationCost,
+          reconciliationCurrency,
           nowIso,
           row.id,
         ),
@@ -1676,16 +1858,16 @@ export async function adjustBill(params: {
           `INSERT INTO _d1_guards (id, must_be_one)
            SELECT ?, CASE
              WHEN (SELECT status FROM bills WHERE id = ?) <> 'voided'
-              AND (? IS NULL OR (SELECT version FROM bills WHERE id = ?) = ?)
+              AND (SELECT version FROM bills WHERE id = ?) = ?
               AND (SELECT original_amount_minor FROM bills WHERE id = ?) + (SELECT adjustment_minor FROM bills WHERE id = ?) + ? >= (SELECT net_settled_minor FROM bills WHERE id = ?)
              THEN 1 ELSE 0 END`,
         )
         .bind(
           guardId,
           bill.id,
-          params.expectedBillVersion ?? null,
+
           bill.id,
-          params.expectedBillVersion ?? 0,
+          bill.version,
           bill.id,
           bill.id,
           params.signedAmountMinor,
@@ -1779,6 +1961,8 @@ export async function refundOrCorrectBill(params: {
   waiveMinor?: number;
   accountId?: string | null;
   accountMinor?: number | null;
+  feeMinor?: number;
+  baseCostMinor?: number | null;
   relatedSettlementId?: string | null;
   reason: string;
   expectedBillVersion?: number;
@@ -1805,6 +1989,11 @@ export async function refundOrCorrectBill(params: {
   ) {
     return { ok: false, code: "BAD_INPUT", message: "退款/冲销金额必须为正整数。" };
   }
+  if ((params.accountMinor != null && (!Number.isSafeInteger(params.accountMinor) || params.accountMinor <= 0 || params.accountMinor > MAX_SAFE_MINOR_AMOUNT)) ||
+      (params.feeMinor != null && !validateNonNegativeMinor(params.feeMinor)) ||
+      (params.baseCostMinor != null && !validateNonNegativeMinor(params.baseCostMinor))) {
+    return { ok: false, code: "BAD_INPUT", message: "退款资金及成本金额无效。" };
+  }
   const waiveMinor = params.waiveMinor ?? 0;
   if (!validateNonNegativeMinor(waiveMinor)) {
     return { ok: false, code: "BAD_INPUT", message: "联动减免金额须为非负整数。" };
@@ -1822,6 +2011,8 @@ export async function refundOrCorrectBill(params: {
       waiveMinor,
       accountId: params.accountId ?? null,
       accountMinor: params.accountMinor ?? null,
+      feeMinor: params.feeMinor ?? 0,
+      baseCostMinor: params.baseCostMinor ?? null,
       relatedSettlementId: params.relatedSettlementId ?? null,
       reason,
     }),
@@ -1871,20 +2062,54 @@ export async function refundOrCorrectBill(params: {
     return { ok: false, code: "UNPROCESSABLE_ENTITY", message: balanceCheck.message };
   }
 
+  const originals = await params.db.prepare(
+    `SELECT st.id, st.signed_bill_minor, ca.account_id, ca.signed_account_minor, ca.account_currency_code,
+            ca.base_cost_minor, ca.base_cost_currency_code, ca.fee_minor,
+            (SELECT purchase_cost_minor FROM account_ledger l WHERE l.source_id = st.id AND l.source_type = 'settlement' AND l.kind = 'fee') AS fee_cost_minor,
+            COALESCE((SELECT -SUM(r.signed_bill_minor) FROM settlements r WHERE r.related_settlement_id = st.id
+              OR (r.bill_id = st.bill_id AND r.kind <> 'payment' AND r.related_settlement_id IS NULL
+                AND (SELECT COUNT(*) FROM settlements p WHERE p.bill_id = st.bill_id AND p.kind = 'payment') = 1)),0) AS reversed
+     FROM settlements st JOIN cash_allocations ca ON ca.settlement_id = st.id
+     WHERE st.bill_id = ? AND st.kind = 'payment' AND (? IS NULL OR st.id = ?)
+     ORDER BY st.created_at, st.id`
+  ).bind(bill.id, params.relatedSettlementId ?? null, params.relatedSettlementId ?? null).all<{
+    id: string; signed_bill_minor: number; account_id: string | null; signed_account_minor: number | null; account_currency_code: string | null;
+    base_cost_minor: number | null; base_cost_currency_code: string | null; fee_minor: number; fee_cost_minor: number | null; reversed: number;
+  }>();
+  const ambiguousHistory = await params.db.prepare(`SELECT 1 AS found FROM settlements
+    WHERE bill_id = ? AND kind <> 'payment' AND related_settlement_id IS NULL
+      AND (SELECT COUNT(*) FROM settlements p WHERE p.bill_id = ? AND p.kind = 'payment') > 1 LIMIT 1`)
+    .bind(bill.id, bill.id).first();
+  if (ambiguousHistory) return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "历史退款缺少原付款关联，请先人工核查，避免重复退款。" };
+  const candidates = originals.results.filter(r => r.signed_bill_minor - r.reversed >= params.refundMinor);
+  const original = candidates.length === 1 ? candidates[0] : undefined;
+  if (!original) return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "请选择一笔有足够可退余额的原付款记录。" };
+  const proportion = (total: number): number => {
+    const denominator = BigInt(original.signed_bill_minor);
+    const cumulative = BigInt(Math.abs(total));
+    return Number(cumulative * BigInt(original.reversed + params.refundMinor) / denominator -
+      cumulative * BigInt(original.reversed) / denominator);
+  };
   let account: AccountRow | null = null;
   let resolvedAccountMinor: number | null = null;
-  const accountId = params.accountId?.trim() || null;
-
+  const accountId = params.accountId?.trim() || original.account_id;
+  const originalCost = original.base_cost_currency_code === "CNY" && original.base_cost_minor !== null
+    ? proportion(original.base_cost_minor) : original.account_currency_code === "CNY" && original.signed_account_minor !== null
+      ? proportion(original.signed_account_minor) : null;
   if (accountId) {
     account = await params.db
       .prepare(
-        `SELECT id, name, currency_code, balance_enabled, is_active FROM payment_accounts WHERE id = ? LIMIT 1`,
+        `SELECT id, name, currency_code, balance_enabled, account_kind, is_active, version FROM payment_accounts WHERE id = ? LIMIT 1`,
       )
       .bind(accountId)
       .first<AccountRow>();
     if (!account) return { ok: false, code: "NOT_FOUND", message: "指定账户不存在。" };
-    resolvedAccountMinor =
-      params.accountMinor ??
+    const sameAccount = account.id === original.account_id;
+    const originalAmount = sameAccount && original.signed_account_minor !== null ? proportion(original.signed_account_minor) : null;
+    if (params.kind === "correction" && (!sameAccount || (params.accountMinor != null && params.accountMinor !== originalAmount))) {
+      return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "纠错必须按原账户及原资金金额冲销。" };
+    }
+    resolvedAccountMinor = params.accountMinor ?? originalAmount ??
       (account.currency_code === bill.currency_code ? params.refundMinor : null);
     if (resolvedAccountMinor === null || resolvedAccountMinor <= 0) {
       return {
@@ -1892,6 +2117,65 @@ export async function refundOrCorrectBill(params: {
         code: "UNPROCESSABLE_ENTITY",
         message: "跨币种退款/冲销须填写账户实际金额。",
       };
+    }
+  }
+
+  // REV-003: Known CNY actual amount, original payable cost restoration, and known foreign moving weighted
+  // outflow cost MUST NOT be overridden by manual baseCostMinor.
+  let knownReverseCost: number | null = null;
+  if (params.kind === "correction") {
+    knownReverseCost = originalCost;
+  } else if (account?.currency_code === "CNY") {
+    knownReverseCost = resolvedAccountMinor;
+  } else if (account && resolvedAccountMinor !== null) {
+    if (bill.direction === "payable" && account.id === original.account_id) {
+      knownReverseCost = originalCost;
+    } else if (bill.direction === "receivable") {
+      knownReverseCost = await readAccountConsumptionCost(
+        params.db,
+        account.id,
+        resolvedAccountMinor,
+      );
+    }
+  }
+  if (
+    knownReverseCost !== null &&
+    params.baseCostMinor != null &&
+    params.baseCostMinor !== knownReverseCost
+  ) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "已有确定的人民币成本或外币移动加权成本，退款/冲销不能手工覆盖成本池。",
+    };
+  }
+  const reverseCost = knownReverseCost ?? params.baseCostMinor ?? null;
+  const fee = params.kind === "correction" ? proportion(original.fee_minor) : params.feeMinor ?? 0;
+  if (fee > 0 && !account) return { ok: false, code: "BAD_INPUT", message: "有手续费时必须指定实际账户。" };
+  let feeCost = params.kind === "correction"
+    ? original.fee_cost_minor !== null ? proportion(original.fee_cost_minor) : account?.currency_code === "CNY" ? fee : null
+    : account?.currency_code === "CNY" ? fee : null;
+  if (params.kind === "refund" && account && account.currency_code !== "CNY" && fee > 0 && resolvedAccountMinor !== null && reverseCost !== null) {
+    if (bill.direction === "receivable") {
+      const totalOutCost = await readAccountConsumptionCost(
+        params.db,
+        account.id,
+        resolvedAccountMinor + fee,
+      );
+      if (totalOutCost !== null) {
+        feeCost = Math.max(0, totalOutCost - reverseCost);
+      }
+    } else {
+      const state = await readAccountWeightedState(params.db, account.id);
+      if (state && state.costPoolBaseMinor !== null) {
+        const balance = state.balanceMinor + resolvedAccountMinor;
+        const pool = state.costPoolBaseMinor + reverseCost;
+        if (balance === fee && pool >= 0) {
+          feeCost = pool;
+        } else if (balance > fee && pool >= 0) {
+          feeCost = Number((BigInt(pool) * BigInt(fee) + BigInt(balance) / 2n) / BigInt(balance));
+        }
+      }
     }
   }
 
@@ -1929,7 +2213,7 @@ export async function refundOrCorrectBill(params: {
           `INSERT INTO account_ledger (
              id, account_id, signed_minor, currency_code, kind, source_type, source_id,
              purchase_cost_minor, purchase_cost_currency_code, command_key, note, occurred_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, 'settlement', ?, NULL, NULL, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, 'settlement', ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           `led_${crypto.randomUUID().slice(0, 8)}`,
@@ -1938,6 +2222,8 @@ export async function refundOrCorrectBill(params: {
           account.currency_code,
           params.kind === "refund" ? "bill_refund" : "bill_correction",
           settlementId,
+          reverseCost,
+          reverseCost !== null ? "CNY" : null,
           params.commandKey,
           `${params.kind === "refund" ? "退款" : "纠错冲销"}：${reason}`.slice(0, 200),
           nowIso,
@@ -1953,13 +2239,27 @@ export async function refundOrCorrectBill(params: {
     );
   }
 
+  if (account?.balance_enabled === 1 && fee > 0) {
+    extraStmts.push(params.db.prepare(`INSERT INTO account_ledger
+      (id, account_id, signed_minor, currency_code, kind, source_type, source_id, purchase_cost_minor,
+       purchase_cost_currency_code, command_key, note, occurred_at, created_at)
+      VALUES (?, ?, ?, ?, 'fee', 'settlement', ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(`led_${crypto.randomUUID().slice(0, 8)}`, account.id, params.kind === "correction" ? fee : -fee,
+        account.currency_code, settlementId, feeCost, feeCost !== null ? "CNY" : null, params.commandKey,
+        params.kind === "correction" ? "冲销原手续费" : "退款手续费", nowIso, nowIso));
+  }
+
   const statements: D1PreparedStatement[] = [
+    ...(account ? [params.db.prepare(`INSERT INTO _d1_guards (id,must_be_one)
+      SELECT ?, CASE WHEN (SELECT version FROM payment_accounts WHERE id = ?) = ? THEN 1 ELSE 0 END`)
+      .bind(guardId + ":account", account.id, account.version),
+      params.db.prepare("DELETE FROM _d1_guards WHERE id = ?").bind(guardId + ":account")] : []),
     params.db
       .prepare(
         `INSERT INTO _d1_guards (id, must_be_one)
          SELECT ?, CASE
            WHEN (SELECT status FROM bills WHERE id = ?) <> 'voided'
-            AND (? IS NULL OR (SELECT version FROM bills WHERE id = ?) = ?)
+            AND (SELECT version FROM bills WHERE id = ?) = ?
             AND (SELECT net_settled_minor FROM bills WHERE id = ?) - ? >= 0
             AND (SELECT net_settled_minor FROM bills WHERE id = ?) - ? <= (SELECT original_amount_minor FROM bills WHERE id = ?) + (SELECT adjustment_minor FROM bills WHERE id = ?) - ?
            THEN 1 ELSE 0 END`,
@@ -1967,9 +2267,9 @@ export async function refundOrCorrectBill(params: {
       .bind(
         guardId,
         bill.id,
-        params.expectedBillVersion ?? null,
+
         bill.id,
-        params.expectedBillVersion ?? 0,
+        bill.version,
         bill.id,
         params.refundMinor,
         bill.id,
@@ -1997,7 +2297,7 @@ export async function refundOrCorrectBill(params: {
         params.kind,
         -params.refundMinor,
         bill.currency_code,
-        params.relatedSettlementId ?? null,
+        original.id,
         params.commandKey,
         reason,
         nowIso,
@@ -2009,7 +2309,7 @@ export async function refundOrCorrectBill(params: {
            id, settlement_id, account_id, signed_account_minor, account_currency_code,
            fee_minor, base_cost_minor, base_cost_currency_code, exchange_rate_text,
            exchange_rate_source, reconciled_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
       )
       .bind(
         `ca_${crypto.randomUUID().slice(0, 8)}`,
@@ -2017,6 +2317,9 @@ export async function refundOrCorrectBill(params: {
         account ? account.id : null,
         resolvedAccountMinor !== null ? sign * resolvedAccountMinor : null,
         account ? account.currency_code : null,
+        fee,
+        reverseCost,
+        reverseCost !== null ? "CNY" : null,
         account ? nowIso : null,
         nowIso,
       ),
@@ -2174,7 +2477,7 @@ export async function voidBill(params: {
            SELECT ?, CASE
              WHEN (SELECT status FROM bills WHERE id = ?) <> 'voided'
               AND (SELECT net_settled_minor FROM bills WHERE id = ?) = 0
-              AND (? IS NULL OR (SELECT version FROM bills WHERE id = ?) = ?)
+              AND (SELECT version FROM bills WHERE id = ?) = ?
               AND NOT EXISTS (SELECT 1 FROM payment_claims WHERE bill_id = ? AND status = 'pending')
              THEN 1 ELSE 0 END`,
         )
@@ -2182,9 +2485,9 @@ export async function voidBill(params: {
           guardId,
           bill.id,
           bill.id,
-          params.expectedBillVersion ?? null,
+
           bill.id,
-          params.expectedBillVersion ?? 0,
+          bill.version,
           bill.id,
         ),
       params.db

@@ -61,6 +61,7 @@ const form = reactive({
   platformId: "",
   categoryId: "",
   billingMode: "recurring",
+  autoRenew: false,
   planName: "",
   regionCode: "",
   accountIdentifier: "",
@@ -79,6 +80,7 @@ const editForm = reactive({
   name: "",
   platformId: "",
   billingMode: "recurring",
+  autoRenew: false,
   planName: "",
   regionCode: "",
   accountIdentifier: "",
@@ -324,7 +326,7 @@ async function handleCreate(): Promise<void> {
       amountMinor,
       currencyCode: form.currencyCode,
       defaultAccountId: form.defaultAccountId || null,
-      autoRenew: form.billingMode === "recurring",
+      autoRenew: form.billingMode === "recurring" && form.autoRenew,
       anchorDate: form.anchorDate,
       cycleUnit: form.cycleUnit,
       cycleInterval: form.cycleInterval,
@@ -332,6 +334,7 @@ async function handleCreate(): Promise<void> {
       notes: form.notes,
     });
     form.name = "";
+    form.autoRenew = false;
     form.planName = "";
     form.accountIdentifier = "";
     form.amountInput = "";
@@ -356,6 +359,7 @@ function openEdit(sub: SubscriptionItem): void {
   editForm.name = sub.name;
   editForm.platformId = sub.platformId ?? "";
   editForm.billingMode = sub.billingMode;
+  editForm.autoRenew = sub.autoRenew;
   editForm.planName = sub.planName;
   editForm.regionCode = sub.regionCode ?? "";
   editForm.accountIdentifier = sub.accountIdentifier;
@@ -418,6 +422,7 @@ async function handleSaveEdit(): Promise<void> {
         amountMinor: nextAmountMinor,
         currencyCode: editForm.currencyCode,
         defaultAccountId: editForm.defaultAccountId || null,
+        autoRenew: editForm.billingMode === "recurring" && editForm.autoRenew,
         anchorDate: editForm.anchorDate,
         cycleUnit: editForm.cycleUnit,
         cycleInterval: editForm.cycleInterval,
@@ -456,6 +461,7 @@ async function handleSaveEdit(): Promise<void> {
         regionCode: editForm.regionCode || null,
         accountIdentifier: editForm.accountIdentifier,
         defaultAccountId: editForm.defaultAccountId || null,
+        autoRenew: editForm.billingMode === "recurring" && editForm.autoRenew,
         notes: editForm.notes,
         paymentMethodNote: "",
       });
@@ -913,6 +919,10 @@ onBeforeUnmount(() => {
                   </option>
                 </select>
               </label>
+              <label v-if="form.billingMode === 'recurring'" class="checkbox-row">
+                <input v-model="form.autoRenew" type="checkbox" :disabled="props.maintenanceMode" />
+                <span>到期自动推定付款（需已确认的付款条件）</span>
+              </label>
             </div>
           </div>
 
@@ -1107,6 +1117,10 @@ onBeforeUnmount(() => {
                     {{ formatAccountOption(a) }}
                   </option>
                 </select>
+              </label>
+              <label v-if="editForm.billingMode === 'recurring'" class="checkbox-row">
+                <input v-model="editForm.autoRenew" type="checkbox" :disabled="props.maintenanceMode" />
+                <span>到期自动推定付款（需已确认的付款条件）</span>
               </label>
             </div>
           </div>

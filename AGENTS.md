@@ -1,7 +1,7 @@
 # NexSub 工程协作规范
 
 ## 必读及优先级
-开始任何开发前读 DECISIONS.md（D01–279，后追加优先）、PRODUCT_REQUIREMENTS.md、ARCHITECTURE.md、ACCEPTANCE_CONTRACT.md、IMPLEMENTATION_PLAN.md、README.md。按阶段小步交付并取得用户确认；需求歧义或改变产品契约先讨论并追加决策。不要因“方便”自动增加功能。中文沟通、简洁稳定、低维护优先。
+开始任何开发前读 DECISIONS.md（D01–302，后追加优先）、PRODUCT_REQUIREMENTS.md、ARCHITECTURE.md、ACCEPTANCE_CONTRACT.md、IMPLEMENTATION_PLAN.md、README.md。按阶段小步交付并取得用户确认；需求歧义或改变产品契约先讨论并追加决策。不要因“方便”自动增加功能。中文沟通、简洁稳定、低维护优先。
 
 ## 硬约束
 - 私人单所有者，单密码、无用户名、不开放注册；成员无Web登录，不需私聊机器人，只在合租群点击付款；可以完全不配置Bot。

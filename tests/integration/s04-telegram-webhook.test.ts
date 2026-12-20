@@ -13,6 +13,8 @@ import {
   listTelegramDiscoveries,
   listTelegramTargets,
   readTelegramConfig,
+  resolveTelegramCredentials,
+  saveTelegramBotCredentials,
   recordTelegramMemberDiscovery,
   updateTelegramSettings,
   upsertCarNotificationConfig,
@@ -120,6 +122,25 @@ function createMockTransport() {
 }
 
 describe("S04 Telegram Webhook Auth, Bindings, Group Messages, Callbacks & In-Place Sync", () => {
+  it("NXS-AUD-014: requires independent encryption key and preserves legacy credentials", async () => {
+    const { env: cfgEnv } = await setupInitializedEnv();
+    await expect(saveTelegramBotCredentials({ db: cfgEnv.DB, env: cfgEnv, botToken: BOT_TOKEN, requestId: "missing-key" })).rejects.toThrow("TELEGRAM_CREDENTIALS_KEY");
+    await cfgEnv.DB.prepare("UPDATE telegram_bot_secrets SET bot_token_enc = 'v1:legacy:synthetic' WHERE id = 1").run();
+    const old = await resolveTelegramCredentials(cfgEnv.DB, cfgEnv);
+    expect(old.credentialWarning).toBeTruthy();
+    const stored = await cfgEnv.DB.prepare("SELECT bot_token_enc FROM telegram_bot_secrets WHERE id = 1").first<{bot_token_enc: string}>();
+    expect(stored?.bot_token_enc).toBe("v1:legacy:synthetic");
+    const keyed = { ...cfgEnv, TELEGRAM_CREDENTIALS_KEY: "synthetic-independent-key-for-tests-12345678" };
+    await saveTelegramBotCredentials({ db: cfgEnv.DB, env: keyed, botToken: BOT_TOKEN, requestId: "new-key" });
+    const resolved = await resolveTelegramCredentials(cfgEnv.DB, { ...keyed, ADMIN_BOOTSTRAP_SECRET: undefined, BACKUP_ENCRYPTION_KEY: "other-backup-key" });
+    expect(resolved.botToken).toBe(BOT_TOKEN);
+    expect(resolved.source).toBe("db");
+    expect(resolved.credentialWarning).toBeNull();
+    const encrypted = await cfgEnv.DB.prepare("SELECT bot_token_enc FROM telegram_bot_secrets WHERE id = 1").first<{bot_token_enc: string}>();
+    expect(encrypted?.bot_token_enc.startsWith("v2:")).toBe(true);
+    expect(encrypted?.bot_token_enc).not.toContain(BOT_TOKEN);
+  });
+
   it("AC-H10 / AC-M08: rejects invalid/cookie-only webhook requests, binds single admin via /bind, discovers members without auto-joining, and keeps lossless long TG IDs", async () => {
     const { app, env: cfgEnv, cookie } = await setupInitializedEnv();
     const mock = createMockTransport();
@@ -378,6 +399,11 @@ describe("S04 Telegram Webhook Auth, Bindings, Group Messages, Callbacks & In-Pl
     });
     if (!qr.ok) throw new Error(qr.message);
 
+    const otherQr = await createQrAsset({
+      db: cfgEnv.DB, label: "Second synthetic QR", contentType: "image/png", imageBase64: pngB64, requestId: "second-qr",
+    });
+    if (!otherQr.ok) throw new Error(otherQr.message);
+
     // Pre-populate stale file_id to prove automatic original-binary re-upload fallback (AC-M09 / D272)
     await cfgEnv.DB.prepare(`UPDATE qr_assets SET telegram_file_id = 'stale_old_bot_file_id' WHERE id = ?`)
       .bind(qr.qrId)
@@ -388,7 +414,7 @@ describe("S04 Telegram Webhook Auth, Bindings, Group Messages, Callbacks & In-Pl
       db: cfgEnv.DB,
       carId: car.carId,
       targetId,
-      qrAssetIds: [qr.qrId],
+      qrAssetIds: [qr.qrId, otherQr.qrId],
       themeOverride: "attendant",
       pinBillOverride: true,
       customTitle: "",
@@ -410,13 +436,13 @@ describe("S04 Telegram Webhook Auth, Bindings, Group Messages, Callbacks & In-Pl
       botToken: BOT_TOKEN,
       transport: mock.transport,
     });
-    const syncRes = await syncBillBatchToTelegram({
-      db: cfgEnv.DB,
-      client,
-      batchId: batchRow.id,
-      runtimeEpoch: 1,
-    });
-    expect(syncRes.status).toBe("sent");
+    const [syncRes, concurrentSync] = await Promise.all([
+      syncBillBatchToTelegram({ db: cfgEnv.DB, client, batchId: batchRow.id, runtimeEpoch: 1 }),
+      syncBillBatchToTelegram({ db: cfgEnv.DB, client, batchId: batchRow.id, runtimeEpoch: 1 }),
+    ]);
+    expect([syncRes.status, concurrentSync.status].sort()).toEqual(["retryable", "sent"]);
+
+    expect(mock.calls.filter(call => call.method === "sendPhoto").length).toBeGreaterThanOrEqual(3);
 
     // Verify private platform_account & private_note were NEVER sent to Telegram (D149)
     const sentPayloads = JSON.stringify(mock.calls);
@@ -524,6 +550,19 @@ describe("S04 Telegram Webhook Auth, Bindings, Group Messages, Callbacks & In-Pl
       }),
       env: cfgEnv,
       transport: mock.transport,
+    });
+    expect((await getBillDetail(cfgEnv.DB, billRow.id))?.claims).toHaveLength(0);
+
+    // Old amount/version within the same epoch and same bound message must be rejected.
+    const currentVersion = (await getBillDetail(cfgEnv.DB, billRow.id))!.bill.version;
+    const oldVersionToken = await issueCallbackToken({
+      db: cfgEnv.DB, action: "pay_bill", targetKind: "bill", targetId: billRow.id,
+      billBatchId: batchRow.id, memberId: m1.member.id, runtimeEpoch: 1, expectedVersion: currentVersion - 1,
+    });
+    await handleTelegramWebhookRequest({
+      request: buildCbReq({ fromId: 700000001, chatId: -100555666777, msgId: Number(binding.message_id),
+        topicId: 9, data: oldVersionToken, cbId: "old-version" }),
+      env: cfgEnv, transport: mock.transport,
     });
     expect((await getBillDetail(cfgEnv.DB, billRow.id))?.claims).toHaveLength(0);
 

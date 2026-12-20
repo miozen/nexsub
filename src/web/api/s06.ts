@@ -70,6 +70,7 @@ export function previewRestoreApi(input: {
 export function commitRestoreApi(input: {
   backupBase64: string;
   keyPassphrase?: string;
+  checkpointBackupId: string;
   currentPassword: string;
   confirmed: boolean;
 }): Promise<RestoreCommitResult> {

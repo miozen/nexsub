@@ -22,8 +22,8 @@ export function createChannelApi(payload: {
   return requestJson("/api/v1/channels", { method: "POST", body: payload });
 }
 
-export function listAccountsApi(): Promise<PaymentAccountItem[]> {
-  return requestJson<PaymentAccountItem[]>("/api/v1/accounts");
+export function listAccountsApi(includeCosts = false): Promise<PaymentAccountItem[]> {
+  return requestJson<PaymentAccountItem[]>(`/api/v1/accounts?costs=${includeCosts}`);
 }
 
 export function createAccountApi(payload: {
@@ -100,7 +100,7 @@ export function rechargeAccountApi(
 
 export function calibrateAccountApi(
   accountId: string,
-  payload: { targetBalanceMinor: number; note?: string; commandKey: string },
+  payload: { targetBalanceMinor: number; purchaseCostMinor?: number | null; note?: string; commandKey: string },
 ): Promise<{ deltaMinor: number; replayed: boolean }> {
   return requestJson(`/api/v1/accounts/${encodeURIComponent(accountId)}/calibrate`, {
     method: "POST",
@@ -138,6 +138,7 @@ export function uploadQrAssetApi(payload: {
   label: string;
   contentType: string;
   imageBase64: string;
+  isGenerated?: boolean;
 }): Promise<{ qrId: string }> {
   return requestJson("/api/v1/qr-assets", { method: "POST", body: payload });
 }
@@ -193,6 +194,9 @@ export function refundBillApi(
   billId: string,
   payload: {
     refundMinor: number;
+    feeMinor?: number;
+    baseCostMinor?: number | null;
+    relatedSettlementId?: string | null;
     waiveMinor?: number;
     accountId?: string | null;
     accountMinor?: number | null;
@@ -211,6 +215,7 @@ export function correctBillApi(
   billId: string,
   payload: {
     correctionMinor: number;
+    relatedSettlementId?: string | null;
     accountId?: string | null;
     accountMinor?: number | null;
     reason: string;

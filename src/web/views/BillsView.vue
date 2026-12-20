@@ -103,8 +103,11 @@ const adjForm = reactive({
 
 const refundForm = reactive({
   mode: "refund" as "refund" | "correction",
+  relatedSettlementId: "",
   amountInput: "",
   waiveInput: "0",
+  feeInput: "",
+  baseCostInput: "",
   accountId: "",
   accountAmountInput: "",
   reason: "",
@@ -288,7 +291,28 @@ function formatVerificationStatus(status: SettlementItem["verificationStatus"]):
   return "自动推定";
 }
 
+function getReconcilableBillMinor(s: SettlementItem): number {
+  const absBill = Math.abs(s.signedBillMinor);
+  if (s.kind !== "payment") return absBill;
+  const detail = activeDetail.value;
+  if (!detail) return absBill;
+  const paymentCount = detail.settlements.filter((item) => item.kind === "payment").length;
+  let reversed = 0;
+  for (const item of detail.settlements) {
+    if (item.kind === "payment") continue;
+    if (
+      item.relatedSettlementId === s.id ||
+      (item.relatedSettlementId === null && paymentCount === 1)
+    ) {
+      reversed += Math.abs(item.signedBillMinor);
+    }
+  }
+  return Math.max(0, absBill - reversed);
+}
+
 function canReconcileSettlement(s: SettlementItem): boolean {
+  if (activeDetail.value?.bill.status === "voided") return false;
+  if (s.kind === "payment" && getReconcilableBillMinor(s) <= 0) return false;
   return (
     (s.verificationStatus === "unverified" || s.verificationStatus === "inferred") &&
     !s.accountId &&
@@ -332,11 +356,41 @@ function handleEscKey(e: KeyboardEvent): void {
   }
 }
 
+const hasMoreBills = ref(false);
+const hasMoreBatches = ref(false);
+let billQueryGeneration = 0;
+
+async function loadBillPage(append = false): Promise<void> {
+  const generation = ++billQueryGeneration;
+  const status = statusFilter.value === "unsettled" ? "pending" :
+    statusFilter.value === "settled" || statusFilter.value === "voided" ? statusFilter.value : undefined;
+  const direction = directionFilter.value === "receivable" ? "receivable" :
+    directionFilter.value === "sub_payable" || directionFilter.value === "car_payable" ? "payable" : undefined;
+  const businessType = directionFilter.value === "sub_payable" ? "personal_or_host" :
+    directionFilter.value === "car_payable" ? "shared_participant" : undefined;
+  try {
+    const page = await listBillsApi(direction, { offset: append ? bills.value.length : 0, status, sort: sortBy.value, businessType, includeVoided: showVoided.value });
+    if (generation !== billQueryGeneration) return;
+    bills.value = append ? [...bills.value, ...page] : page;
+    hasMoreBills.value = page.length === 100;
+  } catch (err) {
+    errorMessage.value = err instanceof ApiClientError ? err.message : "账单加载失败。";
+  }
+}
+
+async function loadMoreBatches(): Promise<void> {
+  const page = await listBillBatchesApi(batches.value.length);
+  batches.value = [...batches.value, ...page];
+  hasMoreBatches.value = page.length === 100;
+}
+
+watch([directionFilter, statusFilter, showVoided, sortBy], () => { void loadBillPage(); });
+
 async function loadAll(): Promise<void> {
   loading.value = true;
   try {
-    const [b, bt, cl, ac, subs, r, prefs] = await Promise.all([
-      listBillsApi(),
+    const [, bt, cl, ac, subs, r, prefs] = await Promise.all([
+      loadBillPage(),
       listBillBatchesApi(),
       listPendingClaimsApi(),
       listAccountsApi(),
@@ -344,8 +398,9 @@ async function loadAll(): Promise<void> {
       getReferenceData(),
       getSettings(),
     ]);
-    bills.value = b;
+    const b = bills.value;
     batches.value = bt;
+    hasMoreBatches.value = bt.length === 100;
     pendingClaims.value = cl;
     accounts.value = ac;
     baseCurrency.value = prefs.baseCurrency || "CNY";
@@ -359,7 +414,7 @@ async function loadAll(): Promise<void> {
     );
     selectedBillIds.value = selectedBillIds.value.filter((id) => pendingBillSet.has(id));
 
-    if (props.focusBillId && b.some((x) => x.id === props.focusBillId)) {
+    if (props.focusBillId) {
       const targetId = props.focusBillId;
       emit("clearFocusBill");
       await openDetail(targetId);
@@ -403,7 +458,11 @@ async function openDetail(billId: string): Promise<void> {
         ? formatMinorToInputString(detail.bill.netSettledMinor, minorUnits)
         : "";
     refundForm.waiveInput = "0";
-    refundForm.accountId = "";
+    refundForm.feeInput = "";
+    refundForm.baseCostInput = "";
+    const original = detail.settlements.find(s => s.kind === "payment");
+    refundForm.relatedSettlementId = original?.id ?? "";
+    refundForm.accountId = original?.accountId ?? "";
     refundForm.accountAmountInput = "";
     refundForm.reason = "";
 
@@ -613,16 +672,22 @@ async function handleRefundOrCorrect(): Promise<void> {
         return;
       }
       accountMinor = accParsed.minor;
-    } else if (acc.currencyCode !== bill.currencyCode) {
-      errorMessage.value = `所选账户币种为 ${acc.currencyCode}，与账单币种不同，请填写账户实际退/冲金额。`;
-      return;
     }
   }
 
+  const feeParsed = parseDisplayAmountToMinor(refundForm.feeInput || "0", getMinorUnits(acc?.currencyCode ?? bill.currencyCode));
+  const baseParsed = refundForm.baseCostInput.trim() ? parseDisplayAmountToMinor(refundForm.baseCostInput, getMinorUnits("CNY")) : null;
+  if (!feeParsed.ok || feeParsed.minor < 0 || (baseParsed && (!baseParsed.ok || baseParsed.minor < 0))) {
+    errorMessage.value = "手续费及实际人民币金额必须为非负金额。";
+    return;
+  }
   await runBillAction(async () => {
     if (refundForm.mode === "refund") {
       await refundBillApi(bill.id, {
         refundMinor: amountParsed.minor,
+        feeMinor: feeParsed.minor,
+        baseCostMinor: baseParsed?.ok ? baseParsed.minor : null,
+        relatedSettlementId: refundForm.relatedSettlementId || null,
         waiveMinor,
         accountId: refundForm.accountId || null,
         accountMinor,
@@ -635,6 +700,7 @@ async function handleRefundOrCorrect(): Promise<void> {
     }
     await correctBillApi(bill.id, {
       correctionMinor: amountParsed.minor,
+      relatedSettlementId: refundForm.relatedSettlementId || null,
       accountId: refundForm.accountId || null,
       accountMinor,
       reason: refundForm.reason,
@@ -845,6 +911,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
+        <button v-if="hasMoreBatches" class="button button-ghost" @click="loadMoreBatches">加载更多批次</button>
       </div>
     </section>
 
@@ -857,6 +924,7 @@ onBeforeUnmount(() => {
         <div class="small">
           <strong>{{ cl.billTitle }}</strong> · {{ cl.memberName ?? "成员" }}
           · 申报金额：{{ formatMoney(cl.claimedAmountMinor, cl.currencyCode) }}
+          <span v-if="cl.actorTgUserId" class="muted"> · 申报者 {{ cl.actorDisplayName || cl.actorUsername || "" }}（Telegram ID {{ cl.actorTgUserId }}）</span>
         </div>
         <div class="row-gap" style="flex-wrap: wrap">
           <select
@@ -1009,6 +1077,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+      <button v-if="hasMoreBills" class="button button-ghost" @click="loadBillPage(true)">加载更多账单</button>
     </section>
 
     <!-- 页面内居中弹窗：账单处理与详情 -->
@@ -1224,6 +1293,18 @@ onBeforeUnmount(() => {
                   </select>
                 </label>
                 <label class="field">
+                  <span>原付款记录</span>
+                  <select
+                    v-model="refundForm.relatedSettlementId"
+                    :disabled="props.maintenanceMode"
+                    @change="refundForm.accountId = activeDetail?.settlements.find(s => s.id === refundForm.relatedSettlementId)?.accountId ?? ''"
+                  >
+                    <option v-for="s in activeDetail.settlements.filter(s => s.kind === 'payment')" :key="s.id" :value="s.id">
+                      {{ formatMoney(s.signedBillMinor, activeDetail.bill.currencyCode) }} · {{ s.accountName || '未知账户' }} · {{ s.occurredAt.slice(0, 10) }}
+                    </option>
+                  </select>
+                </label>
+                <label class="field">
                   <span>金额（{{ activeDetail.bill.currencyCode }}）</span>
                   <input
                     v-model="refundForm.amountInput"
@@ -1252,6 +1333,14 @@ onBeforeUnmount(() => {
                       {{ formatAccountOption(a) }}
                     </option>
                   </select>
+                </label>
+                <label v-if="refundForm.mode === 'refund'" class="field">
+                  <span>退款手续费（选填，账户币种）</span>
+                  <input v-model="refundForm.feeInput" placeholder="0" />
+                </label>
+                <label v-if="refundForm.mode === 'refund' && selectedRefundAccount?.currencyCode !== 'CNY'" class="field">
+                  <span>实际人民币成本（金额未知时留空）</span>
+                  <input v-model="refundForm.baseCostInput" />
                 </label>
                 <label v-if="isRefundCrossCurrency && selectedRefundAccount" class="field">
                   <span>账户实际金额（{{ selectedRefundAccount.currencyCode }}）</span>

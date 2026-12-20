@@ -246,6 +246,8 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
       db: testEnv.DB,
       accountId: phpAcc.accountId,
       amountMinor: 10000,
+      purchaseCostMinor: 1240,
+      purchaseCostCurrencyCode: "CNY",
       commandKey: "cmd_rech_100",
       requestId: "req_rech_100",
     });
@@ -259,7 +261,7 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
     });
     expect(f2?.suggestedTopUpMinor).toBe(1800);
 
-    // Mark the 379 PHP bill settled via inferred source -> excluded from forecast outflows
+    // Mark the 379 PHP bill settled via verified manual payment -> excluded from forecast outflows
     const bill379 = await testEnv.DB.prepare(
       `SELECT id FROM bills WHERE subject_id = ? LIMIT 1`,
     )
@@ -271,7 +273,7 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
       db: testEnv.DB,
       billId: bill379.id,
       billMinor: 37900,
-      source: "inferred",
+      source: "manual_verified",
       commandKey: "cmd_inferred_379",
       requestId: "req_inf_379",
     });
@@ -286,7 +288,7 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
     expect(f3?.suggestedTopUpMinor).toBe(0);
   });
 
-  it("AC-M06: tracks gift card face vs purchase cost, proportionally calculates reference cost, and respects manual cost override", async () => {
+  it("AC-M06: tracks gift card face vs purchase cost, proportionally calculates reference cost, and locks actual moving weighted cost", async () => {
     await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
     await testEnv.DB.batch(buildReferenceSeedStatements(testEnv.DB));
 
@@ -346,14 +348,14 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
     // Reference cost for 100 TRY of a 500 TRY / 60 CNY gift card = 12 CNY
     expect(computeGiftCardReferenceCost(10000, 50000, 6000)).toBe(1200);
 
-    // Settle 100.00 TRY with manual actual cost override 15.00 CNY (1500) -> manual=1500 preserved independently
+    // Settle 100.00 TRY at its actual acquisition cost of 12 CNY; no market/manual override.
     const pay = await recordBillPayment({
       db: testEnv.DB,
       billId: bill.id,
       billMinor: 10000,
       source: "manual_verified",
       accountId: gc.accountId,
-      baseCostMinor: 1500,
+      baseCostMinor: 1200,
       baseCostCurrencyCode: "CNY",
       commandKey: "cmd_gc_consume",
       requestId: "req_gc_consume",
@@ -361,7 +363,7 @@ describe("S03 Accounts, Channels, QR Assets, Gift Cards, Forecast, Transfers & B
     expect(pay.ok).toBe(true);
 
     const detail = await getBillDetail(testEnv.DB, bill.id);
-    expect(detail?.settlements[0]?.baseCostMinor).toBe(1500);
+    expect(detail?.settlements[0]?.baseCostMinor).toBe(1200);
     expect(detail?.settlements[0]?.signedAccountMinor).toBe(-10000);
 
     const accounts = await listAccounts(testEnv.DB);

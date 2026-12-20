@@ -8,11 +8,13 @@ import type { MessageTheme } from "../../shared/api";
 import { getQrAssetBinary } from "../db/accounts";
 import {
   issueCallbackToken,
+  acquireJobLease,
+  releaseJobLease,
   readCarNotificationConfig,
   readMessageTemplate,
   readTelegramConfig,
 } from "../db/telegram";
-import { TelegramApiClient, type TelegramApiResponse } from "./client";
+import { TelegramApiClient } from "./client";
 
 interface BatchContextRow {
   batch_id: string;
@@ -78,7 +80,19 @@ export interface SyncBatchTelegramResult {
  * Render and send/edit a car bill batch message into its configured Telegram group/topic
  * using the latest committed D1 state (D138–143, D151, D170–174, D272–273).
  */
-export async function syncBillBatchToTelegram(params: {
+export async function syncBillBatchToTelegram(params: Parameters<typeof syncBillBatchUnlocked>[0]): Promise<SyncBatchTelegramResult> {
+  const key = `telegram_batch:${params.batchId}`;
+  const holder = crypto.randomUUID();
+  const lease = await acquireJobLease({ db: params.db, leaseKey: key, holderId: holder, ttlSeconds: 240 });
+  if (!lease) return { status: "retryable", detail: "账单正在同步，请稍后重试。", retryAfterSeconds: 3 };
+  try {
+    return await syncBillBatchUnlocked(params);
+  } finally {
+    await releaseJobLease(params.db, key, holder);
+  }
+}
+
+async function syncBillBatchUnlocked(params: {
   db: D1Database;
   client: TelegramApiClient;
   batchId: string;
@@ -130,7 +144,7 @@ export async function syncBillBatchToTelegram(params: {
     return { status: "skipped", detail: "该车未绑定群通知目标或已关闭群通知。" };
   }
 
-  const primaryQrId = carConfig.qrAssetIds[0] ?? null;
+  const primaryQrId = carConfig.combinedQrAssetId ?? carConfig.qrAssetIds[0] ?? null;
   const [target, existingBinding, qrRow] = await Promise.all([
     params.db
       .prepare(
@@ -256,36 +270,136 @@ export async function syncBillBatchToTelegram(params: {
   const isBatchClosed = batch.batch_status !== "open";
   const nowIso = new Date().toISOString();
 
-  // Case A: Edit existing group message in place (D142, D143, D151, AC-M10)
+  // Case A: Edit existing group message in place (D142, D143, D151, AC-M10, REV-006)
   if (existingBinding) {
-    // Only edit if state version/epoch/buttons changed or refresh requested
-    let editRes: TelegramApiResponse<unknown>;
-    if (existingBinding.qr_mode === "photo") {
-      const safeCaption =
-        rendered.text.length <= 1024
-          ? rendered.text
-          : `${rendered.text.slice(0, 990)}\n…（内容较长，请在后台查看完整明细）`;
-      editRes = await params.client.editMessageCaption({
-        chatId: existingBinding.chat_id,
-        messageId: existingBinding.message_id,
-        caption: safeCaption,
-        replyMarkup,
-      });
-    } else {
-      editRes = await params.client.editMessageText({
-        chatId: existingBinding.chat_id,
-        messageId: existingBinding.message_id,
-        text: rendered.chunks[0] ?? rendered.text,
-        replyMarkup,
-      });
+    let nextMessageId = existingBinding.message_id;
+    let nextQrMessageId = existingBinding.qr_message_id;
+    let nextQrMode: "none" | "photo" | "text_split" = existingBinding.qr_mode;
+    let nextChunkMessageIds: string[] = [];
+
+    // Parse tracked chunk message IDs from template_snapshot_json if present
+    let prevChunkMessageIds: string[] = [existingBinding.message_id];
+    try {
+      const parsedSnap = JSON.parse(existingBinding.template_snapshot_json) as {
+        _chunkMessageIds?: unknown;
+      };
+      if (
+        Array.isArray(parsedSnap._chunkMessageIds) &&
+        parsedSnap._chunkMessageIds.every((id) => typeof id === "string" && id.length > 0) &&
+        parsedSnap._chunkMessageIds.length > 0
+      ) {
+        prevChunkMessageIds = parsedSnap._chunkMessageIds as string[];
+      }
+    } catch {
+      prevChunkMessageIds = [existingBinding.message_id];
     }
 
-    if (!editRes.ok) {
-      return {
-        status: editRes.outcome,
-        detail: editRes.description,
-        retryAfterSeconds: editRes.retryAfterSeconds,
-      };
+    if (existingBinding.qr_mode === "photo" && rendered.text.length <= 1024 && rendered.chunks.length === 1) {
+      const editRes = await params.client.editMessageCaption({
+        chatId: existingBinding.chat_id,
+        messageId: existingBinding.message_id,
+        caption: rendered.text,
+        replyMarkup,
+      });
+      if (!editRes.ok) {
+        return {
+          status: editRes.outcome,
+          detail: editRes.description,
+          retryAfterSeconds: editRes.retryAfterSeconds,
+        };
+      }
+      nextChunkMessageIds = [existingBinding.message_id];
+    } else if (existingBinding.qr_mode === "photo") {
+      // REV-006: Photo caption exceeded 1024 chars — never silently truncate member rows!
+      // Convert cleanly to text_split: strip buttons from the photo caption, send full text chunks.
+      const photoCaptionEdit = await params.client.editMessageCaption({
+        chatId: existingBinding.chat_id,
+        messageId: existingBinding.message_id,
+        caption: `💳 ${escapeTgHtml(batch.car_title)} · 收款二维码（账单明细较长，已拆分为下方消息）`,
+        replyMarkup: { inline_keyboard: [] },
+      });
+      if (!photoCaptionEdit.ok) {
+        return {
+          status: photoCaptionEdit.outcome,
+          detail: photoCaptionEdit.description,
+          retryAfterSeconds: photoCaptionEdit.retryAfterSeconds,
+        };
+      }
+      let prevSentId = existingBinding.message_id;
+      for (let idx = 0; idx < rendered.chunks.length; idx += 1) {
+        const isLast = idx === rendered.chunks.length - 1;
+        const chunkRes = await params.client.sendMessage({
+          chatId: existingBinding.chat_id,
+          topicId: existingBinding.topic_id,
+          text: rendered.chunks[idx] ?? "",
+          replyMarkup: isLast ? replyMarkup : undefined,
+          replyToMessageId: prevSentId,
+        });
+        if (!chunkRes.ok) {
+          return {
+            status: nextChunkMessageIds.length > 0 ? "unknown" : chunkRes.outcome,
+            detail: chunkRes.description,
+            retryAfterSeconds: chunkRes.retryAfterSeconds,
+          };
+        }
+        prevSentId = String(chunkRes.result.message_id);
+        nextChunkMessageIds.push(prevSentId);
+      }
+      nextQrMessageId = existingBinding.message_id;
+      nextMessageId = nextChunkMessageIds[nextChunkMessageIds.length - 1] ?? existingBinding.message_id;
+      nextQrMode = "text_split";
+    } else {
+      // Text or text_split: update every chunk in place, append new chunks if list grew,
+      // and neutralize any excess trailing chunks if list shrank so no stale state remains.
+      for (let idx = 0; idx < rendered.chunks.length; idx += 1) {
+        const isLast = idx === rendered.chunks.length - 1;
+        const chunkText = rendered.chunks[idx] ?? "";
+        const targetMsgId = prevChunkMessageIds[idx];
+        if (targetMsgId) {
+          const editRes = await params.client.editMessageText({
+            chatId: existingBinding.chat_id,
+            messageId: targetMsgId,
+            text: chunkText,
+            replyMarkup: isLast ? replyMarkup : { inline_keyboard: [] },
+          });
+          if (!editRes.ok) {
+            return {
+              status: idx > 0 ? "unknown" : editRes.outcome,
+              detail: editRes.description,
+              retryAfterSeconds: editRes.retryAfterSeconds,
+            };
+          }
+          nextChunkMessageIds.push(targetMsgId);
+        } else {
+          const sendRes = await params.client.sendMessage({
+            chatId: existingBinding.chat_id,
+            topicId: existingBinding.topic_id,
+            text: chunkText,
+            replyMarkup: isLast ? replyMarkup : undefined,
+            replyToMessageId: nextChunkMessageIds[nextChunkMessageIds.length - 1],
+          });
+          if (!sendRes.ok) {
+            return {
+              status: "unknown",
+              detail: sendRes.description,
+              retryAfterSeconds: sendRes.retryAfterSeconds,
+            };
+          }
+          nextChunkMessageIds.push(String(sendRes.result.message_id));
+        }
+      }
+      // Clear any leftover trailing chunk messages from a previously longer split
+      for (let extraIdx = rendered.chunks.length; extraIdx < prevChunkMessageIds.length; extraIdx += 1) {
+        const staleMsgId = prevChunkMessageIds[extraIdx];
+        if (!staleMsgId) continue;
+        await params.client.editMessageText({
+          chatId: existingBinding.chat_id,
+          messageId: staleMsgId,
+          text: `（${escapeTgHtml(batch.car_title)} 明细已合并至上方消息）`,
+          replyMarkup: { inline_keyboard: [] },
+        });
+      }
+      nextMessageId = nextChunkMessageIds[nextChunkMessageIds.length - 1] ?? existingBinding.message_id;
     }
 
     // D151: When settled/voided, unpin ONLY this batch's own message if we pinned it
@@ -298,10 +412,18 @@ export async function syncBillBatchToTelegram(params: {
       nextPinned = 0;
     }
 
+    const updatedSnapshotJson = JSON.stringify({
+      ...templateSnapshot,
+      _chunkMessageIds: nextChunkMessageIds,
+    });
+
     await params.db
       .prepare(
         `UPDATE telegram_message_bindings
-         SET last_rendered_version = MAX(last_rendered_version, ?),
+         SET message_id = ?,
+             qr_message_id = ?,
+             qr_mode = ?,
+             last_rendered_version = MAX(last_rendered_version, ?),
              theme_snapshot = ?,
              template_snapshot_json = ?,
              is_pinned = ?,
@@ -310,9 +432,12 @@ export async function syncBillBatchToTelegram(params: {
          WHERE id = ?`,
       )
       .bind(
+        nextMessageId,
+        nextQrMessageId,
+        nextQrMode,
         batch.batch_version,
         theme,
-        JSON.stringify(templateSnapshot),
+        updatedSnapshotJson,
         nextPinned,
         isBatchClosed ? 1 : 0,
         nowIso,
@@ -331,6 +456,7 @@ export async function syncBillBatchToTelegram(params: {
   let mainMessageId = "";
   let qrMessageId: string | null = null;
   let qrMode: "none" | "photo" | "text_split" = "none";
+  const sentChunkMessageIds: string[] = [];
 
   const sendQrHelper = async (paramsQr: {
     qrId: string;
@@ -414,6 +540,7 @@ export async function syncBillBatchToTelegram(params: {
     mainMessageId = res.messageId;
     qrMessageId = res.messageId;
     qrMode = "photo";
+    sentChunkMessageIds.push(res.messageId);
   } else {
     // Text-only OR long list degraded into text chunks + reply QR photo (D139, D173, AC-M09)
     for (let idx = 0; idx < rendered.chunks.length; idx += 1) {
@@ -427,16 +554,13 @@ export async function syncBillBatchToTelegram(params: {
       });
       if (!chunkRes.ok) {
         return {
-          status: chunkRes.outcome,
+          status: mainMessageId ? "unknown" : chunkRes.outcome,
           detail: chunkRes.description,
           retryAfterSeconds: chunkRes.retryAfterSeconds,
         };
       }
-      if (idx === 0) {
-        mainMessageId = String(chunkRes.result.message_id);
-      } else {
-        mainMessageId = String(chunkRes.result.message_id);
-      }
+      mainMessageId = String(chunkRes.result.message_id);
+      sentChunkMessageIds.push(mainMessageId);
     }
 
     if (qrRow && !params.skipQrResendOnNew) {
@@ -448,7 +572,21 @@ export async function syncBillBatchToTelegram(params: {
       if (qrFollowRes.ok) {
         qrMessageId = qrFollowRes.messageId;
         qrMode = "text_split";
+      } else {
+        return { status: "unknown", detail: "账单文字已发送，二维码发送未完成，请核对后重试。" };
       }
+    }
+  }
+
+  if (!carConfig.combinedQrAssetId) {
+    for (const qrId of carConfig.qrAssetIds.slice(1)) {
+      const binary = await getQrAssetBinary(params.db, qrId);
+      if (!binary) return { status: "unknown", detail: "部分账单已发送，关联收款二维码不存在。" };
+      const sent = await params.client.sendPhotoByBytes({
+        chatId: target.chat_id, topicId: target.topic_id, bytes: binary.bytes,
+        contentType: binary.contentType, filename: "qr", replyToMessageId: mainMessageId,
+      });
+      if (!sent.ok) return { status: "unknown", detail: "部分收款二维码已发送，请核对群消息后重试。" };
     }
   }
 
@@ -492,7 +630,10 @@ export async function syncBillBatchToTelegram(params: {
       qrMessageId,
       batch.batch_version,
       theme,
-      JSON.stringify(templateSnapshot),
+      JSON.stringify({
+        ...templateSnapshot,
+        _chunkMessageIds: sentChunkMessageIds,
+      }),
       params.runtimeEpoch,
       isPinned,
       qrMode,
@@ -689,7 +830,7 @@ export async function sendCarNotificationTestToAdmin(params: {
     }
   }
 
-  const primaryQrId = carConfig?.qrAssetIds[0] ?? null;
+  const primaryQrId = carConfig?.combinedQrAssetId ?? carConfig?.qrAssetIds[0] ?? null;
   const qrRow = primaryQrId
     ? await params.db
         .prepare(
@@ -739,7 +880,7 @@ export async function sendCarNotificationTestToAdmin(params: {
     replyToMessageId?: string,
     replyMarkup?: InlineKeyboardMarkup,
   ): Promise<{ ok: true; messageId: string } | { ok: false; description: string }> => {
-    if (qrRow?.telegram_file_id) {
+    if (qrRow?.id === qrId && qrRow.telegram_file_id) {
       const byFileId = await params.client.sendPhotoByFileId({
         chatId: params.adminPrivateChatId,
         fileId: qrRow.telegram_file_id,
@@ -786,7 +927,7 @@ export async function sendCarNotificationTestToAdmin(params: {
     return { ok: true, messageId: String(byBytes.result.message_id) };
   };
 
-  if (qrRow && fullPreviewText.length <= 1000) {
+  if (qrRow && fullPreviewText.length <= 1000 && (carConfig?.combinedQrAssetId || (carConfig?.qrAssetIds.length ?? 0) <= 1)) {
     const res = await sendPhotoToAdmin(qrRow.id, fullPreviewText, undefined, testPingMarkup);
     if (!res.ok) {
       return { ok: false, code: "TELEGRAM_API_ERROR", message: res.description };
@@ -811,5 +952,11 @@ export async function sendCarNotificationTestToAdmin(params: {
     }
   }
 
+  if (!carConfig?.combinedQrAssetId) {
+    for (const id of carConfig?.qrAssetIds.slice(1) ?? []) {
+      const extra = await sendPhotoToAdmin(id, "收款二维码", msgId);
+      if (!extra.ok) return { ok: false, code: "TELEGRAM_API_ERROR", message: extra.description };
+    }
+  }
   return { ok: true, messageId: msgId, usedRealBatch, hasQr: Boolean(qrRow) };
 }

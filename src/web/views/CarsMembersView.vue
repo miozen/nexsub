@@ -621,6 +621,7 @@ async function resolveMemberId(
   mode: "existing" | "new",
   existingMemberId: string,
   newName: string,
+  commandKey?: string,
 ): Promise<string> {
   if (mode === "existing") {
     if (existingMemberId.startsWith("tg:")) {
@@ -635,8 +636,7 @@ async function resolveMemberId(
       const displayName =
         disc.tgDisplayName.trim() ||
         (disc.tgUsername ? `@${disc.tgUsername}` : `TG用户_${disc.tgUserId.slice(-4)}`);
-      const created = await createMemberApi({ displayName, note: "" });
-      await bindTgToMemberApi(created.id, { tgUserId: disc.tgUserId });
+      const created = await createMemberApi({ displayName, note: "", tgUserId: disc.tgUserId, commandKey });
       return created.id;
     }
     return existingMemberId;
@@ -648,7 +648,7 @@ async function resolveMemberId(
   if (matched) {
     return matched.id;
   }
-  const created = await createMemberApi({ displayName: cleanName, note: "" });
+  const created = await createMemberApi({ displayName: cleanName, note: "", commandKey });
   return created.id;
 }
 
@@ -714,6 +714,8 @@ async function handleCreateCar(): Promise<void> {
     }
   }
 
+  let createdCarId: string | null = null;
+  let joinedCount = 0;
   saving.value = true;
   try {
     const createdCar = await createCarApi({
@@ -732,8 +734,8 @@ async function handleCreateCar(): Promise<void> {
       notes: carForm.notes,
     });
 
+    createdCarId = createdCar.carId;
     let currentCarVersion = 1;
-    let joinedCount = 0;
     for (let i = 0; i < initialMembers.value.length; i += 1) {
       const row = initialMembers.value[i];
       if (!row) continue;
@@ -741,6 +743,7 @@ async function handleCreateCar(): Promise<void> {
         row.memberMode,
         row.memberId,
         row.newMemberName,
+        row.key,
       );
       await joinCarMemberApi(createdCar.carId, {
         memberId,
@@ -776,8 +779,17 @@ async function handleCreateCar(): Promise<void> {
         : "合租车已创建。";
     await loadAll();
   } catch (err) {
-    errorMessage.value = err instanceof ApiClientError ? err.message : "创建合租车失败。";
+    const message = err instanceof ApiClientError ? err.message : "创建合租车失败。";
     await loadAll();
+    const existing = cars.value.find(car => car.id === createdCarId || car.subscriptionId === carForm.subscriptionId);
+    if (existing) {
+      showCreateCarModal.value = false;
+      initialMembers.value = [];
+      openEditCar(existing);
+      errorMessage.value = `合租车已保存，已完成 ${joinedCount} 位车友登记。请在此继续完善剩余成员。详情：${message}`;
+    } else {
+      errorMessage.value = message;
+    }
   } finally {
     saving.value = false;
   }
@@ -1220,19 +1232,15 @@ async function handleCreateMember(): Promise<void> {
   errorMessage.value = null;
   notice.value = null;
   try {
-    const created = await createMemberApi({
+    const tgId = memberForm.tgUserId.trim();
+    const verified = createTgLookup.value?.tgUserId === tgId ? createTgLookup.value : null;
+    await createMemberApi({
       displayName: memberForm.displayName.trim(),
       note: memberForm.note.trim(),
+      tgUserId: tgId || undefined,
+      tgDisplayName: verified?.tgDisplayName || undefined,
+      tgUsername: verified?.tgUsername || undefined,
     });
-    const tgId = memberForm.tgUserId.trim();
-    if (tgId) {
-      const verified = createTgLookup.value?.tgUserId === tgId ? createTgLookup.value : null;
-      await bindTgToMemberApi(created.id, {
-        tgUserId: tgId,
-        ...(verified?.tgDisplayName ? { tgDisplayName: verified.tgDisplayName } : {}),
-        ...(verified?.tgUsername ? { tgUsername: verified.tgUsername } : {}),
-      });
-    }
     showCreateMemberModal.value = false;
     memberForm.displayName = "";
     memberForm.tgUserId = "";
@@ -1374,7 +1382,7 @@ async function handleCreateJoinedShare(): Promise<void> {
       amountMinor,
       currencyCode: joinedForm.currencyCode,
       defaultAccountId: joinedForm.defaultAccountId || null,
-      autoRenew: joinedForm.billingMode === "recurring",
+      autoRenew: false,
       anchorDate: joinedForm.anchorDate,
       cycleUnit: joinedForm.cycleUnit,
       cycleInterval: joinedForm.cycleInterval,

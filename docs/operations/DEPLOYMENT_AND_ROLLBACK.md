@@ -6,6 +6,8 @@
 
 ## 1. 硬约束检查清单
 
+2026-12-20 第二轮整改开发基线 Schema v12（0012）；Node.js 22。生产迁移须另行授权。D294 的免密 ZIP 与可选独立加密密码均支持；D296–D302 的人民币成本及初次申报规则以 DECISIONS 为准。
+
 - **唯一生产构建与部署通道**：Cloudflare Workers Builds GitHub 原生集成直接监听 `main` 分支，在云端执行前端与 Worker 打包并部署（`D250`）。
 - **禁止本地或 GitHub Actions 生产构建/部署**：`dev` 与 CI 仅运行 `npm run lint`、`npm run typecheck`、`npm run test` 与本地隔离 D1 迁移校验。
 - **不存储敏感数据于源码/备份包**：`ADMIN_BOOTSTRAP_SECRET`、`ADMIN_RECOVERY_SECRET`、`TELEGRAM_BOT_TOKEN`、`TELEGRAM_WEBHOOK_SECRET`、`BACKUP_ENCRYPTION_KEY` 仅通过 Cloudflare Secrets 设置，绝不入库或进入业务备份。
@@ -25,7 +27,7 @@
 4. **配置 Cloudflare Secrets**：
    - `ADMIN_BOOTSTRAP_SECRET`：至少 16 位高熵随机字符串（仅初始化使用，完成后在设置/控制台移除或作废）。
    - `BACKUP_ENCRYPTION_KEY`：至少 16 位独立离线留存的备份加密密钥（**与登录密码分开保存**）。
-   - （可选）`TELEGRAM_BOT_TOKEN` 与 `TELEGRAM_WEBHOOK_SECRET`：不配置仍可纯后台闭环运行。
+   - （可选）`TELEGRAM_BOT_TOKEN` 与 `TELEGRAM_WEBHOOK_SECRET`：不配置仍可纯后台闭环运行。若通过页面保存 Bot 凭据，先在 Worker Settings → Variables and Secrets 添加独立高熵 `TELEGRAM_CREDENTIALS_KEY`（至少 32 个字符，稳定保留）。旧 v1 密文不再自动解密，保留原记录，配置新密钥后在通知页重新输入原 Bot Token、保存并验证 Webhook。勿删除原有配置作为迁移步骤。
 5. **绑定 Cloudflare Workers Builds（GitHub 原生集成）**：
    - 生产分支设为 `main`；Build 命令由 Cloudflare Workers Builds 自动执行（静态资产 + Worker 单体部署）。
 6. **合并通过门禁的 `dev` 至 `main` 并完成首次初始化**：
@@ -61,7 +63,7 @@
 2. **停止旧实例再恢复（防双写）**：
    - 跨账户迁移或原地替换前，先将旧实例切换至**只读维护模式**并暂停自动化。
    - 在新实例完成初始化后，进入「系统设置 → 全量加密备份与恢复」上传 `.nxbk` 并预览校验清单、账单总额、流水余额。
-   - 输入当前管理员密码并勾选二次确认执行替换恢复。
+   - 在维护模式开启后导出并确认保存当前完整备份包。选择该备份作为回滚点，输入当前管理员密码并勾选确认替换恢复。恢复失败时留在维护状态，使用已下载的回滚包或重试。
 3. **恢复后处理（`AC-H06 / D213 / D259`）**：
    - 系统自动递增 `runtime_epoch`（所有旧代次群按钮立即作废），**不自动重放任何历史通知**，且恢复完成后**保持只读维护与暂停自动化状态**。
    - 管理员核对备份点之后新发生的真实收付款/余额并手工补录，重新核对 Telegram Bot/群绑定后，手动退出维护模式并恢复自动化。

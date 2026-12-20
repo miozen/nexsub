@@ -1,4 +1,5 @@
 import {
+  BACKUP_BUSINESS_TABLES,
   BACKUP_FORMAT_ID,
   BACKUP_FORMAT_VERSION,
   decryptBackupArchive,
@@ -30,46 +31,91 @@ import { buildReferenceSeedStatements } from "./seed";
 import { readTelegramConfig, resolveTelegramCredentials } from "./telegram";
 
 /**
- * Exact parent-before-child order for portable backup & replace-restore (D204, D205).
- * Explicitly EXCLUDES owner_auth, sessions, auth_grants, auth_rate_limits,
- * telegram_bind_codes, telegram_callback_tokens, outbox_events, job_leases, job_runs.
+ * Tables hashed into backup_records.content_sha256 so commitEncryptedRestore can
+ * verify no business data mutated between checkpoint validation and overwrite.
+ * Excludes audit_events because creating the checkpoint itself logs an audit row.
  */
-const BACKUP_BUSINESS_TABLES = [
-  "preferences",
-  "reference_categories",
-  "reference_platforms",
-  "reference_currencies",
-  "reference_regions",
-  "exchange_rates",
-  "payment_channels",
-  "payment_accounts",
-  "members",
-  "tg_identities",
-  "subscriptions",
-  "cars",
-  "memberships",
-  "cycle_schedules",
-  "cycle_revisions",
-  "bill_batches",
-  "bills",
-  "bill_adjustments",
-  "settlements",
-  "cash_allocations",
-  "payment_claims",
-  "account_ledger",
-  "account_transfers",
-  "command_receipts",
-  "telegram_config",
-  "telegram_targets",
-  "telegram_member_discoveries",
-  "car_notification_configs",
-  "notification_rules",
-  "message_templates",
-  "telegram_message_bindings",
-  "reminder_dispatches",
-  "import_batches",
-  "audit_events",
-] as const;
+const CHECKPOINT_DIGEST_TABLES = BACKUP_BUSINESS_TABLES.filter(
+  (t) => t !== "audit_events",
+);
+
+async function computeBusinessContentSha256(
+  tables: Record<string, Array<Record<string, unknown>>>,
+  qrAssets: BackupQrEntry[],
+): Promise<string> {
+  const payload: Record<string, unknown> = { qr_assets: qrAssets };
+  for (const table of CHECKPOINT_DIGEST_TABLES) {
+    payload[table] = tables[table] ?? [];
+  }
+  return sha256BytesHex(new TextEncoder().encode(JSON.stringify(payload)));
+}
+
+interface TableColumnMeta {
+  allColumns: Set<string>;
+  requiredColumns: Set<string>;
+}
+
+async function loadLiveSchemaColumns(
+  db: D1Database,
+): Promise<Map<string, TableColumnMeta>> {
+  const results = await db.batch<{
+    name: string;
+    notnull: number;
+    dflt_value: string | null;
+  }>(BACKUP_BUSINESS_TABLES.map((table) => db.prepare(`PRAGMA table_info(${table})`)));
+
+  const map = new Map<string, TableColumnMeta>();
+  BACKUP_BUSINESS_TABLES.forEach((table, idx) => {
+    const cols = results[idx]?.results ?? [];
+    const allColumns = new Set<string>();
+    const requiredColumns = new Set<string>();
+    for (const c of cols) {
+      allColumns.add(c.name);
+      if (c.notnull === 1 && c.dflt_value === null) {
+        requiredColumns.add(c.name);
+      }
+    }
+    map.set(table, { allColumns, requiredColumns });
+  });
+  return map;
+}
+
+function validateRestorableTableColumns(
+  tables: Record<string, Array<Record<string, unknown>>>,
+  schemaColumns: Map<string, TableColumnMeta>,
+): void {
+  for (const tbl of BACKUP_BUSINESS_TABLES) {
+    const rows = tables[tbl];
+    if (!Array.isArray(rows)) {
+      throw new Error(`备份包缺少必需业务表：${tbl}`);
+    }
+    if (tbl === "telegram_config") continue;
+    const meta = schemaColumns.get(tbl);
+    if (!meta || meta.allColumns.size === 0) {
+      throw new Error(`当前数据库缺少目标表结构：${tbl}`);
+    }
+    for (let idx = 0; idx < rows.length; idx += 1) {
+      const row = rows[idx];
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        throw new Error(`表 ${tbl} 第 ${idx + 1} 行结构无效。`);
+      }
+      const cols = Object.keys(row);
+      if (cols.length === 0) {
+        throw new Error(`表 ${tbl} 存在空列记录。`);
+      }
+      for (const col of cols) {
+        if (!meta.allColumns.has(col)) {
+          throw new Error(`表 ${tbl} 第 ${idx + 1} 行包含不支持的列：${col}`);
+        }
+      }
+      for (const req of meta.requiredColumns) {
+        if (!Object.prototype.hasOwnProperty.call(row, req) || row[req] === null || row[req] === undefined) {
+          throw new Error(`表 ${tbl} 第 ${idx + 1} 行缺少必填列：${req}`);
+        }
+      }
+    }
+  }
+}
 
 export async function readBackupModuleStatus(
   db: D1Database,
@@ -103,6 +149,8 @@ export async function readBackupModuleStatus(
         record_counts_json: string;
         status: "succeeded" | "failed";
         delivery_status: BackupRecordItem["deliveryStatus"];
+        restore_validated: number;
+        validation_error: string;
         error_message: string;
         created_at: string;
       }>(),
@@ -166,6 +214,8 @@ export async function readBackupModuleStatus(
       recordCounts: counts,
       status: r.status,
       deliveryStatus: r.delivery_status,
+      restoreValidated: r.restore_validated === 1,
+      validationError: r.validation_error ?? "",
       errorMessage: r.error_message,
       createdAt: r.created_at,
     };
@@ -253,6 +303,8 @@ export async function createEncryptedBackupSnapshot(params: {
       encryptedBytes: Uint8Array;
       manifest: BackupManifest;
       manifestSha256: string;
+      restoreValidated: boolean;
+      validationError: string;
     }
   | {
       ok: false;
@@ -280,24 +332,24 @@ export async function createEncryptedBackupSnapshot(params: {
     const tables: Record<string, Array<Record<string, unknown>>> = {};
     const counts: Record<string, number> = {};
 
-    for (const table of BACKUP_BUSINESS_TABLES) {
-      const res = await params.db
-        .prepare(`SELECT * FROM ${table}`)
-        .all<Record<string, unknown>>();
-      tables[table] = res.results;
-      counts[table] = res.results.length;
-    }
-
-    const qrRes = await params.db
-      .prepare(
-        `SELECT id, channel_id, label, content_type, byte_size, sha256_hex,
-                image_base64, is_active, sort_order, created_at, updated_at
-         FROM qr_assets`,
-      )
-      .all<BackupQrEntry>();
-    const qrAssets = qrRes.results;
+    const snapshot = await params.db.batch<Record<string, unknown>>([
+      params.db.prepare("SELECT runtime_epoch, schema_version FROM installation WHERE id = 1"),
+      ...BACKUP_BUSINESS_TABLES.map(table => params.db.prepare(`SELECT * FROM ${table}`)),
+      params.db.prepare(`SELECT id, channel_id, label, content_type, byte_size, sha256_hex,
+        image_base64, is_active, is_generated, sort_order, created_at, updated_at FROM qr_assets`),
+    ]);
+    BACKUP_BUSINESS_TABLES.forEach((table, index) => {
+      const rows = snapshot[index + 1]?.results;
+      if (!rows) throw new Error("备份查询不完整。");
+      tables[table] = rows;
+      counts[table] = rows.length;
+    });
+    const qrAssets = snapshot[BACKUP_BUSINESS_TABLES.length + 1]?.results as unknown as BackupQrEntry[];
+    if (!qrAssets) throw new Error("二维码备份查询不完整。");
     counts.qr_assets = qrAssets.length;
 
+    const snapshotMeta = snapshot[0]?.results[0];
+    if (snapshotMeta?.runtime_epoch !== installRes.installation.runtimeEpoch || snapshotMeta?.schema_version !== installRes.installation.schemaVersion) throw new Error("备份期间系统代次变化，请重试。");
     const encoder = new TextEncoder();
     const dataBytes = encoder.encode(JSON.stringify({ tables }));
     const qrBytes = encoder.encode(JSON.stringify(qrAssets));
@@ -319,7 +371,34 @@ export async function createEncryptedBackupSnapshot(params: {
       },
     };
     const manifestBytes = encoder.encode(JSON.stringify(manifest, null, 2));
-    const manifestSha256 = await sha256BytesHex(manifestBytes);
+    const [manifestSha256, contentSha256, schemaColumns] = await Promise.all([
+      sha256BytesHex(manifestBytes),
+      computeBusinessContentSha256(tables, qrAssets),
+      loadLiveSchemaColumns(params.db),
+    ]);
+
+    // REV-001: validate snapshot with the exact same structural, version, and business invariant rules as restore.
+    // Raw diagnostic export is still permitted when validation fails, but restore_validated=0 blocks checkpoint authorization.
+    let restoreValidated = false;
+    let validationError = "";
+    try {
+      const files = new Map<string, Uint8Array>([
+        ["manifest.json", manifestBytes],
+        ["data.json", dataBytes],
+        ["qr_assets.json", qrBytes],
+      ]);
+      const selfValidated = await validateUnpackedBackup({
+        files,
+        maxSupportedSchemaVersion: CURRENT_SCHEMA_VERSION,
+      });
+      validateRestorableTableColumns(selfValidated.data.tables, schemaColumns);
+      restoreValidated = true;
+    } catch (valErr) {
+      restoreValidated = false;
+      validationError = (
+        valErr instanceof Error ? valErr.message : "快照未通过恢复校验。"
+      ).slice(0, 250);
+    }
 
     const zipBytes = packStoreZip([
       { name: "manifest.json", bytes: manifestBytes },
@@ -343,8 +422,9 @@ export async function createEncryptedBackupSnapshot(params: {
           `INSERT INTO backup_records (
              id, backup_kind, format_version, schema_version, runtime_epoch,
              snapshot_at, manifest_sha256, byte_size, record_counts_json,
-             status, delivery_status, error_message, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, '', ?)`,
+             status, delivery_status, restore_validated, content_sha256, validation_error,
+             error_message, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, '', ?)`,
         )
         .bind(
           backupId,
@@ -357,6 +437,9 @@ export async function createEncryptedBackupSnapshot(params: {
           outputBytes.byteLength,
           JSON.stringify(counts),
           deliveryStatus,
+          restoreValidated ? 1 : 0,
+          contentSha256,
+          validationError,
           snapshotAt,
         ),
       prepareAuditStatement(params.db, {
@@ -364,7 +447,7 @@ export async function createEncryptedBackupSnapshot(params: {
         action: "backup.export",
         entityType: "backup_record",
         entityId: backupId,
-        summary: `生成全量${shouldEncrypt ? "加密" : "免密"}备份 (${params.backupKind}, ${outputBytes.byteLength} bytes)`,
+        summary: `生成全量${shouldEncrypt ? "加密" : "免密"}备份 (${params.backupKind}, ${outputBytes.byteLength} bytes, ${restoreValidated ? "可恢复校验通过" : "仅供诊断：未通过恢复校验"})`,
         requestId: params.requestId,
         createdAt: snapshotAt,
       }),
@@ -378,6 +461,8 @@ export async function createEncryptedBackupSnapshot(params: {
       encryptedBytes: outputBytes,
       manifest,
       manifestSha256,
+      restoreValidated,
+      validationError,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : "备份导出失败";
@@ -642,7 +727,7 @@ function buildInsertRowStatement(
  * Controlled replacement restore (D211–213, D259, AC-H06, AC-H09):
  * 1) Re-authenticates owner password + explicit confirmation
  * 2) Enters maintenance_mode=1, automation_paused=1, restore_state='restoring'
- * 3) Creates pre-restore checkpoint when business rows exist
+ * 3) Requires a downloaded checkpoint in the current maintenance window
  * 4) Atomically replaces business tables inside D1 batch while preserving owner_auth/sessions
  * 5) Bumps runtime_epoch (never reusing backup epoch) so old TG buttons fail immediately
  * 6) Remains in maintenance_mode=1 & automation_paused=1 until manual verification
@@ -654,6 +739,7 @@ export async function commitEncryptedRestore(params: {
   keyPassphrase?: string;
   currentPassword: string;
   confirmed: boolean;
+  checkpointBackupId?: string;
   requestId: string;
   __injectMidRestoreFailure?: boolean;
 }): Promise<
@@ -694,6 +780,8 @@ export async function commitEncryptedRestore(params: {
       maxSupportedSchemaVersion: CURRENT_SCHEMA_VERSION,
     });
     manifestSha256 = await sha256BytesHex(files.get("manifest.json") ?? new Uint8Array());
+    const schemaColumns = await loadLiveSchemaColumns(params.db);
+    validateRestorableTableColumns(validated.data.tables, schemaColumns);
   } catch (err) {
     return {
       ok: false,
@@ -711,189 +799,361 @@ export async function commitEncryptedRestore(params: {
   const restoreJobId = `rst_${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
 
-  // Pre-restore checkpoint on existing environments (D211, works in both plain and encrypted modes)
-  let checkpointBackupId: string | null = null;
-  const cp = await createEncryptedBackupSnapshot({
-    db: params.db,
-    env: params.env,
-    backupKind: "pre_restore_checkpoint",
-    keyPassphrase: params.keyPassphrase?.trim() || params.env.BACKUP_ENCRYPTION_KEY?.trim() || "",
-    requestId: params.requestId,
-  });
-  if (cp.ok) {
-    checkpointBackupId = cp.backupId;
+  // REV-001: A real downloaded AND restore-validated checkpoint from the current maintenance window is mandatory.
+  if (!installRes.installation.maintenanceMode || !params.checkpointBackupId) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "请先开启维护模式、下载并确认保存本次恢复前的备份包。",
+    };
   }
 
-  // Freeze installation writes & enter restoring state first
-  await params.db.batch([
-    params.db
-      .prepare(
-        `UPDATE installation
-         SET maintenance_mode = 1,
-             automation_paused = 1,
-             restore_state = 'restoring',
-             updated_at = ?
-         WHERE id = 1`,
-      )
-      .bind(nowIso),
-    params.db
-      .prepare(
-        `INSERT INTO restore_jobs (
-           id, source_manifest_sha256, source_schema_version, source_snapshot_at,
-           pre_restore_checkpoint_id, previous_epoch, new_epoch, status, summary_json,
-           error_message, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'applying', ?, '', ?, ?)`,
-      )
-      .bind(
-        restoreJobId,
-        manifestSha256,
-        validated.manifest.schemaVersion,
-        validated.manifest.snapshotAt,
-        checkpointBackupId,
-        prevEpoch,
-        JSON.stringify(validated.manifest.counts),
-        nowIso,
-        nowIso,
-      ),
+  const checkpoint = await params.db
+    .prepare(
+      `SELECT id, restore_validated, content_sha256, validation_error
+       FROM backup_records
+       WHERE id = ?
+         AND backup_kind = 'manual_download'
+         AND status = 'succeeded'
+         AND delivery_status = 'downloaded'
+         AND runtime_epoch = ?
+         AND schema_version = ?
+         AND snapshot_at >= (SELECT updated_at FROM installation WHERE id = 1 AND restore_state = 'normal')`,
+    )
+    .bind(params.checkpointBackupId, prevEpoch, CURRENT_SCHEMA_VERSION)
+    .first<{
+      id: string;
+      restore_validated: number;
+      content_sha256: string;
+      validation_error: string;
+    }>();
+
+  const failedRetry = !checkpoint
+    ? await params.db
+        .prepare(
+          `SELECT b.id, b.restore_validated, b.content_sha256, b.validation_error
+           FROM backup_records b
+           JOIN restore_jobs r ON r.pre_restore_checkpoint_id = b.id
+           WHERE b.id = ?
+             AND b.backup_kind = 'manual_download'
+             AND b.status = 'succeeded'
+             AND b.delivery_status = 'downloaded'
+             AND b.runtime_epoch = ?
+             AND b.schema_version = ?
+             AND r.previous_epoch = ?
+             AND r.status = 'failed'
+             AND (SELECT restore_state FROM installation WHERE id = 1) = 'failed'`,
+        )
+        .bind(params.checkpointBackupId, prevEpoch, CURRENT_SCHEMA_VERSION, prevEpoch)
+        .first<{
+          id: string;
+          restore_validated: number;
+          content_sha256: string;
+          validation_error: string;
+        }>()
+    : null;
+
+  const chosenCheckpoint = checkpoint ?? failedRetry;
+  if (!chosenCheckpoint) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "请先开启维护模式、下载并确认保存本次恢复前的备份包。",
+    };
+  }
+  if (chosenCheckpoint.restore_validated !== 1 || !chosenCheckpoint.content_sha256) {
+    const reason = chosenCheckpoint.validation_error
+      ? `（${chosenCheckpoint.validation_error}）`
+      : "";
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: `所选恢复前保护包未通过恢复校验${reason}，仅供诊断导出，不能授权覆盖恢复。请先核查并处理当前数据不一致问题。`,
+    };
+  }
+
+  // REV-001: Verify live business data has not mutated since the checkpoint was validated.
+  const liveReadBatch = await params.db.batch<Record<string, unknown>>([
+    params.db.prepare(
+      `SELECT runtime_epoch, schema_version, maintenance_mode, restore_state FROM installation WHERE id = 1`,
+    ),
+    ...CHECKPOINT_DIGEST_TABLES.map((table) => params.db.prepare(`SELECT * FROM ${table}`)),
+    params.db.prepare(
+      `SELECT id, channel_id, label, content_type, byte_size, sha256_hex,
+              image_base64, is_active, is_generated, sort_order, created_at, updated_at
+       FROM qr_assets`,
+    ),
   ]);
-
-  const guardId = crypto.randomUUID();
-  const stmts: D1PreparedStatement[] = [
-    // Clear transient runtime queues/tokens (never replaying historical notifications D259)
-    params.db.prepare(`DELETE FROM outbox_events`),
-    params.db.prepare(`DELETE FROM telegram_callback_tokens`),
-    params.db.prepare(`DELETE FROM telegram_bind_codes`),
-    params.db.prepare(`DELETE FROM job_leases`),
-  ];
-
-  // Delete qr_assets before payment_channels (qr_assets.channel_id REFERENCES payment_channels(id))
-  stmts.push(params.db.prepare(`DELETE FROM qr_assets`));
-
-  // Delete business tables in reverse dependency order (child before parent)
-  for (let i = BACKUP_BUSINESS_TABLES.length - 1; i >= 0; i -= 1) {
-    const tbl = BACKUP_BUSINESS_TABLES[i];
-    if (tbl) {
-      stmts.push(params.db.prepare(`DELETE FROM ${tbl}`));
-    }
+  const liveMeta = liveReadBatch[0]?.results[0];
+  if (
+    liveMeta?.maintenance_mode !== 1 ||
+    liveMeta?.runtime_epoch !== prevEpoch ||
+    liveMeta?.schema_version !== CURRENT_SCHEMA_VERSION ||
+    liveMeta?.restore_state === "restoring"
+  ) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "已有恢复操作或维护状态已变化。",
+    };
+  }
+  const liveTables: Record<string, Array<Record<string, unknown>>> = {};
+  CHECKPOINT_DIGEST_TABLES.forEach((table, idx) => {
+    liveTables[table] = liveReadBatch[idx + 1]?.results ?? [];
+  });
+  const liveQrAssets = (liveReadBatch[CHECKPOINT_DIGEST_TABLES.length + 1]?.results ??
+    []) as unknown as BackupQrEntry[];
+  const liveContentSha256 = await computeBusinessContentSha256(liveTables, liveQrAssets);
+  if (liveContentSha256 !== chosenCheckpoint.content_sha256) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "恢复前保护包生成后当前业务数据已发生变化，请重新下载一份新的恢复前保护包后再执行恢复。",
+    };
   }
 
-  // Re-insert restored tables in parent-before-child order
-  for (const tbl of BACKUP_BUSINESS_TABLES) {
-    const rows = validated.data.tables[tbl] ?? [];
-    for (const row of rows) {
-      // Strip any secret/volatile fields if older/custom export included them
-      if (tbl === "telegram_config") {
-        stmts.push(
-          buildInsertRowStatement(params.db, tbl, {
-            id: 1,
-            bot_id: row.bot_id ?? null,
-            bot_username: row.bot_username ?? null,
-            admin_tg_user_id: row.admin_tg_user_id ?? null,
-            admin_tg_username: row.admin_tg_username ?? null,
-            admin_private_chat_id: row.admin_private_chat_id ?? null,
-            webhook_url: null,
-            webhook_verified_at: null,
-            pin_bills_default: row.pin_bills_default ?? 0,
-            updated_at: row.updated_at ?? nowIso,
-          }),
-        );
-      } else {
-        stmts.push(buildInsertRowStatement(params.db, tbl, row));
+  const checkpointBackupId = chosenCheckpoint.id;
+
+  // REV-004: Build ALL restore SQL statements BEFORE acquiring restore_state='restoring',
+  // so any structural/column/statement-building error returns 422 cleanly without wedging restore_state.
+  const guardId = crypto.randomUUID();
+  let stmts: D1PreparedStatement[];
+  try {
+    stmts = [
+      // Clear transient runtime queues/tokens (never replaying historical notifications D259)
+      params.db.prepare(`DELETE FROM outbox_events`),
+      params.db.prepare(`DELETE FROM telegram_callback_tokens`),
+      params.db.prepare(`DELETE FROM telegram_bind_codes`),
+      params.db.prepare(`DELETE FROM job_leases`),
+    ];
+
+    // Delete qr_assets before payment_channels (qr_assets.channel_id REFERENCES payment_channels(id))
+    stmts.push(params.db.prepare(`DELETE FROM qr_assets`));
+
+    // Delete business tables in reverse dependency order (child before parent)
+    for (let i = BACKUP_BUSINESS_TABLES.length - 1; i >= 0; i -= 1) {
+      const tbl = BACKUP_BUSINESS_TABLES[i];
+      if (tbl) {
+        stmts.push(params.db.prepare(`DELETE FROM ${tbl}`));
       }
     }
-  }
 
-  for (const qr of validated.qrAssets) {
+    // Re-insert restored tables in parent-before-child order
+    for (const tbl of BACKUP_BUSINESS_TABLES) {
+      const rows = validated.data.tables[tbl] ?? [];
+      for (const row of rows) {
+        // Strip any secret/volatile fields if older/custom export included them
+        if (tbl === "telegram_config") {
+          stmts.push(
+            buildInsertRowStatement(params.db, tbl, {
+              id: 1,
+              bot_id: row.bot_id ?? null,
+              bot_username: row.bot_username ?? null,
+              admin_tg_user_id: row.admin_tg_user_id ?? null,
+              admin_tg_username: row.admin_tg_username ?? null,
+              admin_private_chat_id: row.admin_private_chat_id ?? null,
+              webhook_url: null,
+              webhook_verified_at: null,
+              pin_bills_default: row.pin_bills_default ?? 0,
+              updated_at: row.updated_at ?? nowIso,
+            }),
+          );
+        } else {
+          stmts.push(
+            buildInsertRowStatement(
+              params.db,
+              tbl,
+              tbl === "preferences" ? { ...row, base_currency: "CNY" } : row,
+            ),
+          );
+        }
+      }
+    }
+
+    for (const qr of validated.qrAssets) {
+      stmts.push(
+        params.db
+          .prepare(
+            `INSERT INTO qr_assets (
+               id, channel_id, label, content_type, byte_size, sha256_hex,
+               image_base64, telegram_file_id, is_active, is_generated, sort_order, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+          )
+          .bind(
+            qr.id,
+            qr.channel_id ?? null,
+            qr.label,
+            qr.content_type,
+            qr.byte_size,
+            qr.sha256_hex,
+            qr.image_base64,
+            qr.is_active ?? 1,
+            qr.is_generated ?? 0,
+            qr.sort_order ?? 0,
+            qr.created_at,
+            qr.updated_at,
+          ),
+      );
+    }
+
+    if (params.__injectMidRestoreFailure) {
+      stmts.push(
+        params.db
+          .prepare(`INSERT INTO _d1_guards (id, must_be_one) VALUES (?, 0)`)
+          .bind(guardId),
+      );
+    }
+
+    // Finalize new runtime_epoch while keeping maintenance_mode = 1 & automation_paused = 1 (D211, AC-H06)
     stmts.push(
       params.db
         .prepare(
-          `INSERT INTO qr_assets (
-             id, channel_id, label, content_type, byte_size, sha256_hex,
-             image_base64, telegram_file_id, is_active, sort_order, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+          `UPDATE installation
+           SET runtime_epoch = ?,
+               maintenance_mode = 1,
+               automation_paused = 1,
+               restore_state = 'normal',
+               updated_at = ?
+           WHERE id = 1`,
+        )
+        .bind(nextEpoch, nowIso),
+      params.db
+        .prepare(
+          `UPDATE restore_jobs
+           SET new_epoch = ?, status = 'completed', updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(nextEpoch, nowIso, restoreJobId),
+      prepareAuditStatement(params.db, {
+        actor: "owner",
+        action: "restore.commit",
+        entityType: "restore_job",
+        entityId: restoreJobId,
+        summary: `替换式恢复完成：代次 ${prevEpoch} -> ${nextEpoch}（保持只读维护态待核实）`,
+        requestId: params.requestId,
+        createdAt: nowIso,
+      }),
+    );
+  } catch (prepErr) {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: prepErr instanceof Error ? prepErr.message : "恢复预处理失败。",
+    };
+  }
+
+  // Acquire restoration state atomically; bind maintenance mode, epoch, schema version, and validated checkpoint in the guard.
+  const restoreGuard = crypto.randomUUID();
+  try {
+    await params.db.batch([
+      params.db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE
+             WHEN i.maintenance_mode = 1
+               AND i.runtime_epoch = ?
+               AND i.schema_version = ?
+               AND i.restore_state <> 'restoring'
+               AND EXISTS (
+                 SELECT 1 FROM backup_records b
+                 WHERE b.id = ?
+                   AND b.backup_kind = 'manual_download'
+                   AND b.status = 'succeeded'
+                   AND b.delivery_status = 'downloaded'
+                   AND b.restore_validated = 1
+                   AND b.runtime_epoch = ?
+                   AND b.schema_version = ?
+                   AND b.content_sha256 = ?
+               )
+             THEN 1 ELSE 0 END
+           FROM installation i WHERE i.id = 1`,
         )
         .bind(
-          qr.id,
-          qr.channel_id ?? null,
-          qr.label,
-          qr.content_type,
-          qr.byte_size,
-          qr.sha256_hex,
-          qr.image_base64,
-          qr.is_active ?? 1,
-          qr.sort_order ?? 0,
-          qr.created_at,
-          qr.updated_at,
+          restoreGuard,
+          prevEpoch,
+          CURRENT_SCHEMA_VERSION,
+          checkpointBackupId,
+          prevEpoch,
+          CURRENT_SCHEMA_VERSION,
+          liveContentSha256,
         ),
-    );
-  }
-
-  if (params.__injectMidRestoreFailure) {
-    stmts.push(
-      params.db
-        .prepare(`INSERT INTO _d1_guards (id, must_be_one) VALUES (?, 0)`)
-        .bind(guardId),
-    );
-  }
-
-  // Finalize new runtime_epoch while keeping maintenance_mode = 1 & automation_paused = 1 (D211, AC-H06)
-  stmts.push(
-    params.db
-      .prepare(
-        `UPDATE installation
-         SET runtime_epoch = ?,
-             maintenance_mode = 1,
-             automation_paused = 1,
-             restore_state = 'normal',
-             updated_at = ?
-         WHERE id = 1`,
-      )
-      .bind(nextEpoch, nowIso),
-    params.db
-      .prepare(
-        `UPDATE restore_jobs
-         SET new_epoch = ?, status = 'completed', updated_at = ?
-         WHERE id = ?`,
-      )
-      .bind(nextEpoch, nowIso, restoreJobId),
-    prepareAuditStatement(params.db, {
-      actor: "owner",
-      action: "restore.commit",
-      entityType: "restore_job",
-      entityId: restoreJobId,
-      summary: `替换式恢复完成：代次 ${prevEpoch} -> ${nextEpoch}（保持只读维护态待核实）`,
-      requestId: params.requestId,
-      createdAt: nowIso,
-    }),
-  );
-
-  try {
-    await params.db.batch(stmts);
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : "恢复写入事务失败";
-    await params.db.batch([
+      params.db.prepare("DELETE FROM _d1_guards WHERE id = ?").bind(restoreGuard),
       params.db
         .prepare(
           `UPDATE installation
            SET maintenance_mode = 1,
                automation_paused = 1,
-               restore_state = 'failed',
+               restore_state = 'restoring',
                updated_at = ?
            WHERE id = 1`,
         )
-        .bind(new Date().toISOString()),
+        .bind(nowIso),
       params.db
         .prepare(
-          `UPDATE restore_jobs
-           SET status = 'failed', error_message = ?, updated_at = ?
-           WHERE id = ?`,
+          `INSERT INTO restore_jobs (
+             id, source_manifest_sha256, source_schema_version, source_snapshot_at,
+             pre_restore_checkpoint_id, previous_epoch, new_epoch, status, summary_json,
+             error_message, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'applying', ?, '', ?, ?)`,
         )
-        .bind(errMsg.slice(0, 250), new Date().toISOString(), restoreJobId),
+        .bind(
+          restoreJobId,
+          manifestSha256,
+          validated.manifest.schemaVersion,
+          validated.manifest.snapshotAt,
+          checkpointBackupId,
+          prevEpoch,
+          JSON.stringify(validated.manifest.counts),
+          nowIso,
+          nowIso,
+        ),
     ]);
+  } catch {
+    return {
+      ok: false,
+      code: "UNPROCESSABLE_ENTITY",
+      message: "已有恢复操作、维护状态已变化或保护包校验状态已失效。",
+    };
+  }
+
+  try {
+    await params.db.batch(stmts);
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : "恢复写入事务失败";
+    try {
+      await params.db.batch([
+        params.db
+          .prepare(
+            `UPDATE installation
+             SET maintenance_mode = 1,
+                 automation_paused = 1,
+                 restore_state = 'failed',
+                 updated_at = ?
+             WHERE id = 1`,
+          )
+          .bind(new Date().toISOString()),
+        params.db
+          .prepare(
+            `UPDATE restore_jobs
+             SET status = 'failed', error_message = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(errMsg.slice(0, 250), new Date().toISOString(), restoreJobId),
+      ]);
+    } catch {
+      // Best-effort fallback to unlock restoring -> failed so the instance is never wedged
+      await params.db
+        .prepare(
+          `UPDATE installation SET maintenance_mode = 1, automation_paused = 1, restore_state = 'failed', updated_at = ? WHERE id = 1`,
+        )
+        .bind(new Date().toISOString())
+        .run()
+        .catch(() => undefined);
+    }
     return {
       ok: false,
       code: "INTERNAL_ERROR",
-      message: `恢复失败，已锁定维护态并保留原库回滚状态：${errMsg}`,
+      message: `恢复失败，已锁定维护态并保留原库回滚状态，可核查原因后重试或重置系统：${errMsg}`,
     };
   }
 
@@ -977,11 +1237,19 @@ export async function resetSystemToInitialState(params: {
     return { ok: false, code: "INTERNAL_ERROR", message: "数据库安装状态异常。" };
   }
 
+  const restore = await params.db.prepare("SELECT restore_state FROM installation WHERE id = 1").first<{restore_state: string}>();
+  if (restore?.restore_state === "restoring") return { ok: false, code: "BAD_INPUT", message: "恢复正在进行，不能重置系统。" };
+
   const prevEpoch = installRes.installation.runtimeEpoch;
   const nextEpoch = prevEpoch + 1;
   const nowIso = new Date().toISOString();
 
+  const resetGuard = crypto.randomUUID();
   const stmts: D1PreparedStatement[] = [
+    params.db.prepare(`INSERT INTO _d1_guards (id,must_be_one) SELECT ?, CASE
+      WHEN runtime_epoch = ? AND restore_state <> 'restoring' THEN 1 ELSE 0 END FROM installation WHERE id = 1`)
+      .bind(resetGuard, prevEpoch),
+    params.db.prepare("DELETE FROM _d1_guards WHERE id = ?").bind(resetGuard),
     // Clear queues, tokens, secrets, logs, and QR assets (qr_assets before payment_channels!)
     params.db.prepare(`DELETE FROM outbox_events`),
     params.db.prepare(`DELETE FROM telegram_callback_tokens`),

@@ -155,44 +155,17 @@ export function allocateAmountByOverlapDays(params: {
     return result;
   }
 
-  // Compute exact overlap across full service span buckets (generating synthetic tail if needed?
-  // Note: if period extends beyond the report window, we allocate using totalPeriodDays so partial
-  // window reports don't over-allocate future months, while giving exact remainder on the final
-  // service bucket when all service buckets are inside `buckets`!)
-  const overlaps: Array<{ key: string; days: number }> = [];
-  let sumOverlapDays = 0;
-
-  for (const b of params.buckets) {
-    const oStart = params.periodStart > b.startDate ? params.periodStart : b.startDate;
-    const oEnd = params.periodEnd < b.endDate ? params.periodEnd : b.endDate;
-    const days = diffCalendarDays(oStart, oEnd);
-    if (days > 0) {
-      overlaps.push({ key: b.bucketKey, days });
-      sumOverlapDays += days;
-    }
-  }
-
-  if (overlaps.length === 0) {
-    return result;
-  }
-
-  const fullCover = sumOverlapDays === totalPeriodDays;
-  const totalBig = BigInt(params.totalMinor);
-  const denomBig = BigInt(totalPeriodDays);
-  let distributed = 0;
-
-  for (let i = 0; i < overlaps.length; i += 1) {
-    const ov = overlaps[i];
-    if (!ov) continue;
-    const isLast = i === overlaps.length - 1;
-    if (isLast && fullCover) {
-      // Exact remainder lands on the final overlapping bucket -> guarantees zero drift (AC-M05)
-      result.set(ov.key, params.totalMinor - distributed);
-    } else {
-      const share = Number((totalBig * BigInt(ov.days)) / denomBig);
-      result.set(ov.key, share);
-      distributed += share;
-    }
+  const total = BigInt(params.totalMinor);
+  const denominator = BigInt(totalPeriodDays);
+  for (const bucket of params.buckets) {
+    const start = params.periodStart > bucket.startDate ? params.periodStart : bucket.startDate;
+    const end = params.periodEnd < bucket.endDate ? params.periodEnd : bucket.endDate;
+    if (end <= start) continue;
+    const before = BigInt(diffCalendarDays(params.periodStart, start));
+    const after = BigInt(diffCalendarDays(params.periodStart, end));
+    // Cumulative allocation gives identical amounts across filtered report windows.
+    // The final service day receives any residual minor units.
+    result.set(bucket.bucketKey, Number(total * after / denominator - total * before / denominator));
   }
 
   return result;

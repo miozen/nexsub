@@ -1,20 +1,20 @@
 # NexSub 跨设备接力指南（Handoff）
 
-> 更新日期：2026-12-18 · 适用任何新电脑或新会话直接接续开发与上线验收。  
-> 开始改代码前，请先阅读 [AGENTS.md](../AGENTS.md)、[DECISIONS.md](DECISIONS.md)（重点看末尾 D280–D288 后追加优先决策）与 [UI_TERMINOLOGY_AND_UX_GUIDE.md](UI_TERMINOLOGY_AND_UX_GUIDE.md)。
+> 更新日期：2026-12-20 · 适用任何新电脑或新会话直接接续开发与上线验收。
+> 开始改代码前，请先阅读 [AGENTS.md](../AGENTS.md)、[DECISIONS.md](DECISIONS.md)（重点看末尾 D280–D302 后追加优先决策）与 [UI_TERMINOLOGY_AND_UX_GUIDE.md](UI_TERMINOLOGY_AND_UX_GUIDE.md)。
 
 ---
 
 ## 1. 当前项目真实状态快照
 
-- **代码阶段**：S01.1–S06 全量核心功能已开发并合入 `main` 上线实测；随后围绕真实使用反馈完成了业务精简（Schema 升至 `v10`）与全站前端 UI/术语改造（8/8 页面与全站侧边栏壳层已全部完成）。
+- **代码阶段**：S01.1–S06 全量核心功能已开发并合入 `main` 上线实测；随后围绕真实使用反馈完成了业务精简（整改开发基线 Schema `v12`）与全站前端 UI/术语改造（8/8 页面与全站侧边栏壳层已全部完成）。
 - **分支与仓库**：
   - GitHub 仓库：`https://github.com/miozen/nexsub`（若本地 HTTPS/SSH 22 端口受限，可使用 `ssh://git@ssh.github.com:443/miozen/nexsub.git`）。
   - `dev`：日常开发分支（所有改动先在 `dev` 提交并通过检查）。
   - `main`：生产稳定分支，绑定 **Cloudflare Workers Builds GitHub 原生集成**，合入推送即在云端自动打包并部署 Worker + Static Assets。
 - **运行架构与线上资源**：
   - 单 Cloudflare Worker（`nexsub`，兼容日期 `2026-12-08`）+ Worker Static Assets + 单 D1 数据库（`nexsub-db`，`database_id`: `60cf9e6d-b511-441c-be04-dd409011d8c3`）+ 单 Cron（`0 * * * *`）。
-  - 数据库当前迁移：`migrations/0001` ～ `0010`（`EXPECTED_SCHEMA_VERSION = "10"`），配置在 [wrangler.jsonc](../wrangler.jsonc)。
+  - 数据库当前迁移：`migrations/0001` ～ `0012`（`EXPECTED_SCHEMA_VERSION = "12"`，尚未人工批准生产迁移），配置在 [wrangler.jsonc](../wrangler.jsonc) 与 [.dev.vars.example](../.dev.vars.example)。
 
 ---
 
@@ -35,7 +35,7 @@
    ```bash
    npm run check && test ! -d dist
    ```
-   该命令依次执行 `eslint .`、`tsc --noEmit`（worker / test / web）与 `vitest run`（共 20 个测试文件 / 81 个测试用例），并校验本地未生成生产构建目录 `dist/`。
+   该命令依次执行 `eslint .`、`tsc --noEmit`（worker / test / web）与 `vitest run`（使用 Node.js 22，实际数量见本轮整改报告），并校验本地未生成生产构建目录 `dist/`。
 4. **严格禁令（来自 [AGENTS.md](../AGENTS.md)）**：
    - **严禁**在本地或 GitHub Actions 执行 `npm run build`、`vite build`、`wrangler deploy` 或任何生产打包/发布。
    - **严禁**将真实业务数据、账号密码、Token、Secret、`.nxbk` 备份或 `.dev.vars` 提交到仓库。
@@ -45,7 +45,7 @@
 
 ## 3. 已确认的产品简化边界（切勿回退已砍掉的功能）
 
-详见 [DECISIONS.md](DECISIONS.md) 末尾 `D280–D288`，核心要点如下：
+详见 [DECISIONS.md](DECISIONS.md) 末尾 `D280–D302`，核心要点如下：
 
 1. **订阅与合租解耦（D282）**：订阅页不强绑业务类型，不展示「自动续费」勾选、「立即出账」按钮或「不保存银行卡密码」提示；未关联合租车且名下全部账单均已作废的订阅允许彻底删除（D281）。
 2. **合租流程精简（D280 / D283）**：导航改名「合租」，页内分「我开的车」与「我上的车」双页签；我开的车简化为「总车位 + 车友席位」、支持独立账单日与独立周期、建车时一步登记合组成员；下车即结束，不生成「待移除平台账号」待办或二次勾选。

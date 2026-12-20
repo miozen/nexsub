@@ -66,8 +66,8 @@ export function validatePreferencesUpdate(
     patch.baseCurrency !== undefined
       ? patch.baseCurrency.trim().toUpperCase()
       : current.baseCurrency;
-  if (!/^[A-Z]{3}$/.test(baseCurrency)) {
-    return { ok: false, message: "本位币必须为 3 位标准币种代码（如 CNY）。" };
+  if (baseCurrency !== "CNY") {
+    return { ok: false, message: "系统财务本位币固定为人民币 CNY。" };
   }
 
   const theme = patch.theme ?? current.theme;

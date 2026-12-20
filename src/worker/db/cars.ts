@@ -1311,7 +1311,7 @@ export async function leaveCarMember(params: {
       params.db
         .prepare(
           `UPDATE cycle_schedules
-           SET status = 'ended', version = version + 1, updated_at = ?
+           SET version = version + 1, updated_at = ?
            WHERE subject_type = 'membership' AND subject_id = ?`,
         )
         .bind(nowIso, mship.id),

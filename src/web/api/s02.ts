@@ -162,6 +162,10 @@ export function listUnboundTgIdentitiesApi(): Promise<TgIdentityItem[]> {
 export function createMemberApi(payload: {
   displayName: string;
   note?: string;
+  tgUserId?: string;
+  tgDisplayName?: string;
+  tgUsername?: string;
+  commandKey?: string;
 }): Promise<MemberItem> {
   return requestJson<MemberItem>("/api/v1/members", {
     method: "POST",
@@ -361,11 +365,16 @@ export function issueDueBillsApi(asOfDate?: string): Promise<{
   });
 }
 
-export function listBillsApi(direction?: "payable" | "receivable"): Promise<BillItem[]> {
-  const qs = direction ? `?direction=${direction}` : "";
-  return requestJson<BillItem[]>(`/api/v1/bills${qs}`);
+export function listBillsApi(direction?: "payable" | "receivable", filters: {
+  offset?: number; sort?: "priority" | "service_desc" | "due_asc"; status?: "pending" | "settled" | "voided"; includeVoided?: boolean;
+  businessType?: "personal_or_host" | "shared_participant";
+} = {}): Promise<BillItem[]> {
+  const qs = new URLSearchParams();
+  if (direction) qs.set("direction", direction);
+  for (const [key, value] of Object.entries(filters)) if (value !== undefined) qs.set(key, String(value));
+  return requestJson<BillItem[]>(`/api/v1/bills?${qs}`);
 }
 
-export function listBillBatchesApi(): Promise<BillBatchItem[]> {
-  return requestJson<BillBatchItem[]>("/api/v1/bill-batches");
+export function listBillBatchesApi(offset = 0): Promise<BillBatchItem[]> {
+  return requestJson<BillBatchItem[]>(`/api/v1/bill-batches?offset=${offset}`);
 }

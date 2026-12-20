@@ -8,8 +8,9 @@ import { computeAccountForecastFromDb, listAccounts } from "../db/accounts";
 import { isOwnerInitialized } from "../db/auth";
 import { sendEncryptedBackupToAdminDm } from "../db/backup";
 import { issueDueBills } from "../db/bills";
-import { checkDatabaseWriteGate } from "../db/installation";
+import { checkDatabaseWriteGate, fenceBusinessWrites } from "../db/installation";
 import { readPreferences } from "../db/settings";
+import { readAccountConsumptionCost } from "../db/weightedRates";
 import { prepareOutboxStatement, recordBillPayment } from "../db/settlements";
 import {
   acquireJobLease,
@@ -97,7 +98,7 @@ export async function runScheduledCycle(params: {
     };
   }
 
-  const db = params.db;
+  const db = fenceBusinessWrites(params.db, gate.installation.runtimeEpoch);
   const initialized = await isOwnerInitialized(db);
   if (!initialized) {
     return {
@@ -212,15 +213,20 @@ export async function runScheduledCycle(params: {
       if (rules.autoInferredEnabled) {
         const autoRows = await db
           .prepare(
-            `SELECT b.id AS bill_id, b.remaining_minor, s.default_account_id
+            `SELECT b.id AS bill_id, b.remaining_minor, s.default_account_id, pa.currency_code
              FROM bills b
              INNER JOIN subscriptions s ON b.subject_type = 'subscription' AND s.id = b.subject_id
+             INNER JOIN payment_accounts pa ON pa.id = s.default_account_id
              WHERE b.direction = 'payable'
                AND b.status = 'pending'
                AND b.remaining_minor > 0
                AND b.net_settled_minor = 0
                AND b.due_date <= ?
                AND s.auto_renew = 1
+               AND s.status = 'active'
+               AND pa.is_active = 1 AND pa.balance_enabled = 1 AND pa.account_kind <> 'gift_card'
+               AND pa.currency_code = b.currency_code
+               AND (SELECT COALESCE(SUM(signed_minor), 0) FROM account_ledger WHERE account_id = pa.id) >= b.remaining_minor
                AND s.billing_mode = 'recurring'
              LIMIT 25`,
           )
@@ -228,10 +234,12 @@ export async function runScheduledCycle(params: {
           .all<{
             bill_id: string;
             remaining_minor: number;
-            default_account_id: string | null;
+            default_account_id: string;
+            currency_code: string;
           }>();
 
         for (const row of autoRows.results) {
+          if (row.currency_code !== "CNY" && await readAccountConsumptionCost(db, row.default_account_id, row.remaining_minor) === null) continue;
           const inf = await recordBillPayment({
             db,
             billId: row.bill_id,
@@ -244,6 +252,9 @@ export async function runScheduledCycle(params: {
           });
           if (inf.ok && !inf.replayed) {
             inferredPayments += 1;
+          } else if (!inf.ok) {
+            finalStatus = "partial_failed";
+            errorSummary = "部分自动付款推定失败，请检查待结算账单。";
           }
         }
       }

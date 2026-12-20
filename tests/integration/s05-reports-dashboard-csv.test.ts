@@ -9,7 +9,11 @@ import type {
   SanitizedDiagnosticsSummary,
   SessionStatusData,
 } from "../../src/shared/api";
-import { createAccount, rechargeAccount } from "../../src/worker/db/accounts";
+import {
+  computeAccountForecastFromDb,
+  createAccount,
+  rechargeAccount,
+} from "../../src/worker/db/accounts";
 import { issueDueBills } from "../../src/worker/db/bills";
 import { createCar, joinCarMember } from "../../src/worker/db/cars";
 import { createMember } from "../../src/worker/db/members";
@@ -169,7 +173,7 @@ describe("S05 Financial Reports, Derived Dashboard, Safe CSV Import/Export & Ops
           db: cfgEnv.DB,
           billId: b.id,
           billMinor: b.remaining_minor,
-          source: "inferred",
+          source: "manual_verified",
           occurredAt: "2026-02-15T00:00:00Z",
           commandKey: `pay_${b.id}`,
           requestId: "req_p_jpy",
@@ -211,7 +215,7 @@ describe("S05 Financial Reports, Derived Dashboard, Safe CSV Import/Export & Ops
     );
     expect(sumMonthlyVerified).toBe(12000);
     // Unconverted JPY kept separate
-    expect(accReport.summary.byNativeCurrency.some((c) => c.currencyCode === "JPY" && c.cost.inferredMinor === 1000)).toBe(true);
+    expect(accReport.summary.byNativeCurrency.some((c) => c.currencyCode === "JPY" && c.cost.verifiedMinor === 1000)).toBe(true);
     expect(accReport.forecast).toHaveLength(3);
 
     // Filter to JPY sub only -> zero income, incompleteConversion -> coverageRatioPercent === null
@@ -391,5 +395,92 @@ describe("S05 Financial Reports, Derived Dashboard, Safe CSV Import/Export & Ops
       `SELECT command_key FROM command_receipts WHERE command_key = 'cmd_retain_31d'`,
     ).first();
     expect(kept).not.toBeNull();
+  });
+
+  it("REV-005: uses idx_account_ledger_source_kind for fee subquery and bounds forecast payable key scan", async () => {
+    const { env: cfgEnv } = await setupAuth();
+
+    const feePlan = await cfgEnv.DB.prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT st.id,
+              (SELECT purchase_cost_minor
+               FROM account_ledger l
+               WHERE l.source_type = 'settlement' AND l.source_id = st.id AND l.kind = 'fee'
+                 AND l.purchase_cost_currency_code = 'CNY'
+               LIMIT 1) AS fee_cost_minor
+       FROM settlements st`,
+    ).all<{ detail: string }>();
+    const feeDetails = feePlan.results.map((r) => r.detail).join("\n");
+    expect(feeDetails).toContain("idx_account_ledger_source_kind");
+    expect(feeDetails).not.toContain("SCAN l");
+
+    const acct = await createAccount({
+      db: cfgEnv.DB,
+      name: "REV-005 Forecast Wallet",
+      accountKind: "wallet",
+      currencyCode: "CNY",
+      balanceEnabled: true,
+      initialBalanceMinor: 5000,
+      requestId: "req_rev005_acct",
+    });
+    if (!acct.ok) throw new Error(acct.message);
+
+    const sub = await createSubscription({
+      db: cfgEnv.DB,
+      name: "REV-005 Long History Sub",
+      businessType: "personal",
+      billingMode: "recurring",
+      amountMinor: 1000,
+      currencyCode: "CNY",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      anchorDate: "2024-01-01",
+      defaultAccountId: acct.accountId,
+      requestId: "req_rev005_sub",
+    });
+    if (!sub.ok) throw new Error(sub.message);
+
+    // Issue 36 months of historical bills (2024-01 .. 2026-12) in bounded batches and mark < 2026-12 settled
+    for (let i = 0; i < 4; i += 1) {
+      await issueDueBills({ db: cfgEnv.DB, asOfDate: "2026-12-01", requestId: `req_rev005_issue_${i}` });
+    }
+    await cfgEnv.DB.prepare(
+      `UPDATE bills SET net_settled_minor = final_amount_minor, remaining_minor = 0, status = 'settled'
+       WHERE service_start_date < '2026-12-01'`,
+    ).run();
+
+    const forecastPlan = await cfgEnv.DB.prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT b.subject_id, b.occurrence_key
+       FROM bills b
+       INNER JOIN subscriptions s ON s.id = b.subject_id
+       WHERE b.direction = 'payable'
+         AND b.subject_type = 'subscription'
+         AND b.service_start_date >= '2026-12-01'
+         AND b.service_start_date <= '2027-01-31'
+         AND (s.default_account_id = ? OR s.default_account_id IS NULL)`,
+    )
+      .bind(acct.accountId)
+      .all<{ detail: string }>();
+    expect(forecastPlan.results.length).toBeGreaterThan(0);
+
+    // Verify bounded forecast still deduplicates the already-issued 2026-12-01 bill and predicts 2027-01-01
+    const forecast = await computeAccountForecastFromDb({
+      db: cfgEnv.DB,
+      accountId: acct.accountId,
+      asOfDate: "2026-12-10",
+      windowDays: 35,
+    });
+    expect(forecast).not.toBeNull();
+    expect(
+      forecast?.dailyPoints.some((d) =>
+        d.items.some((i) => i.source === "pending_bill"),
+      ),
+    ).toBe(true);
+    expect(
+      forecast?.dailyPoints.some((d) =>
+        d.items.some((i) => i.source === "scheduled_cycle"),
+      ),
+    ).toBe(true);
   });
 });

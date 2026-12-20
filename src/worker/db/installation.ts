@@ -1,5 +1,6 @@
 import {
   evaluateSchemaCompatibility,
+  CURRENT_SCHEMA_VERSION,
   type InstallationState,
   type SchemaCompatibilityResult,
 } from "../../domain/system/schema";
@@ -149,15 +150,19 @@ export async function setMaintenanceMode(params: {
   enabled: boolean;
   requestId: string;
 }): Promise<InstallationState | null> {
+  if (!params.enabled) {
+    const row = await params.db.prepare("SELECT restore_state FROM installation WHERE id = 1").first<{restore_state: string}>();
+    if (row?.restore_state !== "normal") throw new Error("恢复尚未完成，不能退出维护模式。");
+  }
   const nowIso = new Date().toISOString();
   await params.db.batch([
     params.db
       .prepare(
         `UPDATE installation
          SET maintenance_mode = ?, updated_at = ?
-         WHERE id = 1`,
+         WHERE id = 1 AND (? = 1 OR restore_state = 'normal')`,
       )
-      .bind(params.enabled ? 1 : 0, nowIso),
+      .bind(params.enabled ? 1 : 0, nowIso, params.enabled ? 1 : 0),
     prepareAuditStatement(params.db, {
       actor: "owner",
       action: "ops.maintenance.toggle",
@@ -200,4 +205,42 @@ export async function setAutomationPaused(params: {
 
   const after = await readInstallationState(params.db);
   return after.status === "connected" ? after.installation : null;
+}
+
+/** Fence business writes at commit time, including requests admitted before maintenance. */
+export function fenceBusinessWrites(db: D1Database, epoch: number): D1Database {
+  const statements = new WeakMap<D1PreparedStatement, { raw: D1PreparedStatement; write: boolean }>();
+  async function guardedBatch<T>(items: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+    const raw = items.map(item => statements.get(item)?.raw ?? item);
+    if (items.every(item => statements.get(item)?.write === false)) return db.batch<T>(raw);
+    const id = crypto.randomUUID();
+    const result = await db.batch<T>([
+      db.prepare(`INSERT INTO _d1_guards (id, must_be_one)
+        SELECT ?, CASE WHEN runtime_epoch = ? AND schema_version = ? AND maintenance_mode = 0 AND restore_state = 'normal' THEN 1 ELSE 0 END
+        FROM installation WHERE id = 1`).bind(id, epoch, CURRENT_SCHEMA_VERSION),
+      ...raw,
+      db.prepare("DELETE FROM _d1_guards WHERE id = ?").bind(id),
+    ]);
+    return result.slice(1, -1);
+  }
+  function wrap(raw: D1PreparedStatement, write: boolean): D1PreparedStatement {
+    const proxy = new Proxy(raw, {
+      get(target, key) {
+        if (key === "bind") return (...values: unknown[]) => wrap(target.bind(...values), write);
+        if (key === "run" && write) return async () => (await guardedBatch([proxy]))[0];
+        const method = Reflect.get(target, key);
+        return typeof method === "function" ? method.bind(target) : method;
+      },
+    });
+    statements.set(proxy, { raw, write });
+    return proxy;
+  }
+  return new Proxy(db, {
+    get(target, key) {
+      if (key === "prepare") return (sql: string) => wrap(target.prepare(sql), !/^\s*(SELECT|PRAGMA)\b/i.test(sql));
+      if (key === "batch") return guardedBatch;
+      const method = Reflect.get(target, key);
+      return typeof method === "function" ? method.bind(target) : method;
+    },
+  });
 }

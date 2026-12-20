@@ -409,6 +409,8 @@ export interface PaymentAccountItem {
   currencyCode: string;
   balanceEnabled: boolean;
   currentBalanceMinor: number | null;
+  remainingCnyCostMinor?: number | null;
+  weightedRateDecimal?: string | null;
   initialBalanceMinor: number | null;
   initialPurchaseCostMinor: number | null;
   initialPurchaseCostCurrencyCode: string | null;
@@ -430,6 +432,7 @@ export interface QrAssetItem {
   byteSize: number;
   sha256Hex: string;
   isActive: boolean;
+  isGenerated: boolean;
   sortOrder: number;
   createdAt: string;
 }
@@ -472,6 +475,9 @@ export interface PaymentClaimItem {
   billTitle: string;
   memberId: string | null;
   memberName: string | null;
+  actorTgUserId?: string | null;
+  actorDisplayName?: string | null;
+  actorUsername?: string | null;
   claimedAmountMinor: number;
   currencyCode: string;
   status: "pending" | "accepted" | "rejected";
@@ -543,6 +549,7 @@ export interface TelegramConfigStatus {
   botTokenConfigured: boolean;
   botTokenHint: string | null;
   credentialsSource: "db" | "env" | "none";
+  credentialWarning?: string | null;
   webhookSecretConfigured: boolean;
   botId: string | null;
   botUsername: string | null;
@@ -613,6 +620,7 @@ export interface CarNotificationConfigItem {
   carId: string;
   targetId: string | null;
   qrAssetIds: string[];
+  combinedQrAssetId?: string | null;
   themeOverride: MessageTheme | null;
   pinBillOverride: boolean | null;
   customTitle: string;
@@ -937,6 +945,8 @@ export interface BackupRecordItem {
   recordCounts: Record<string, number>;
   status: "succeeded" | "failed";
   deliveryStatus: "downloaded" | "sent" | "failed" | "local_only";
+  restoreValidated: boolean;
+  validationError: string;
   errorMessage: string;
   createdAt: string;
 }

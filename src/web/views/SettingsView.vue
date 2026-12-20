@@ -831,6 +831,8 @@ async function loadBackupStatus(silent = false): Promise<void> {
   }, "备份与恢复状态已刷新。");
 }
 
+const restoreCheckpointId = ref("");
+
 async function handleExportEncryptedBackup(): Promise<void> {
   const pass = backupPassphrase.value.trim();
   const isEncrypted = pass.length > 0;
@@ -869,7 +871,14 @@ async function handleExportEncryptedBackup(): Promise<void> {
     a.download = downloadName;
     a.click();
     URL.revokeObjectURL(url);
+    const restoreValidated = resp.headers.get("X-Backup-Restore-Validated") !== "0";
+    if (props.maintenanceMode && restoreValidated) {
+      restoreCheckpointId.value = resp.headers.get("X-Backup-Id") ?? "";
+    }
     backupStatus.value = await getBackupStatusApi();
+    if (!restoreValidated) {
+      return "全量备份包已导出（仅供诊断排查），但未通过恢复校验，不能作为替换式恢复的回滚保护点。";
+    }
     return isEncrypted
       ? "全量加密备份包 (.nxbk) 已生成并下载。"
       : "全量备份包 (.zip) 已生成并下载。";
@@ -954,9 +963,11 @@ async function handleCommitRestore(): Promise<void> {
     const res = await commitRestoreApi({
       backupBase64: restoreFileBase64.value,
       keyPassphrase: restorePassphrase.value.trim() || undefined,
+      checkpointBackupId: restoreCheckpointId.value,
       currentPassword: restoreConfirmPassword.value,
       confirmed: restoreConfirmChecked.value,
     });
+    restoreCheckpointId.value = "";
     restoreConfirmPassword.value = "";
     restorePassphrase.value = "";
     restoreConfirmChecked.value = false;
@@ -1114,11 +1125,7 @@ onBeforeUnmount(() => {
             </label>
             <label class="field">
               <span>系统本位币</span>
-              <select v-model="prefForm.baseCurrency" :disabled="props.maintenanceMode">
-                <option v-for="c in activeCurrencies" :key="c.code" :value="c.code">
-                  {{ formatCurrencyOption(c) }}
-                </option>
-              </select>
+              <input value="人民币 CNY" disabled />
             </label>
             <label class="field">
               <span>界面配色</span>
@@ -1641,7 +1648,7 @@ onBeforeUnmount(() => {
         <div class="form-section">
           <h3 class="form-section-title">从备份包恢复（替换式）</h3>
           <p class="muted small" style="margin: 0">
-            自动识别免密 .zip 与加密 .nxbk；执行后将自动进入维护模式并使旧群账单按钮失效。
+            先在安全与维护中开启维护模式，再下载当前全量备份，确认文件已保存后执行替换。旧群按钮将在恢复后失效。
           </p>
           <div class="form-grid">
             <label class="field">
@@ -1708,16 +1715,25 @@ onBeforeUnmount(() => {
                   placeholder="输入当前管理员密码"
                 />
               </label>
+              <label class="field">
+                <span>本次恢复前已下载的备份</span>
+                <select v-model="restoreCheckpointId">
+                  <option value="">请选择已确认保存的备份</option>
+                  <option v-for="record in backupStatus?.backups.filter(b => b.backupKind === 'manual_download' && b.deliveryStatus === 'downloaded' && b.status === 'succeeded' && b.restoreValidated) ?? []" :key="record.id" :value="record.id">
+                    {{ formatLocalDateTime(record.snapshotAt) }} · {{ record.id }}
+                  </option>
+                </select>
+              </label>
               <label class="checkbox-row">
                 <input v-model="restoreConfirmChecked" type="checkbox" />
-                <span>确认以替换方式覆盖当前业务数据（保留认证与会话）</span>
+                <span>已保存恢复前备份，确认替换当前业务数据（保留认证与会话）</span>
               </label>
             </div>
             <div>
               <button
                 class="button button-small button-warn"
                 type="button"
-                :disabled="saving || !restoreConfirmChecked || !restoreConfirmPassword"
+                :disabled="saving || !props.maintenanceMode || !restoreCheckpointId || !restoreConfirmChecked || !restoreConfirmPassword"
                 @click="handleCommitRestore"
               >
                 执行替换式恢复

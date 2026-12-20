@@ -39,6 +39,7 @@ import { readEffectiveCurrencyRates } from "./weightedRates";
 
 interface SettlementJoinRow {
   settlement_id: string;
+  kind: "payment" | "refund" | "correction";
   signed_bill_minor: number;
   bill_currency_code: string;
   source: SettlementSource;
@@ -46,6 +47,10 @@ interface SettlementJoinRow {
   account_id: string | null;
   account_name: string | null;
   base_cost_minor: number | null;
+  signed_account_minor: number | null;
+  account_currency_code: string | null;
+  fee_minor: number;
+  fee_cost_minor: number | null;
   base_cost_currency_code: string | null;
   direction: "payable" | "receivable";
   subject_type: "subscription" | "membership";
@@ -68,19 +73,6 @@ interface RechargeLedgerRow {
   purchase_cost_minor: number | null;
   purchase_cost_currency_code: string | null;
   occurred_at: string;
-}
-
-function buildRateMap(
-  rows: Array<{ from_currency: string; to_currency: string; rate_decimal: string }>,
-): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const r of rows) {
-    const key = `${r.from_currency}->${r.to_currency}`;
-    if (!map.has(key)) {
-      map.set(key, r.rate_decimal);
-    }
-  }
-  return map;
 }
 
 function convertToBase(params: {
@@ -147,23 +139,20 @@ export async function computeFinancialReport(
   const endDate = params.endDate ?? monthBounds.lastDayInclusive;
   const forecastMonths = Math.min(Math.max(params.forecastMonths ?? 6, 1), 12);
 
-  const [currenciesRes, ratesRes, settlementsRes, rechargesRes] = await Promise.all([
+  const reportBuckets = buildCalendarBuckets(granularity, startDate, endDate);
+  const rangeStart = reportBuckets[0]?.startDate ?? startDate;
+  const rangeEnd = reportBuckets[reportBuckets.length - 1]?.endDate ?? addDays(endDate, 1);
+  const [currenciesRes, settlementsRes, rechargesRes] = await Promise.all([
     db.prepare(`SELECT code, minor_units FROM reference_currencies`).all<{
       code: string;
       minor_units: number;
     }>(),
     db
       .prepare(
-        `SELECT from_currency, to_currency, rate_decimal
-         FROM exchange_rates
-         ORDER BY effective_at DESC, updated_at DESC`,
-      )
-      .all<{ from_currency: string; to_currency: string; rate_decimal: string }>(),
-    db
-      .prepare(
-        `SELECT st.id AS settlement_id, st.signed_bill_minor, st.bill_currency_code,
+        `SELECT st.id AS settlement_id, st.kind, st.signed_bill_minor, st.bill_currency_code,
                 st.source, st.occurred_at, ca.account_id, pa.name AS account_name,
-                ca.base_cost_minor, ca.base_cost_currency_code,
+                ca.base_cost_minor, ca.base_cost_currency_code, ca.signed_account_minor, ca.account_currency_code, ca.fee_minor,
+                (SELECT purchase_cost_minor FROM account_ledger l WHERE l.source_type = 'settlement' AND l.source_id = st.id AND l.kind = 'fee' AND l.purchase_cost_currency_code = 'CNY' LIMIT 1) AS fee_cost_minor,
                 b.direction, b.subject_type, b.service_start_date, b.service_end_date,
                 b.status AS bill_status,
                 s.id AS sub_id, s.name AS sub_name, s.business_type, s.billing_mode,
@@ -181,28 +170,33 @@ export async function computeFinancialReport(
          END
          LEFT JOIN reference_platforms rp ON rp.id = s.platform_id
          LEFT JOIN reference_categories rc ON rc.id = s.category_id
-         WHERE b.status <> 'voided'`,
+         WHERE b.status <> 'voided'
+           AND ((? = 'cash' AND st.occurred_at >= ? AND st.occurred_at < ?)
+             OR (? <> 'cash' AND b.service_start_date < ? AND COALESCE(b.service_end_date, b.service_start_date) >= ?))
+           AND (? IS NULL OR s.platform_id = ?) AND (? IS NULL OR s.category_id = ?)
+           AND (? IS NULL OR s.business_type = ?) AND (? IS NULL OR ca.account_id = ?)`,
       )
+      .bind(basis, addDays(rangeStart, -1), addDays(rangeEnd, 1), basis, rangeEnd, rangeStart,
+        params.platformId ?? null, params.platformId ?? null, params.categoryId ?? null, params.categoryId ?? null,
+        params.businessType ?? null, params.businessType ?? null, params.accountId ?? null, params.accountId ?? null)
       .all<SettlementJoinRow>(),
     db
       .prepare(
         `SELECT signed_minor, currency_code, purchase_cost_minor, purchase_cost_currency_code, occurred_at
          FROM account_ledger
-         WHERE kind = 'recharge'`,
+         WHERE kind = 'recharge' AND occurred_at >= ? AND occurred_at < ? AND (? IS NULL OR account_id = ?)`,
       )
+      .bind(addDays(rangeStart, -1), addDays(rangeEnd, 1), params.accountId ?? null, params.accountId ?? null)
       .all<RechargeLedgerRow>(),
   ]);
 
   const minorUnitsMap = new Map(currenciesRes.results.map((c) => [c.code, c.minor_units]));
-  const effectiveRates = await readEffectiveCurrencyRates(db, prefs.baseCurrency);
-  const rateMap = buildRateMap(ratesRes.results);
-  for (const [k, v] of effectiveRates.rateMap.entries()) {
-    rateMap.set(k, v);
-  }
-  const baseCurrency = prefs.baseCurrency;
+  const effectiveRates = await readEffectiveCurrencyRates(db, "CNY");
+  const rateMap = effectiveRates.rateMap;
+  const baseCurrency = "CNY";
   const baseMinorUnits = minorUnitsMap.get(baseCurrency) ?? 2;
 
-  const buckets = buildCalendarBuckets(granularity, startDate, endDate);
+  const buckets = reportBuckets;
   const bucketState = new Map<
     string,
     {
@@ -305,34 +299,32 @@ export async function computeFinancialReport(
     if (params.businessType && row.business_type !== params.businessType) continue;
     if (params.accountId && row.account_id !== params.accountId) continue;
 
-    const occurredDate = row.occurred_at.slice(0, 10);
-    const allocMap = allocateAmountByOverlapDays({
-      totalMinor: row.signed_bill_minor,
+    const occurredDate = getLocalDateInTimezone(prefs.timezone, new Date(row.occurred_at));
+    const allocationPeriod = {
       periodStart: basis === "cash" ? occurredDate : row.service_start_date,
       periodEnd: basis === "cash" ? null : row.service_end_date,
-      isOneTimeOrPoint:
-        basis === "cash" ||
-        row.billing_mode === "one_time" ||
-        !row.service_end_date,
+      isOneTimeOrPoint: basis === "cash" || row.billing_mode === "one_time" || !row.service_end_date,
       buckets,
+    };
+    const allocMap = allocateAmountByOverlapDays({ ...allocationPeriod, totalMinor: row.signed_bill_minor });
+    const principalCost = row.base_cost_currency_code === "CNY" && row.base_cost_minor !== null
+      ? Math.abs(row.base_cost_minor)
+      : row.account_currency_code === "CNY" && row.signed_account_minor !== null
+        ? Math.abs(row.signed_account_minor)
+        : row.bill_currency_code === "CNY" && (!row.account_currency_code || row.account_currency_code === "CNY") ? Math.abs(row.signed_bill_minor) : null;
+    const fee = row.fee_minor > 0 ? (row.fee_cost_minor ?? (row.account_currency_code === "CNY" ? row.fee_minor : null)) : 0;
+    const signedPrincipal = Math.sign(row.signed_bill_minor) * (principalCost ?? 0);
+    const signedFee = (row.kind === "correction" ? -1 : 1) * (fee ?? 0);
+    const historicalCost = principalCost === null || fee === null ? null
+      : row.direction === "payable" ? signedPrincipal + signedFee : signedPrincipal - signedFee;
+    const baseAllocMap = historicalCost === null ? null : allocateAmountByOverlapDays({
+      ...allocationPeriod, totalMinor: historicalCost,
     });
-
-    if (allocMap.size === 0) continue;
 
     for (const [bKey, allocatedMinor] of allocMap.entries()) {
       const st = bucketState.get(bKey);
       if (!st) continue;
-
-      const baseConverted = convertToBase({
-        minor: allocatedMinor,
-        currency: row.bill_currency_code,
-        baseCurrency,
-        minorUnitsMap,
-        rateMap,
-        snapshotBaseMinor: row.base_cost_minor,
-        snapshotBaseCurrency: row.base_cost_currency_code,
-        billSignedTotalMinor: row.signed_bill_minor,
-      });
+      const baseConverted = baseAllocMap?.get(bKey) ?? (baseAllocMap ? 0 : null);
 
       const nativeBucket = getNativeBucket(st.nativeMap, row.bill_currency_code);
       const nativeSummary = getNativeBucket(summaryNativeMap, row.bill_currency_code);
@@ -406,7 +398,7 @@ export async function computeFinancialReport(
 
   // Separate recharge cashflow metric (NEVER added to subscription cost D107/D125)
   for (const r of rechargesRes.results) {
-    const d = r.occurred_at.slice(0, 10);
+    const d = getLocalDateInTimezone(prefs.timezone, new Date(r.occurred_at));
     for (const b of buckets) {
       if (d >= b.startDate && d < b.endDate) {
         const st = bucketState.get(b.bucketKey);
@@ -415,19 +407,14 @@ export async function computeFinancialReport(
           const nativeSummary = getNativeBucket(summaryNativeMap, r.currency_code);
           nativeBucket.rechargeMinor += r.signed_minor;
           nativeSummary.rechargeMinor += r.signed_minor;
-          const conv = convertToBase({
-            minor: r.signed_minor,
-            currency: r.currency_code,
-            baseCurrency,
-            minorUnitsMap,
-            rateMap,
-            snapshotBaseMinor: r.purchase_cost_minor,
-            snapshotBaseCurrency: r.purchase_cost_currency_code,
-            billSignedTotalMinor: r.signed_minor,
-          });
+          const conv = r.purchase_cost_currency_code === "CNY" && r.purchase_cost_minor !== null
+            ? r.purchase_cost_minor : r.currency_code === "CNY" ? r.signed_minor : null;
           if (conv !== null) {
             st.rechargeBaseMinor += conv;
             summaryRechargeBase += conv;
+          } else {
+            st.incompleteConversion = true;
+            summaryIncomplete = true;
           }
         }
         break;
@@ -445,7 +432,7 @@ export async function computeFinancialReport(
     const unconverted = finalizeNative(st.nativeMap).filter(
       (c) =>
         c.currencyCode !== baseCurrency &&
-        !rateMap.has(`${c.currencyCode}->${baseCurrency}`),
+        st.incompleteConversion,
     );
     const selfCost = st.incompleteConversion
       ? null
@@ -487,8 +474,8 @@ export async function computeFinancialReport(
   const [subScheds, mshipScheds] = await Promise.all([
     db
       .prepare(
-        `SELECT cs.anchor_date, cs.cycle_unit, cs.cycle_interval, cs.next_index,
-                s.amount_minor, s.currency_code, s.billing_mode, s.business_type,
+        `SELECT cs.anchor_date, cs.cycle_unit, cs.cycle_interval, cs.next_index, s.id AS subject_id,
+                COALESCE(s.due_offset_days_override, ?) AS due_offset, s.amount_minor, s.currency_code, s.billing_mode, s.business_type,
                 s.platform_id, s.category_id, s.default_account_id
          FROM cycle_schedules cs
          INNER JOIN subscriptions s ON s.id = cs.subject_id
@@ -497,7 +484,10 @@ export async function computeFinancialReport(
            AND s.status = 'active'
            AND s.billing_mode = 'recurring'`,
       )
+      .bind(prefs.defaultDueOffsetDays)
       .all<{
+        subject_id: string;
+        due_offset: number;
         anchor_date: string;
         cycle_unit: CycleUnit;
         cycle_interval: number;
@@ -512,8 +502,8 @@ export async function computeFinancialReport(
       }>(),
     db
       .prepare(
-        `SELECT cs.anchor_date, cs.cycle_unit, cs.cycle_interval, cs.next_index,
-                COALESCE(m.price_minor_override, c.default_amount_minor) AS effective_amount,
+        `SELECT cs.anchor_date, cs.cycle_unit, cs.cycle_interval, cs.next_index, m.id AS subject_id,
+                COALESCE(m.due_offset_days_override, c.due_offset_days_override, s.due_offset_days_override, ?) AS due_offset, m.leave_effective_date, COALESCE(m.price_minor_override, c.default_amount_minor) AS effective_amount,
                 COALESCE(m.currency_override, c.currency_code) AS effective_currency,
                 s.business_type, s.platform_id, s.category_id, s.default_account_id
          FROM cycle_schedules cs
@@ -525,11 +515,15 @@ export async function computeFinancialReport(
            AND m.status = 'active'
            AND s.status = 'active'`,
       )
+      .bind(prefs.defaultDueOffsetDays)
       .all<{
+        subject_id: string;
+        due_offset: number;
         anchor_date: string;
         cycle_unit: CycleUnit;
         cycle_interval: number;
         next_index: number;
+        leave_effective_date: string | null;
         effective_amount: number;
         effective_currency: string;
         business_type: BusinessType;
@@ -561,25 +555,62 @@ export async function computeFinancialReport(
     });
   }
 
+  // Already-issued open bills are separate from schedule next_index projections.
+  const pending = await db.prepare(
+    `SELECT b.direction, b.remaining_minor, b.currency_code, b.due_date,
+            s.platform_id, s.category_id, s.business_type, s.default_account_id
+     FROM bills b LEFT JOIN cars c ON c.id = b.car_id
+     JOIN subscriptions s ON s.id = CASE WHEN b.subject_type = 'subscription' THEN b.subject_id ELSE c.subscription_id END
+     WHERE b.status = 'pending' AND b.remaining_minor > 0 AND b.due_date < ?`
+  ).bind(fRangeEnd).all<{
+    direction: "payable" | "receivable"; remaining_minor: number; currency_code: string; due_date: string;
+    platform_id: string | null; category_id: string | null; business_type: BusinessType; default_account_id: string | null;
+  }>();
+  for (const row of pending.results) {
+    if (params.platformId && row.platform_id !== params.platformId) continue;
+    if (params.categoryId && row.category_id !== params.categoryId) continue;
+    if (params.businessType && row.business_type !== params.businessType) continue;
+    if (params.accountId && row.default_account_id !== params.accountId) continue;
+    const date = row.due_date < localToday ? localToday : row.due_date;
+    const bucket = fBuckets.find(b => date >= b.startDate && date < b.endDate);
+    const st = bucket && fState.get(bucket.bucketKey);
+    if (!st) continue;
+    const converted = convertToBase({ minor: row.remaining_minor, currency: row.currency_code, baseCurrency, minorUnitsMap, rateMap });
+    const isCost = row.direction === "payable";
+    if (converted === null) {
+      st.incomplete = true;
+      const unknown = isCost ? st.costUnconverted : st.incomeUnconverted;
+      unknown[row.currency_code] = (unknown[row.currency_code] ?? 0) + row.remaining_minor;
+    } else if (isCost) st.costBase += converted;
+    else st.incomeBase += converted;
+  }
+
+  const billedKeys = await db.prepare(`SELECT b.subject_type, b.subject_id, b.occurrence_key
+    FROM bills b JOIN cycle_schedules cs ON cs.subject_type = b.subject_type AND cs.subject_id = b.subject_id
+    WHERE cs.status = 'active' AND b.service_start_date >= cs.anchor_date AND b.due_date < ?`
+  ).bind(fRangeEnd).all<{subject_type: string; subject_id: string; occurrence_key: string}>();
+  const existingOccurrenceKeys = new Set(billedKeys.results.map(row => `${row.subject_type}:${row.subject_id}:${row.occurrence_key}`));
+
   for (const s of subScheds.results) {
     if (params.platformId && s.platform_id !== params.platformId) continue;
     if (params.categoryId && s.category_id !== params.categoryId) continue;
     if (params.businessType && s.business_type !== params.businessType) continue;
     if (params.accountId && s.default_account_id !== params.accountId) continue;
 
-    for (let idx = s.next_index; idx < s.next_index + 36; idx += 1) {
+    for (let idx = s.next_index; idx < s.next_index + 1000; idx += 1) {
       const p = computeCyclePeriod({
         anchorDate: s.anchor_date,
         unit: s.cycle_unit,
         interval: s.cycle_interval,
         index: idx,
-        leadDays: 0,
-        dueOffsetDays: 0,
+        leadDays: s.due_offset,
+        dueOffsetDays: s.due_offset,
       });
-      if (p.startDate >= fRangeEnd) break;
-      if (p.startDate < localToday) continue;
+      if (p.dueDate >= fRangeEnd) break;
+      if (existingOccurrenceKeys.has(`subscription:${s.subject_id}:${p.occurrenceKey}`)) continue;
+      const forecastDate = p.dueDate < localToday ? localToday : p.dueDate;
       for (const fb of fBuckets) {
-        if (p.startDate >= fb.startDate && p.startDate < fb.endDate) {
+        if (forecastDate >= fb.startDate && forecastDate < fb.endDate) {
           const st = fState.get(fb.bucketKey);
           if (!st) break;
           const conv = convertToBase({
@@ -607,19 +638,20 @@ export async function computeFinancialReport(
     if (params.businessType && m.business_type !== params.businessType) continue;
     if (params.accountId && m.default_account_id !== params.accountId) continue;
 
-    for (let idx = m.next_index; idx < m.next_index + 36; idx += 1) {
+    for (let idx = m.next_index; idx < m.next_index + 1000; idx += 1) {
       const p = computeCyclePeriod({
         anchorDate: m.anchor_date,
         unit: m.cycle_unit,
         interval: m.cycle_interval,
         index: idx,
-        leadDays: 0,
-        dueOffsetDays: 0,
+        leadDays: m.due_offset,
+        dueOffsetDays: m.due_offset,
       });
-      if (p.startDate >= fRangeEnd) break;
-      if (p.startDate < localToday) continue;
+      if (p.dueDate >= fRangeEnd || (m.leave_effective_date && p.startDate >= m.leave_effective_date)) break;
+      if (existingOccurrenceKeys.has(`membership:${m.subject_id}:${p.occurrenceKey}`)) continue;
+      const forecastDate = p.dueDate < localToday ? localToday : p.dueDate;
       for (const fb of fBuckets) {
-        if (p.startDate >= fb.startDate && p.startDate < fb.endDate) {
+        if (forecastDate >= fb.startDate && forecastDate < fb.endDate) {
           const st = fState.get(fb.bucketKey);
           if (!st) break;
           const conv = convertToBase({

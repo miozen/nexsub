@@ -12,7 +12,7 @@ export interface AccountWeightedState {
   accountId: string;
   currencyCode: string;
   balanceMinor: number;
-  costPoolBaseMinor: number;
+  costPoolBaseMinor: number | null;
   rateDecimal: string | null;
   lastUpdatedAt: string | null;
 }
@@ -36,9 +36,10 @@ export function computeDecimalRateFromMinors(params: {
   baseMinor: bigint;
   baseMinorUnits: number;
 }): string | null {
-  if (params.nativeMinor <= 0n || params.baseMinor <= 0n) {
+  if (params.nativeMinor <= 0n || params.baseMinor < 0n) {
     return null;
   }
+  if (params.baseMinor === 0n) return "0";
   const scale = 6n;
   const scaleFactor = 10n ** scale;
   const nativeFactor = 10n ** BigInt(params.nativeMinorUnits);
@@ -67,13 +68,9 @@ export function computeDecimalRateFromMinors(params: {
  * Compute moving weighted average cost state per account in chronological order.
  *
  * Rules (D291):
- * - initial / recharge with base purchase cost:
- *   If prior balance <= 0, reset pool cleanly to (delta, cost) so negative/exhausted balances never skew FX.
- *   Otherwise add (balance + delta, costPool + cost) and recompute weighted rate.
- * - outflows (signedMinor < 0):
- *   Proportionally reduce costPool while preserving current weighted rate.
- * - refunds / positive corrections without explicit cost:
- *   Restore costPool proportionally using last valid rate if available.
+ * Positive entries carry actual CNY cost (including explicit zero); a missing
+ * cost keeps the pool unknown until exhausted. Negative entries use the locked
+ * cost snapshot or proportional remaining cost for older ledger entries.
  */
 export function computeMovingWeightedAccountStates(params: {
   entries: readonly WeightedLedgerEntry[];
@@ -97,96 +94,57 @@ export function computeMovingWeightedAccountStates(params: {
     const nativeMinorUnits = params.minorUnitsMap.get(currencyCode) ?? 2;
 
     let balance = 0n;
-    let costPool = 0n;
-    let lastRate: string | null = null;
+    let costPool: bigint | null = 0n;
     let lastUpdatedAt: string | null = null;
 
     for (const entry of sorted) {
       const delta = BigInt(entry.signedMinor);
-      const hasValidBaseCost =
-        entry.purchaseCostMinor !== null &&
-        entry.purchaseCostMinor > 0 &&
-        entry.purchaseCostCurrencyCode === params.baseCurrency;
-
-      if ((entry.kind === "initial" || entry.kind === "recharge") && delta > 0n) {
-        if (hasValidBaseCost) {
-          const addedCost = BigInt(entry.purchaseCostMinor as number);
-          if (balance <= 0n || costPool <= 0n) {
-            balance = delta;
-            costPool = addedCost;
-          } else {
-            balance += delta;
-            costPool += addedCost;
-          }
-          lastRate = computeDecimalRateFromMinors({
-            nativeMinor: balance,
-            nativeMinorUnits,
-            baseMinor: costPool,
-            baseMinorUnits: params.baseMinorUnits,
-          });
-          lastUpdatedAt = entry.occurredAt;
-        } else {
-          // Positive inflow without cost info: keep existing weighted rate by scaling costPool
-          if (balance > 0n && costPool > 0n) {
-            const addedCost = (costPool * delta + balance / 2n) / balance;
-            costPool += addedCost;
-          }
-          balance += delta;
+      const explicitCost = entry.purchaseCostMinor !== null &&
+        entry.purchaseCostMinor >= 0 &&
+        entry.purchaseCostCurrencyCode === params.baseCurrency
+        ? BigInt(entry.purchaseCostMinor) : null;
+      const nextBalance = balance + delta;
+      if (delta > 0n) {
+        if (nextBalance <= 0n) {
+          costPool = 0n;
+        } else if (explicitCost === null) {
+          costPool = null;
+        } else if (balance <= 0n) {
+          costPool = (explicitCost * nextBalance + delta / 2n) / delta;
+        } else if (costPool !== null) {
+          costPool += explicitCost;
         }
       } else if (delta < 0n) {
-        const absOut = -delta;
-        if (balance > 0n && costPool > 0n) {
-          if (absOut >= balance) {
-            costPool = 0n;
-          } else {
-            const costOut = (costPool * absOut + balance / 2n) / balance;
-            costPool = costPool > costOut ? costPool - costOut : 0n;
-          }
-        }
-        balance += delta;
-      } else if (delta > 0n) {
-        // Positive refund / correction / calibration inflow
-        if (hasValidBaseCost) {
-          const addedCost = BigInt(entry.purchaseCostMinor as number);
-          if (balance <= 0n || costPool <= 0n) {
-            balance = delta;
-            costPool = addedCost;
-          } else {
-            balance += delta;
-            costPool += addedCost;
-          }
-          lastRate = computeDecimalRateFromMinors({
-            nativeMinor: balance,
-            nativeMinorUnits,
-            baseMinor: costPool,
-            baseMinorUnits: params.baseMinorUnits,
-          });
-          lastUpdatedAt = entry.occurredAt;
-        } else {
-          if (balance > 0n && costPool > 0n) {
-            const addedCost = (costPool * delta + balance / 2n) / balance;
-            costPool += addedCost;
-          }
-          balance += delta;
+        if (nextBalance <= 0n) {
+          costPool = 0n;
+        } else if (costPool !== null) {
+          // REV-003: Ordinary outflows from a known foreign cost pool must deduct by moving weighted average;
+          // only explicit error corrections reversing a prior inflow may remove a specific original cost.
+          const allowExplicitRemoval = entry.kind === "bill_correction" && explicitCost !== null;
+          const removed: bigint = allowExplicitRemoval
+            ? explicitCost
+            : (costPool * -delta + balance / 2n) / balance;
+          costPool = removed <= costPool ? costPool - removed : null;
         }
       }
+      balance = nextBalance;
+      lastUpdatedAt = entry.occurredAt;
     }
 
-    const currentRate =
-      balance > 0n && costPool > 0n
-        ? computeDecimalRateFromMinors({
-            nativeMinor: balance,
-            nativeMinorUnits,
-            baseMinor: costPool,
-            baseMinorUnits: params.baseMinorUnits,
-          })
-        : lastRate;
+    const currentRate = balance > 0n && costPool !== null
+      ? computeDecimalRateFromMinors({
+          nativeMinor: balance,
+          nativeMinorUnits,
+          baseMinor: costPool,
+          baseMinorUnits: params.baseMinorUnits,
+        })
+      : null;
 
     states.set(accountId, {
       accountId,
       currencyCode,
       balanceMinor: Number(balance),
-      costPoolBaseMinor: Number(costPool),
+      costPoolBaseMinor: costPool === null ? null : Number(costPool),
       rateDecimal: currentRate,
       lastUpdatedAt,
     });
@@ -197,8 +155,8 @@ export function computeMovingWeightedAccountStates(params: {
 
 /**
  * Aggregate per-account moving weighted states into currency-level live weighted FX rates.
- * Active accounts with positive balance & cost pool are aggregated together; if all accounts
- * of a currency have exhausted balance, fall back to the most recently updated account rate.
+ * Aggregate positive balances with known cost. An unknown positive balance
+ * prevents a currency-level weighted rate from being presented as exact.
  */
 export function aggregateCurrencyWeightedRates(params: {
   accountStates: ReadonlyMap<string, AccountWeightedState>;
@@ -222,7 +180,7 @@ export function aggregateCurrencyWeightedRates(params: {
     let latestUpdated: string | null = null;
 
     for (const st of list) {
-      if (st.balanceMinor > 0 && st.costPoolBaseMinor > 0) {
+      if (st.balanceMinor > 0 && st.costPoolBaseMinor !== null) {
         totalNative += BigInt(st.balanceMinor);
         totalCost += BigInt(st.costPoolBaseMinor);
       }
@@ -233,7 +191,8 @@ export function aggregateCurrencyWeightedRates(params: {
 
     const nativeMinorUnits = params.minorUnitsMap.get(currencyCode) ?? 2;
 
-    if (totalNative > 0n && totalCost > 0n) {
+    if (list.some((st) => st.balanceMinor > 0 && st.costPoolBaseMinor === null)) continue;
+    if (totalNative > 0n) {
       const rate = computeDecimalRateFromMinors({
         nativeMinor: totalNative,
         nativeMinorUnits,
@@ -253,21 +212,6 @@ export function aggregateCurrencyWeightedRates(params: {
       }
     }
 
-    // Fallback: most recently updated account that has a last valid weighted rate
-    const fallback = [...list]
-      .filter((s) => s.rateDecimal !== null)
-      .sort((a, b) => (b.lastUpdatedAt ?? "").localeCompare(a.lastUpdatedAt ?? ""))[0];
-
-    if (fallback && fallback.rateDecimal) {
-      out.set(currencyCode, {
-        currencyCode,
-        baseCurrency: params.baseCurrency,
-        rateDecimal: fallback.rateDecimal,
-        remainingNativeMinor: Math.max(0, fallback.balanceMinor),
-        remainingCostBaseMinor: Math.max(0, fallback.costPoolBaseMinor),
-        updatedAt: fallback.lastUpdatedAt,
-      });
-    }
   }
 
   return out;

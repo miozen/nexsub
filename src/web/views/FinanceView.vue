@@ -305,7 +305,7 @@ onMounted(() => {
           </strong>
           <span class="kpi-sub">
             <span v-if="report.summary.incompleteConversion" class="badge badge-degraded">
-              另有外币待设汇率
+              部分历史人民币成本未知
             </span>
             <template v-else>
               人工 {{ fmtMoney(report.summary.costBase.verifiedMinor, report.baseCurrency) }}
@@ -320,6 +320,7 @@ onMounted(() => {
             {{ fmtMoney(report.summary.netIncomeBase.totalMinor, report.baseCurrency) }}
           </strong>
           <span class="kpi-sub">
+            <span v-if="report.summary.incompleteConversion" class="badge badge-degraded">部分历史成本或收入未知</span>
             人工 {{ fmtMoney(report.summary.netIncomeBase.verifiedMinor, report.baseCurrency) }}
             · 群自报 {{ fmtMoney(report.summary.netIncomeBase.selfReportedMinor, report.baseCurrency) }}
           </span>
@@ -342,7 +343,7 @@ onMounted(() => {
           </strong>
           <span class="kpi-sub">
             <span v-if="report.summary.incompleteConversion" class="badge badge-degraded">
-              部分外币待设汇率
+              部分历史成本待核实
             </span>
             <template v-else>充值不重复计入订阅支出</template>
           </span>

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   CURRENT_SCHEMA_VERSION,
@@ -123,5 +125,22 @@ describe("runtime config resolver", () => {
       appVersion: "0.1.0",
       expectedSchemaVersion: 1,
     });
+  });
+
+  it("REV-007: keeps wrangler.jsonc, .dev.vars.example, and migrations sequence synchronized with CURRENT_SCHEMA_VERSION", () => {
+    const root = process.cwd();
+    const wranglerRaw = fs.readFileSync(path.join(root, "wrangler.jsonc"), "utf8");
+    const devVarsRaw = fs.readFileSync(path.join(root, ".dev.vars.example"), "utf8");
+    const migrationFiles = fs
+      .readdirSync(path.join(root, "migrations"))
+      .filter((f) => f.endsWith(".sql"));
+
+    const wranglerMatch = /"EXPECTED_SCHEMA_VERSION"\s*:\s*"(\d+)"/.exec(wranglerRaw);
+    const devVarsMatch = /^EXPECTED_SCHEMA_VERSION=(\d+)$/m.exec(devVarsRaw);
+    const seq = validateMigrationSequence(migrationFiles);
+
+    expect(Number(wranglerMatch?.[1])).toBe(CURRENT_SCHEMA_VERSION);
+    expect(Number(devVarsMatch?.[1])).toBe(CURRENT_SCHEMA_VERSION);
+    expect(seq[seq.length - 1]?.sequence).toBe(CURRENT_SCHEMA_VERSION);
   });
 });

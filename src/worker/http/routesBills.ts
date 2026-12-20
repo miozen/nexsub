@@ -268,6 +268,8 @@ export function registerBillingSettlementRoutes(app: NexSubHonoApp): void {
       waiveMinor: readOptionalInt(body, "waiveMinor"),
       accountId: readOptionalNullableString(body, "accountId"),
       accountMinor: readOptionalNullableInt(body, "accountMinor"),
+      feeMinor: readOptionalInt(body, "feeMinor"),
+      baseCostMinor: readOptionalNullableInt(body, "baseCostMinor"),
       relatedSettlementId: readOptionalNullableString(
         body,
         "relatedSettlementId",

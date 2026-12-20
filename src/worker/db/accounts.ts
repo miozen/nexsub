@@ -22,6 +22,7 @@ import type {
 } from "../../shared/api";
 import { prepareAuditStatement } from "./audit";
 import { readPreferences } from "./settings";
+import { readAccountConsumptionCost } from "./weightedRates";
 
 const MAX_QR_BYTES = 2 * 1024 * 1024;
 
@@ -169,7 +170,7 @@ export async function updateChannel(params: {
   return { ok: true };
 }
 
-export async function listAccounts(db: D1Database): Promise<PaymentAccountItem[]> {
+export async function listAccounts(db: D1Database, accountId?: string): Promise<PaymentAccountItem[]> {
   const rows = await db
     .prepare(
       `SELECT a.*,
@@ -182,8 +183,10 @@ export async function listAccounts(db: D1Database): Promise<PaymentAccountItem[]
        LEFT JOIN payment_channels c ON c.id = a.channel_id
        LEFT JOIN account_ledger init_l
          ON init_l.account_id = a.id AND init_l.kind = 'initial'
+       WHERE (? IS NULL OR a.id = ?)
        ORDER BY a.is_active DESC, a.name ASC`,
     )
+    .bind(accountId ?? null, accountId ?? null)
     .all<{
       id: string;
       channel_id: string | null;
@@ -498,13 +501,14 @@ export async function updateAccount(params: {
       }
       const initLedger = await params.db
         .prepare(
-          `SELECT id, signed_minor
+          `SELECT id, signed_minor, purchase_cost_minor, purchase_cost_currency_code,
+                  (SELECT COUNT(*) FROM account_ledger WHERE account_id = ? AND kind <> 'initial') AS later_entries
            FROM account_ledger
            WHERE account_id = ? AND kind = 'initial'
            LIMIT 1`,
         )
-        .bind(params.id)
-        .first<{ id: string; signed_minor: number }>();
+        .bind(params.id, params.id)
+        .first<{ id: string; signed_minor: number; purchase_cost_minor: number | null; purchase_cost_currency_code: string | null; later_entries: number }>();
       if (!initLedger || initLedger.signed_minor <= 0) {
         return {
           ok: false,
@@ -512,9 +516,14 @@ export async function updateAccount(params: {
           message: "该账户没有正数期初余额记录，无法设置期初实付本位币金额。",
         };
       }
-      initialLedgerIdToUpdate = initLedger.id;
-      updatedInitCostMinor = params.initialPurchaseCostMinor;
-      updatedInitCostCurrency = baseCurrency;
+      if (initLedger.purchase_cost_minor !== params.initialPurchaseCostMinor || initLedger.purchase_cost_currency_code !== baseCurrency) {
+        if (initLedger.later_entries > 0 && initLedger.purchase_cost_minor !== null) {
+          return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "已有历史消费或流水，不能覆盖原期初成本。" };
+        }
+        initialLedgerIdToUpdate = initLedger.id;
+        updatedInitCostMinor = params.initialPurchaseCostMinor;
+        updatedInitCostCurrency = baseCurrency;
+      }
     }
   }
 
@@ -896,6 +905,9 @@ export async function rechargeAccount(params: {
     return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "已停用账户不可充值。" };
   }
 
+  if (acct.currency_code !== "CNY" && (params.purchaseCostMinor == null || (params.purchaseCostCurrencyCode && params.purchaseCostCurrencyCode !== "CNY"))) {
+    return { ok: false, code: "BAD_INPUT", message: "外币充值必须记录实际人民币取得成本，未知余额请使用人工校准。" };
+  }
   const nowIso = new Date().toISOString();
   const occurredAt = params.occurredAt?.trim() || nowIso;
   const ledgerId = `led_${crypto.randomUUID().slice(0, 8)}`;
@@ -932,7 +944,7 @@ export async function rechargeAccount(params: {
           acct.currency_code,
           params.commandKey,
           params.purchaseCostMinor ?? null,
-          params.purchaseCostCurrencyCode?.trim().toUpperCase() || null,
+          params.purchaseCostMinor != null ? "CNY" : null,
           params.commandKey,
           (params.note ?? "").trim().slice(0, 200),
           occurredAt,
@@ -967,6 +979,7 @@ export async function calibrateAccountBalance(params: {
   db: D1Database;
   accountId: string;
   targetBalanceMinor: number;
+  purchaseCostMinor?: number | null;
   note?: string;
   commandKey: string;
   requestId: string;
@@ -989,6 +1002,7 @@ export async function calibrateAccountBalance(params: {
     JSON.stringify({
       accountId: params.accountId,
       targetBalanceMinor: params.targetBalanceMinor,
+      purchaseCostMinor: params.purchaseCostMinor ?? null,
     }),
   );
 
@@ -1029,6 +1043,12 @@ export async function calibrateAccountBalance(params: {
   }
 
   const deltaMinor = params.targetBalanceMinor - acct.current_balance;
+  if (params.purchaseCostMinor != null && !validateNonNegativeMinor(params.purchaseCostMinor)) {
+    return { ok: false, code: "BAD_INPUT", message: "取得成本须为非负整数。" };
+  }
+  const cost = acct.currency_code === "CNY" ? Math.abs(deltaMinor)
+    : deltaMinor < 0 ? await readAccountConsumptionCost(params.db, acct.id, -deltaMinor)
+      : params.purchaseCostMinor ?? null;
   const nowIso = new Date().toISOString();
   const resultJson = JSON.stringify({ deltaMinor });
 
@@ -1063,7 +1083,7 @@ export async function calibrateAccountBalance(params: {
           `INSERT INTO account_ledger (
              id, account_id, signed_minor, currency_code, kind, source_type, source_id,
              purchase_cost_minor, purchase_cost_currency_code, command_key, note, occurred_at, created_at
-           ) VALUES (?, ?, ?, ?, 'calibration', 'calibration_cmd', ?, NULL, NULL, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, 'calibration', 'calibration_cmd', ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           `led_${crypto.randomUUID().slice(0, 8)}`,
@@ -1071,6 +1091,8 @@ export async function calibrateAccountBalance(params: {
           deltaMinor,
           acct.currency_code,
           params.commandKey,
+          cost,
+          cost !== null ? "CNY" : null,
           params.commandKey,
           (params.note ?? "人工核对校准").trim().slice(0, 200),
           nowIso,
@@ -1228,6 +1250,22 @@ export async function transferBetweenAccounts(params: {
   const feeCurrency =
     feeAccountId === toAcct.id ? toAcct.currency_code : fromAcct.currency_code;
 
+  const fromCost = fromAcct.currency_code === "CNY" ? params.fromMinor
+    : await readAccountConsumptionCost(params.db, fromAcct.id, params.fromMinor);
+  let feeCost: number | null = null;
+  if (feeMinor > 0) {
+    if (feeCurrency === "CNY") feeCost = feeMinor;
+    else if (feeAccountId === fromAcct.id && fromCost !== null) {
+      const totalCost = await readAccountConsumptionCost(params.db, fromAcct.id, params.fromMinor + feeMinor);
+      if (totalCost !== null) feeCost = totalCost - fromCost;
+    } else if (feeAccountId === toAcct.id && toAcct.currency_code !== "CNY") {
+      // Destination-side fee reduces actual received face value; all acquisition cost stays in the pool.
+      feeCost = 0;
+    }
+  }
+  const incomingCost = toAcct.currency_code === "CNY" ? params.toMinor
+    : fromCost === null || (feeAccountId === fromAcct.id && feeMinor > 0 && feeCost === null) ? null
+      : fromCost + (feeAccountId === fromAcct.id ? feeCost ?? 0 : 0);
   const transferId = `trf_${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
   const guardId = crypto.randomUUID();
@@ -1275,7 +1313,7 @@ export async function transferBetweenAccounts(params: {
         `INSERT INTO account_ledger (
            id, account_id, signed_minor, currency_code, kind, source_type, source_id,
            purchase_cost_minor, purchase_cost_currency_code, command_key, note, occurred_at, created_at
-         ) VALUES (?, ?, ?, ?, 'transfer_out', 'transfer', ?, NULL, NULL, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, 'transfer_out', 'transfer', ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         `led_${crypto.randomUUID().slice(0, 8)}`,
@@ -1283,6 +1321,8 @@ export async function transferBetweenAccounts(params: {
         -params.fromMinor,
         fromAcct.currency_code,
         transferId,
+        fromCost,
+        fromCost !== null ? "CNY" : null,
         params.commandKey,
         `划转至 ${toAcct.name}`,
         nowIso,
@@ -1294,7 +1334,7 @@ export async function transferBetweenAccounts(params: {
         `INSERT INTO account_ledger (
            id, account_id, signed_minor, currency_code, kind, source_type, source_id,
            purchase_cost_minor, purchase_cost_currency_code, command_key, note, occurred_at, created_at
-         ) VALUES (?, ?, ?, ?, 'transfer_in', 'transfer', ?, NULL, NULL, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, 'transfer_in', 'transfer', ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         `led_${crypto.randomUUID().slice(0, 8)}`,
@@ -1302,6 +1342,8 @@ export async function transferBetweenAccounts(params: {
         params.__injectSecondSideFailure ? 0 : params.toMinor,
         toAcct.currency_code,
         transferId,
+        incomingCost,
+        incomingCost !== null ? "CNY" : null,
         params.commandKey,
         `转入自 ${fromAcct.name}`,
         nowIso,
@@ -1316,7 +1358,7 @@ export async function transferBetweenAccounts(params: {
           `INSERT INTO account_ledger (
              id, account_id, signed_minor, currency_code, kind, source_type, source_id,
              purchase_cost_minor, purchase_cost_currency_code, command_key, note, occurred_at, created_at
-           ) VALUES (?, ?, ?, ?, 'fee', 'transfer', ?, NULL, NULL, ?, '划转手续费', ?, ?)`,
+           ) VALUES (?, ?, ?, ?, 'fee', 'transfer', ?, ?, ?, ?, '划转手续费', ?, ?)`,
         )
         .bind(
           `led_${crypto.randomUUID().slice(0, 8)}`,
@@ -1324,6 +1366,8 @@ export async function transferBetweenAccounts(params: {
           -feeMinor,
           feeCurrency,
           transferId,
+          feeCost,
+          feeCost !== null ? "CNY" : null,
           params.commandKey,
           nowIso,
           nowIso,
@@ -1371,7 +1415,7 @@ export async function listQrAssets(db: D1Database): Promise<QrAssetItem[]> {
   const rows = await db
     .prepare(
       `SELECT q.id, q.channel_id, c.name AS channel_name, q.label, q.content_type,
-              q.byte_size, q.sha256_hex, q.is_active, q.sort_order, q.created_at
+              q.byte_size, q.sha256_hex, q.is_active, q.is_generated, q.sort_order, q.created_at
        FROM qr_assets q
        LEFT JOIN payment_channels c ON c.id = q.channel_id
        ORDER BY q.is_active DESC, q.sort_order ASC, q.created_at DESC`,
@@ -1385,6 +1429,7 @@ export async function listQrAssets(db: D1Database): Promise<QrAssetItem[]> {
       byte_size: number;
       sha256_hex: string;
       is_active: number;
+      is_generated: number;
       sort_order: number;
       created_at: string;
     }>();
@@ -1398,6 +1443,7 @@ export async function listQrAssets(db: D1Database): Promise<QrAssetItem[]> {
     byteSize: r.byte_size,
     sha256Hex: r.sha256_hex,
     isActive: r.is_active === 1,
+    isGenerated: r.is_generated === 1,
     sortOrder: r.sort_order,
     createdAt: r.created_at,
   }));
@@ -1409,6 +1455,7 @@ export async function createQrAsset(params: {
   label: string;
   contentType: string;
   imageBase64: string;
+  isGenerated?: boolean;
   requestId: string;
 }): Promise<
   | { ok: true; qrId: string }
@@ -1474,10 +1521,21 @@ export async function createQrAsset(params: {
       .prepare(
         `INSERT INTO qr_assets (
            id, channel_id, label, content_type, byte_size, sha256_hex,
-           image_base64, telegram_file_id, is_active, sort_order, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, 0, ?, ?)`,
+           image_base64, telegram_file_id, is_active, is_generated, sort_order, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, 0, ?, ?)`,
       )
-      .bind(qrId, channelId, label, params.contentType, byteSize, sha256, rawB64, nowIso, nowIso),
+      .bind(
+        qrId,
+        channelId,
+        label,
+        params.contentType,
+        byteSize,
+        sha256,
+        rawB64,
+        params.isGenerated ? 1 : 0,
+        nowIso,
+        nowIso,
+      ),
     prepareAuditStatement(params.db, {
       actor: "owner",
       action: "qr_asset.create",
@@ -1509,9 +1567,10 @@ export async function deleteQrAsset(params: {
   }
 
   const carConfigs = await params.db
-    .prepare(`SELECT car_id, qr_asset_ids_json FROM car_notification_configs`)
-    .all<{ car_id: string; qr_asset_ids_json: string }>();
+    .prepare(`SELECT car_id, qr_asset_ids_json, combined_qr_asset_id FROM car_notification_configs`)
+    .all<{ car_id: string; qr_asset_ids_json: string; combined_qr_asset_id: string | null }>();
   const usedInCar = carConfigs.results.some((cfg) => {
+    if (cfg.combined_qr_asset_id === params.id) return true;
     try {
       const parsed = JSON.parse(cfg.qr_asset_ids_json) as unknown;
       return Array.isArray(parsed) && parsed.includes(params.id);
@@ -1567,7 +1626,7 @@ export async function computeAccountForecastFromDb(params: {
   windowDays?: number;
   asOfDate?: string;
 }): Promise<AccountForecastResult | null> {
-  const accounts = await listAccounts(params.db);
+  const accounts = await listAccounts(params.db, params.accountId);
   const account = accounts.find((a) => a.id === params.accountId);
   if (!account) return null;
 
@@ -1586,9 +1645,9 @@ export async function computeAccountForecastFromDb(params: {
        WHERE b.direction = 'payable'
          AND b.status = 'pending'
          AND b.remaining_minor > 0
-         AND b.due_date <= ?`,
+         AND b.due_date <= ? AND (s.default_account_id = ? OR s.default_account_id IS NULL)`,
     )
-    .bind(horizonEnd)
+    .bind(horizonEnd, account.id)
     .all<{
       id: string;
       subject_id: string;
@@ -1603,15 +1662,6 @@ export async function computeAccountForecastFromDb(params: {
   const assignedOutflows: ForecastOutflowItem[] = [];
   const unassignedPayables: ForecastOutflowItem[] = [];
   const existingKeysBySub = new Set<string>();
-
-  const allExistingPayableKeys = await params.db
-    .prepare(
-      `SELECT subject_id, occurrence_key FROM bills WHERE direction = 'payable' AND subject_type = 'subscription'`,
-    )
-    .all<{ subject_id: string; occurrence_key: string }>();
-  for (const row of allExistingPayableKeys.results) {
-    existingKeysBySub.add(`${row.subject_id}:${row.occurrence_key}`);
-  }
 
   for (const bill of pendingBills.results) {
     const item: ForecastOutflowItem = {
@@ -1639,8 +1689,9 @@ export async function computeAccountForecastFromDb(params: {
        WHERE s.status = 'active'
          AND cs.status = 'active'
          AND s.billing_mode = 'recurring'
-         AND s.amount_minor > 0`,
+         AND s.amount_minor > 0 AND (s.default_account_id = ? OR s.default_account_id IS NULL)`,
     )
+    .bind(account.id)
     .all<{
       id: string;
       name: string;
@@ -1655,6 +1706,15 @@ export async function computeAccountForecastFromDb(params: {
       next_index: number;
     }>();
 
+  // REV-005: Plan candidate periods first so the deduplication query is bounded strictly
+  // to the needed service_start_date range instead of scanning all historical bills.
+  const plannedBySub: Array<{
+    sub: (typeof subs.results)[number];
+    periods: ReturnType<typeof planDueRecurringPeriods>;
+  }> = [];
+  let minServiceStartDate: string | null = null;
+  let maxServiceStartDate: string | null = null;
+
   for (const sub of subs.results) {
     const dueOffsetDays = sub.due_offset_days_override ?? prefs.defaultDueOffsetDays;
     // Plan periods whose dueDate <= horizonEnd by passing synthetic localToday = horizonEnd
@@ -1666,8 +1726,40 @@ export async function computeAccountForecastFromDb(params: {
       leadDays: sub.due_offset_days_override ?? prefs.defaultDueOffsetDays,
       dueOffsetDays,
       localToday: horizonEnd,
-      maxPeriods: 24,
+      maxPeriods: 1000,
     });
+    plannedBySub.push({ sub, periods });
+    for (const p of periods) {
+      if (p.dueDate > horizonEnd) continue;
+      if (minServiceStartDate === null || p.startDate < minServiceStartDate) {
+        minServiceStartDate = p.startDate;
+      }
+      if (maxServiceStartDate === null || p.startDate > maxServiceStartDate) {
+        maxServiceStartDate = p.startDate;
+      }
+    }
+  }
+
+  if (minServiceStartDate !== null && maxServiceStartDate !== null) {
+    const boundedPayableKeys = await params.db
+      .prepare(
+        `SELECT b.subject_id, b.occurrence_key
+         FROM bills b
+         INNER JOIN subscriptions s ON s.id = b.subject_id
+         WHERE b.direction = 'payable'
+           AND b.subject_type = 'subscription'
+           AND b.service_start_date >= ?
+           AND b.service_start_date <= ?
+           AND (s.default_account_id = ? OR s.default_account_id IS NULL)`,
+      )
+      .bind(minServiceStartDate, maxServiceStartDate, account.id)
+      .all<{ subject_id: string; occurrence_key: string }>();
+    for (const row of boundedPayableKeys.results) {
+      existingKeysBySub.add(`${row.subject_id}:${row.occurrence_key}`);
+    }
+  }
+
+  for (const { sub, periods } of plannedBySub) {
 
     for (const p of periods) {
       if (p.dueDate > horizonEnd) continue;

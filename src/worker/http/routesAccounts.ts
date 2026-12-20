@@ -17,6 +17,7 @@ import {
   updateAccount,
   updateChannel,
 } from "../db/accounts";
+import { readEffectiveCurrencyRates } from "../db/weightedRates";
 import { AppHttpError, successEnvelope } from "./errors";
 import {
   mapFailureCodeToStatus,
@@ -111,6 +112,14 @@ export function registerAccountAndQrRoutes(app: NexSubHonoApp): void {
     const { db } = await requireSchemaGate(c, { allowMaintenance: true });
     await requireAuthenticatedSession(c, db, { verifyCsrf: false });
     const items = await listAccounts(db);
+    if (c.req.query("costs") === "true") {
+      const effective = await readEffectiveCurrencyRates(db);
+      for (const item of items) {
+        const state = effective.accountStates.get(item.id);
+        item.remainingCnyCostMinor = item.currencyCode === "CNY" ? item.currentBalanceMinor : state?.costPoolBaseMinor ?? null;
+        item.weightedRateDecimal = item.currencyCode === "CNY" ? "1" : state?.rateDecimal ?? null;
+      }
+    }
     return c.json(successEnvelope(items, c.get("requestId")), 200);
   });
 
@@ -292,6 +301,7 @@ export function registerAccountAndQrRoutes(app: NexSubHonoApp): void {
       db,
       accountId: c.req.param("id"),
       targetBalanceMinor,
+      purchaseCostMinor: readOptionalNullableInt(body, "purchaseCostMinor"),
       note: readOptionalString(body, "note"),
       commandKey: readRequiredString(body, "commandKey", "commandKey"),
       requestId: c.get("requestId"),
@@ -387,6 +397,7 @@ export function registerAccountAndQrRoutes(app: NexSubHonoApp): void {
       label: readRequiredString(body, "label", "label"),
       contentType: readRequiredString(body, "contentType", "contentType"),
       imageBase64: readRequiredString(body, "imageBase64", "imageBase64"),
+      isGenerated: readOptionalBoolean(body, "isGenerated") ?? false,
       requestId: c.get("requestId"),
     });
     if (!result.ok) {

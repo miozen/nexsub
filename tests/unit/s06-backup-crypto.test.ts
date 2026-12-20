@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  BACKUP_BUSINESS_TABLES,
   BACKUP_FORMAT_ID,
   BACKUP_FORMAT_VERSION,
   decryptBackupArchive,
@@ -16,7 +17,13 @@ const SYNTHETIC_KEY = "SyntheticBackupKey-AtLeast16Chars!";
 describe("S06 Backup Container, WebCrypto Encryption & Manifest Validation (AC-H09)", () => {
   it("packs, encrypts, decrypts, and rejects 1-bit tampering, wrong key, or unknown format", async () => {
     const encoder = new TextEncoder();
-    const dataBytes = encoder.encode(JSON.stringify({ tables: { bills: [], cars: [] } }));
+    const tables: Record<string, unknown[]> = {};
+    const counts: Record<string, number> = { qr_assets: 0 };
+    for (const tbl of BACKUP_BUSINESS_TABLES) {
+      tables[tbl] = [];
+      counts[tbl] = 0;
+    }
+    const dataBytes = encoder.encode(JSON.stringify({ tables }));
     const qrBytes = encoder.encode(JSON.stringify([]));
     const manifest = {
       format: BACKUP_FORMAT_ID,
@@ -24,7 +31,7 @@ describe("S06 Backup Container, WebCrypto Encryption & Manifest Validation (AC-H
       schemaVersion: 9,
       runtimeEpoch: 1,
       snapshotAt: "2026-12-15T00:00:00Z",
-      counts: { bills: 0, cars: 0, qr_assets: 0 },
+      counts,
       fileChecksums: {
         "data.json": await sha256BytesHex(dataBytes),
         "qr_assets.json": await sha256BytesHex(qrBytes),

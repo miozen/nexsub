@@ -433,6 +433,7 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       carId: c.req.param("id"),
       targetId: readOptionalNullableString(body, "targetId") ?? null,
       qrAssetIds: rawQrIds,
+      combinedQrAssetId: readOptionalNullableString(body, "combinedQrAssetId"),
       themeOverride: parseThemeOrNull(readOptionalNullableString(body, "themeOverride")),
       pinBillOverride:
         body.pinBillOverride === null
@@ -701,15 +702,19 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       forceTemplateRefresh,
     });
     if (res.status !== "sent" && res.status !== "skipped") {
-      await prepareOutboxStatement(db, {
-        eventKey: `manual_sync:${batchId}:${Date.now()}`,
+      const eventKey = `manual_sync:${batchId}:${Date.now()}`;
+      const event = prepareOutboxStatement(db, {
+        eventKey,
         eventType: "bill_batch.manual_sync",
         targetType: "bill_batch",
         targetId: batchId,
         payload: { batchId, forceTemplateRefresh },
         nowIso: new Date().toISOString(),
-      }).run();
-      throw new AppHttpError(502, "TELEGRAM_API_ERROR", `已转入 Outbox 重试：${res.detail}`);
+      });
+      const status = res.status === "unknown" ? "unknown" : res.status === "permanent" ? "dead" : "retry";
+      await db.batch([event, db.prepare("UPDATE outbox_events SET status = ?, last_error = ? WHERE event_key = ?")
+        .bind(status, res.detail.slice(0, 250), eventKey)]);
+      throw new AppHttpError(502, "TELEGRAM_API_ERROR", `发送未完成，请检查发送队列：${res.detail}`);
     }
     return c.json(successEnvelope(res, c.get("requestId")), 200);
   });

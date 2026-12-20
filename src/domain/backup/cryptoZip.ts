@@ -32,6 +32,45 @@ export function detectBackupContainerFormat(bytes: Uint8Array): BackupContainerF
   return "unknown";
 }
 
+export const BACKUP_BUSINESS_TABLES = [
+  "preferences",
+  "reference_categories",
+  "reference_platforms",
+  "reference_currencies",
+  "reference_regions",
+  "exchange_rates",
+  "payment_channels",
+  "payment_accounts",
+  "members",
+  "tg_identities",
+  "subscriptions",
+  "cars",
+  "memberships",
+  "cycle_schedules",
+  "cycle_revisions",
+  "bill_batches",
+  "bills",
+  "bill_adjustments",
+  "settlements",
+  "cash_allocations",
+  "payment_claims",
+  "account_ledger",
+  "account_transfers",
+  "command_receipts",
+  "telegram_config",
+  "telegram_targets",
+  "telegram_member_discoveries",
+  "car_notification_configs",
+  "notification_rules",
+  "message_templates",
+  "telegram_message_bindings",
+  "reminder_dispatches",
+  "import_batches",
+  "audit_events",
+] as const;
+
+export const ALLOWED_BACKUP_TABLES = new Set<string>(BACKUP_BUSINESS_TABLES);
+
 export const FORBIDDEN_BACKUP_TABLES = new Set([
   "owner_auth",
   "sessions",
@@ -71,6 +110,7 @@ export interface BackupQrEntry {
   sha256_hex: string;
   image_base64: string;
   is_active: number;
+  is_generated?: number;
   sort_order: number;
   created_at: string;
   updated_at: string;
@@ -389,7 +429,7 @@ export async function validateUnpackedBackup(params: {
     throw new Error("备份文件 SHA-256 摘要校验失败。");
   }
 
-  if (!data.tables || typeof data.tables !== "object") {
+  if (!data.tables || typeof data.tables !== "object" || Array.isArray(data.tables)) {
     throw new Error("备份数据缺少 tables 结构。");
   }
 
@@ -397,13 +437,23 @@ export async function validateUnpackedBackup(params: {
     if (FORBIDDEN_BACKUP_TABLES.has(tableName)) {
       throw new Error(`备份包包含禁止包含的安全/临时表：${tableName}`);
     }
+    if (!ALLOWED_BACKUP_TABLES.has(tableName)) {
+      throw new Error(`备份包包含未知业务表：${tableName}`);
+    }
+  }
+
+  for (const requiredTable of BACKUP_BUSINESS_TABLES) {
+    if (!Object.prototype.hasOwnProperty.call(data.tables, requiredTable)) {
+      throw new Error(`备份包缺少必需业务表：${requiredTable}`);
+    }
   }
 
   if (!Array.isArray(qrAssets)) {
     throw new Error("qr_assets.json 格式无效。");
   }
 
-  // Verify row counts against manifest
+  // Verify row counts and row/column structures against manifest
+  const validColumnPattern = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
   for (const [tableName, rows] of Object.entries(data.tables)) {
     if (!Array.isArray(rows)) {
       throw new Error(`表 ${tableName} 行数据格式无效。`);
@@ -411,6 +461,61 @@ export async function validateUnpackedBackup(params: {
     const expectedCount = manifest.counts[tableName];
     if (expectedCount !== undefined && expectedCount !== rows.length) {
       throw new Error(`表 ${tableName} 记录数与清单不一致（期望 ${expectedCount}，实际 ${rows.length}）。`);
+    }
+    for (let idx = 0; idx < rows.length; idx += 1) {
+      const row = rows[idx];
+      if (row === null || typeof row !== "object" || Array.isArray(row)) {
+        throw new Error(`表 ${tableName} 第 ${idx + 1} 行结构无效。`);
+      }
+      const cols = Object.keys(row);
+      if (cols.length === 0) {
+        throw new Error(`表 ${tableName} 存在空列记录。`);
+      }
+      for (const col of cols) {
+        if (!validColumnPattern.test(col)) {
+          throw new Error(`表 ${tableName} 存在非法列名：${col}`);
+        }
+      }
+    }
+  }
+
+  for (let idx = 0; idx < qrAssets.length; idx += 1) {
+    const qr = qrAssets[idx] as unknown;
+    if (qr === null || typeof qr !== "object" || Array.isArray(qr)) {
+      throw new Error(`qr_assets 第 ${idx + 1} 条记录结构无效。`);
+    }
+    const rec = qr as Record<string, unknown>;
+    for (const reqField of [
+      "id",
+      "label",
+      "content_type",
+      "sha256_hex",
+      "image_base64",
+      "created_at",
+      "updated_at",
+    ]) {
+      if (typeof rec[reqField] !== "string" || rec[reqField].length === 0) {
+        throw new Error(`qr_assets 第 ${idx + 1} 条记录缺少有效字段 ${reqField}。`);
+      }
+    }
+    if (!Number.isSafeInteger(rec.byte_size) || (rec.byte_size as number) < 0) {
+      throw new Error(`qr_assets 第 ${idx + 1} 条记录 byte_size 无效。`);
+    }
+  }
+
+  if (Array.isArray(data.tables.settlements)) {
+    const totals = new Map<string, bigint>();
+    for (const settlement of data.tables.settlements) {
+      const amount = Number(settlement.signed_bill_minor);
+      if (!Number.isSafeInteger(amount)) throw new Error("结算金额不合法。");
+      const id = String(settlement.bill_id);
+      totals.set(id, (totals.get(id) ?? 0n) + BigInt(amount));
+    }
+    for (const bill of data.tables.bills ?? []) {
+      const net = Number(bill.net_settled_minor);
+      if (!Number.isSafeInteger(net) || BigInt(net) !== (totals.get(String(bill.id)) ?? 0n)) {
+        throw new Error(`账单 ${String(bill.id)} 与结算记录合计不一致，请先核查备份数据。`);
+      }
     }
   }
 

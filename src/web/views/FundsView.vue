@@ -73,6 +73,7 @@ const rechargeForm = reactive({
 const calibrateModalAccount = ref<PaymentAccountItem | null>(null);
 const calibrateForm = reactive({
   targetInput: "",
+  costInput: "",
   note: "人工核对校准",
 });
 
@@ -328,7 +329,7 @@ async function loadAll(): Promise<void> {
   try {
     const [refBundle, accountRows, qrRows, ledgerRows, prefs] = await Promise.all([
       getReferenceData(),
-      listAccountsApi(),
+      listAccountsApi(true),
       listQrAssetsApi(),
       listLedgerApi(ledgerFilterAccountId.value || undefined),
       getSettings(),
@@ -336,7 +337,7 @@ async function loadAll(): Promise<void> {
     currencies.value = refBundle.currencies;
     baseCurrency.value = prefs.baseCurrency || "CNY";
     accounts.value = accountRows;
-    qrAssets.value = qrRows;
+    qrAssets.value = qrRows.filter((q) => !q.isGenerated);
     globalLedger.value = ledgerRows;
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "加载资金数据失败。";
@@ -635,6 +636,7 @@ function openCalibrateModal(acct: PaymentAccountItem): void {
     getMinorUnits(acct.currencyCode),
   );
   calibrateForm.note = "人工核对校准";
+  calibrateForm.costInput = "";
 }
 
 async function handleCalibrateSubmit(): Promise<void> {
@@ -652,10 +654,20 @@ async function handleCalibrateSubmit(): Promise<void> {
     return;
   }
 
+  let purchaseCostMinor: number | null = null;
+  if (acct.currencyCode !== "CNY" && parsed.minor > (acct.currentBalanceMinor ?? 0) && calibrateForm.costInput.trim()) {
+    const cost = parseDisplayAmountToMinor(calibrateForm.costInput, getMinorUnits("CNY"));
+    if (!cost.ok || cost.minor < 0) {
+      errorMessage.value = "人民币成本必须为非负金额。";
+      return;
+    }
+    purchaseCostMinor = cost.minor;
+  }
   saving.value = true;
   try {
     const res = await calibrateAccountApi(acct.id, {
       targetBalanceMinor: parsed.minor,
+      purchaseCostMinor,
       note: calibrateForm.note.trim() || undefined,
       commandKey: `cal-${crypto.randomUUID()}`,
     });
@@ -977,6 +989,10 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
             <div class="small muted">
               <template v-if="acct.balanceEnabled">
                 当前余额：<strong>{{ formatMoney(acct.currentBalanceMinor ?? 0, acct.currencyCode) }}</strong>
+                <template v-if="acct.currencyCode !== 'CNY'">
+                  · 人民币剩余成本：{{ acct.remainingCnyCostMinor == null ? "未知" : formatMoney(acct.remainingCnyCostMinor, "CNY") }}
+                  · 加权汇率：{{ acct.weightedRateDecimal ?? "暂无准确成本" }}
+                </template>
                 <template v-if="acct.safetyMarginMinor > 0">
                   · 安全线：{{ formatMoney(acct.safetyMarginMinor, acct.currencyCode) }}
                 </template>
@@ -1408,6 +1424,10 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
               required
               :disabled="props.maintenanceMode"
             />
+          </label>
+          <label v-if="calibrateModalAccount.currencyCode !== 'CNY'" class="field">
+            <span>调增余额的人民币成本（0 为无成本赠送，留空为未知）</span>
+            <input v-model="calibrateForm.costInput" :disabled="props.maintenanceMode" />
           </label>
           <label class="field">
             <span>校准说明</span>

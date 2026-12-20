@@ -76,6 +76,7 @@ export function registerBackupAndRestoreRoutes(app: NexSubHonoApp): void {
         "Content-Disposition": `attachment; filename="${res.filename}"`,
         "X-Backup-Id": res.backupId,
         "X-Backup-Encrypted": res.encrypted ? "1" : "0",
+        "X-Backup-Restore-Validated": res.restoreValidated ? "1" : "0",
         "X-Backup-Manifest-Sha256": res.manifestSha256,
         "Cache-Control": "no-store",
       },
@@ -188,6 +189,7 @@ export function registerBackupAndRestoreRoutes(app: NexSubHonoApp): void {
       keyPassphrase,
       currentPassword,
       confirmed,
+      checkpointBackupId: readOptionalString(body, "checkpointBackupId"),
       requestId: c.get("requestId"),
     });
     if (!res.ok) {

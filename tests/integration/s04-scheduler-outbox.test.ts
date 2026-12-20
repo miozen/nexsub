@@ -1,11 +1,20 @@
 import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ApiSuccess, SessionStatusData } from "../../src/shared/api";
-import { createAccount } from "../../src/worker/db/accounts";
+import {
+  createAccount,
+  createQrAsset,
+  deleteQrAsset,
+  listQrAssets,
+} from "../../src/worker/db/accounts";
+import { issueDueBills } from "../../src/worker/db/bills";
 import { createCar, joinCarMember } from "../../src/worker/db/cars";
 import { setAutomationPaused, setMaintenanceMode } from "../../src/worker/db/installation";
 import { createMember } from "../../src/worker/db/members";
-import { prepareOutboxStatement } from "../../src/worker/db/settlements";
+import {
+  prepareOutboxStatement,
+  recordBillPayment,
+} from "../../src/worker/db/settlements";
 import { createSubscription } from "../../src/worker/db/subscriptions";
 import {
   acquireJobLease,
@@ -21,7 +30,8 @@ import type { WorkerBindings } from "../../src/worker/env";
 import { createApp } from "../../src/worker/http/app";
 import { processOutboxQueue } from "../../src/worker/scheduler/outbox";
 import { runScheduledCycle } from "../../src/worker/scheduler/runner";
-import type { TelegramTransport } from "../../src/worker/telegram/client";
+import { syncBillBatchToTelegram } from "../../src/worker/telegram/batchSync";
+import { TelegramApiClient, type TelegramTransport } from "../../src/worker/telegram/client";
 import { handleTelegramWebhookRequest } from "../../src/worker/telegram/webhook";
 
 type D1Migration = Parameters<typeof applyD1Migrations>[1][number];
@@ -67,6 +77,24 @@ async function setupInitializedEnv() {
 }
 
 describe("S04 Scheduler, Lease Guards, Outbox Retries/Unknown, Overdue Limits & 30d Retention", () => {
+  it("D-A: defaults to manual and excludes gift cards from inferred payments", async () => {
+    const { env: cfgEnv } = await setupInitializedEnv();
+    const bank = await createAccount({ db: cfgEnv.DB, name: "Bank", accountKind: "wallet", currencyCode: "CNY", balanceEnabled: true, initialBalanceMinor: 10000, requestId: "bank" });
+    const gift = await createAccount({ db: cfgEnv.DB, name: "Gift", accountKind: "gift_card", currencyCode: "CNY", balanceEnabled: true, initialBalanceMinor: 10000, requestId: "gift" });
+    if (!bank.ok || !gift.ok) throw new Error("account setup");
+    for (const [name, id, autoRenew] of [["manual", bank.accountId, undefined], ["gift", gift.accountId, true], ["auto", bank.accountId, true]] as const) {
+      const result = await createSubscription({ db: cfgEnv.DB, name, businessType: "personal", billingMode: "recurring", amountMinor: 1000,
+        currencyCode: "CNY", cycleUnit: "month", cycleInterval: 1, anchorDate: "2026-12-15", autoRenew,
+        defaultAccountId: id, requestId: name });
+      expect(result.ok).toBe(true);
+    }
+    await updateNotificationRules({ db: cfgEnv.DB, patch: { globalEnabled: false }, requestId: "mute" });
+    const result = await runScheduledCycle({ db: cfgEnv.DB, env: cfgEnv, runKind: "cron", asOfDate: "2026-12-15" });
+    expect(result.inferredPayments).toBe(1);
+    const states = await cfgEnv.DB.prepare("SELECT s.name, s.auto_renew, b.status FROM subscriptions s JOIN bills b ON b.subject_id = s.id ORDER BY s.name").all<{name: string; auto_renew: number; status: string}>();
+    expect(states.results).toEqual([{name: "auto", auto_renew: 1, status: "settled"}, {name: "gift", auto_renew: 1, status: "pending"}, {name: "manual", auto_renew: 0, status: "pending"}]);
+  });
+
   it("AC-H08 / D231 / AC-10: skips writes on maintenance or automationPaused, enforces Cron lease lock, and still generates bills when notifications are disabled", async () => {
     const { env: cfgEnv } = await setupInitializedEnv();
 
@@ -407,5 +435,324 @@ describe("S04 Scheduler, Lease Guards, Outbox Retries/Unknown, Overdue Limits & 
     expect(oldRun).toBeNull();
     expect(keptReceipt).not.toBeNull();
     expect(od8Events?.cnt).toBe(0);
+  });
+
+  it("REV-006: excludes generated composite QR from source selection, cleans up unreferenced composites, and splits/updates long Telegram member lists without truncation", async () => {
+    const { env: cfgEnv } = await setupInitializedEnv();
+    const pngB64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    // 1) QR generated asset management
+    const src1 = await createQrAsset({
+      db: cfgEnv.DB,
+      label: "Source Alipay",
+      contentType: "image/png",
+      imageBase64: pngB64,
+      requestId: "req_rev006_q1",
+    });
+    const src2 = await createQrAsset({
+      db: cfgEnv.DB,
+      label: "Source WeChat",
+      contentType: "image/png",
+      imageBase64: pngB64,
+      requestId: "req_rev006_q2",
+    });
+    const gen = await createQrAsset({
+      db: cfgEnv.DB,
+      label: "Composite Car QR",
+      contentType: "image/png",
+      imageBase64: pngB64,
+      isGenerated: true,
+      requestId: "req_rev006_gen",
+    });
+    if (!src1.ok || !src2.ok || !gen.ok) throw new Error("QR creation failed");
+
+    const allQrs = await listQrAssets(cfgEnv.DB);
+    expect(allQrs.find((q) => q.id === src1.qrId)?.isGenerated).toBe(false);
+    expect(allQrs.find((q) => q.id === gen.qrId)?.isGenerated).toBe(true);
+
+    const sub = await createSubscription({
+      db: cfgEnv.DB,
+      name: "REV-006 Long Car Sub",
+      businessType: "shared_host",
+      billingMode: "recurring",
+      amountMinor: 10000,
+      currencyCode: "CNY",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      anchorDate: "2026-12-01",
+      requestId: "req_rev006_sub",
+    });
+    if (!sub.ok) throw new Error(sub.message);
+    const car = await createCar({
+      db: cfgEnv.DB,
+      subscriptionId: sub.subscriptionId,
+      title: "REV-006 Mega Car",
+      totalCapacity: 60,
+      reservedOwnerSeats: 1,
+      reservedPendingSeats: 0,
+      disabledSeats: 0,
+      defaultAmountMinor: 1000,
+      currencyCode: "CNY",
+      requestId: "req_rev006_car",
+    });
+    if (!car.ok) throw new Error(car.message);
+
+    const targetId = await upsertTelegramTarget({
+      db: cfgEnv.DB,
+      chatId: "-1009990001",
+      chatType: "supergroup",
+      topicId: null,
+      title: "REV-006 Group",
+      botCanSend: true,
+      botCanPin: true,
+    });
+    await cfgEnv.DB.prepare(
+      `UPDATE telegram_targets SET member_visibility_confirmed = 1 WHERE id = ?`,
+    )
+      .bind(targetId)
+      .run();
+
+    // Reject selecting generated composite QR as a normal source QR
+    const badCfg = await upsertCarNotificationConfig({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      targetId,
+      qrAssetIds: [src1.qrId, gen.qrId],
+      combinedQrAssetId: null,
+      themeOverride: null,
+      pinBillOverride: false,
+      customTitle: "",
+      customOpening: "",
+      customClosing: "",
+      customSalutation: "",
+      hideOptionalSummary: false,
+      notifyEnabled: true,
+      requestId: "req_rev006_bad_cfg",
+    });
+    expect(badCfg.ok).toBe(false);
+
+    // Saving valid sources + composite succeeds, and in-use composite cannot be deleted
+    const goodCfg = await upsertCarNotificationConfig({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      targetId,
+      qrAssetIds: [src1.qrId, src2.qrId],
+      combinedQrAssetId: gen.qrId,
+      themeOverride: null,
+      pinBillOverride: false,
+      customTitle: "",
+      customOpening: "",
+      customClosing: "",
+      customSalutation: "",
+      hideOptionalSummary: false,
+      notifyEnabled: true,
+      requestId: "req_rev006_good_cfg",
+    });
+    expect(goodCfg.ok).toBe(true);
+    const blockedDel = await deleteQrAsset({
+      db: cfgEnv.DB,
+      id: gen.qrId,
+      requestId: "req_rev006_del_inuse",
+    });
+    expect(blockedDel.ok).toBe(false);
+
+    // Unreferenced generated composite (e.g. after save failure) can be safely cleaned up
+    const orphanGen = await createQrAsset({
+      db: cfgEnv.DB,
+      label: "Orphan Composite",
+      contentType: "image/png",
+      imageBase64: pngB64,
+      isGenerated: true,
+      requestId: "req_rev006_orphan",
+    });
+    if (!orphanGen.ok) throw new Error(orphanGen.message);
+    const cleanedDel = await deleteQrAsset({
+      db: cfgEnv.DB,
+      id: orphanGen.qrId,
+      requestId: "req_rev006_del_orphan",
+    });
+    expect(cleanedDel.ok).toBe(true);
+
+    // 2) Long member list (> 4000 chars -> multi-chunk split + full update without truncation)
+    const memberNames: string[] = [];
+    for (let i = 1; i <= 45; i += 1) {
+      const name = `Member_${String(i).padStart(2, "0")}_LongDisplayNameForSplitBoundaryTest`;
+      memberNames.push(name);
+      const m = await createMember({
+        db: cfgEnv.DB,
+        displayName: name,
+        requestId: `req_rev006_m_${i}`,
+      });
+      if (!m.ok) throw new Error(m.message);
+      await joinCarMember({
+        db: cfgEnv.DB,
+        carId: car.carId,
+        memberId: m.member.id,
+        startDate: "2026-12-01",
+        anchorDate: "2026-12-01",
+        joinChargeMode: "full_current",
+        requestId: `req_rev006_j_${i}`,
+      });
+    }
+    await issueDueBills({ db: cfgEnv.DB, asOfDate: "2026-12-01", requestId: "req_rev006_issue" });
+    const batchRow = await cfgEnv.DB.prepare(
+      `SELECT id FROM bill_batches WHERE car_id = ? LIMIT 1`,
+    )
+      .bind(car.carId)
+      .first<{ id: string }>();
+    if (!batchRow) throw new Error("Missing batch");
+
+    let nextMsgId = 1000;
+    const sentMessages = new Map<string, { method: string; text: string; hasButtons: boolean }>();
+    const calls: Array<{ method: string; messageId?: string; text?: string }> = [];
+    const mockTransport: TelegramTransport = {
+      async callMethod(_tok, method, body) {
+        const b = body as Record<string, unknown>;
+        if (method === "sendMessage") {
+          nextMsgId += 1;
+          const id = String(nextMsgId);
+          const text = String(b.text ?? "");
+          const markup = b.reply_markup as { inline_keyboard?: unknown[] } | undefined;
+          sentMessages.set(id, {
+            method,
+            text,
+            hasButtons: Boolean(markup?.inline_keyboard && markup.inline_keyboard.length > 0),
+          });
+          calls.push({ method, messageId: id, text });
+          return { httpStatus: 200, json: { ok: true, result: { message_id: nextMsgId } } };
+        }
+        if (method === "sendPhoto") {
+          nextMsgId += 1;
+          const id = String(nextMsgId);
+          const text = String(b.caption ?? "");
+          sentMessages.set(id, { method, text, hasButtons: false });
+          calls.push({ method, messageId: id, text });
+          return {
+            httpStatus: 200,
+            json: { ok: true, result: { message_id: nextMsgId, photo: [{ file_id: "fid_rev006" }] } },
+          };
+        }
+        if (method === "editMessageText" || method === "editMessageCaption") {
+          const id = String(b.message_id ?? "");
+          const text = String(method === "editMessageText" ? b.text ?? "" : b.caption ?? "");
+          const markup = b.reply_markup as { inline_keyboard?: unknown[] } | undefined;
+          sentMessages.set(id, {
+            method,
+            text,
+            hasButtons: Boolean(markup?.inline_keyboard && markup.inline_keyboard.length > 0),
+          });
+          calls.push({ method, messageId: id, text });
+          return { httpStatus: 200, json: { ok: true, result: true } };
+        }
+        return { httpStatus: 200, json: { ok: true, result: true } };
+      },
+    };
+    const client = new TelegramApiClient({ botToken: BOT_TOKEN, transport: mockTransport });
+
+    // Initial send: must split into >= 2 text chunks + 1 QR reply, with ZERO members truncated
+    const initSync = await syncBillBatchToTelegram({
+      db: cfgEnv.DB,
+      client,
+      batchId: batchRow.id,
+      runtimeEpoch: 1,
+    });
+    expect(initSync.status).toBe("sent");
+
+    const binding1 = await cfgEnv.DB.prepare(
+      `SELECT message_id, qr_mode, template_snapshot_json FROM telegram_message_bindings WHERE bill_batch_id = ?`,
+    )
+      .bind(batchRow.id)
+      .first<{ message_id: string; qr_mode: string; template_snapshot_json: string }>();
+    expect(binding1?.qr_mode).toBe("text_split");
+    const snap1 = JSON.parse(binding1?.template_snapshot_json ?? "{}") as {
+      _chunkMessageIds?: string[];
+    };
+    expect((snap1._chunkMessageIds ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(binding1?.message_id).toBe(
+      snap1._chunkMessageIds?.[snap1._chunkMessageIds.length - 1],
+    );
+
+    const combinedInitialText = (snap1._chunkMessageIds ?? [])
+      .map((id) => sentMessages.get(id)?.text ?? "")
+      .join("\n");
+    for (const name of memberNames) {
+      expect(combinedInitialText).toContain(name);
+    }
+
+    // Settle the first member and re-sync -> BOTH chunks are edited in place with updated status
+    const firstBill = await cfgEnv.DB.prepare(
+      `SELECT id FROM bills WHERE batch_id = ? ORDER BY created_at ASC LIMIT 1`,
+    )
+      .bind(batchRow.id)
+      .first<{ id: string }>();
+    if (!firstBill) throw new Error("Missing first bill");
+    await recordBillPayment({
+      db: cfgEnv.DB,
+      billId: firstBill.id,
+      billMinor: 1000,
+      source: "manual_verified",
+      commandKey: "cmd_rev006_pay_m1",
+      requestId: "req_rev006_pay_m1",
+    });
+
+    calls.length = 0;
+    const updateSync = await syncBillBatchToTelegram({
+      db: cfgEnv.DB,
+      client,
+      batchId: batchRow.id,
+      runtimeEpoch: 1,
+    });
+    expect(updateSync.status).toBe("sent");
+    const editedIds = calls
+      .filter((c) => c.method === "editMessageText")
+      .map((c) => c.messageId);
+    expect(editedIds).toEqual(snap1._chunkMessageIds);
+    // Only the last chunk keeps inline buttons
+    for (let idx = 0; idx < (snap1._chunkMessageIds ?? []).length; idx += 1) {
+      const id = snap1._chunkMessageIds![idx]!;
+      const isLast = idx === snap1._chunkMessageIds!.length - 1;
+      expect(sentMessages.get(id)?.hasButtons).toBe(isLast);
+    }
+
+    // 3) Photo-mode binding whose text later exceeds 1024 chars transitions cleanly to text_split without truncating!
+    await cfgEnv.DB.prepare(
+      `UPDATE telegram_message_bindings SET qr_mode = 'photo', message_id = '9001', qr_message_id = '9001', template_snapshot_json = '{}' WHERE bill_batch_id = ?`,
+    )
+      .bind(batchRow.id)
+      .run();
+    calls.length = 0;
+    const upgradeSync = await syncBillBatchToTelegram({
+      db: cfgEnv.DB,
+      client,
+      batchId: batchRow.id,
+      runtimeEpoch: 1,
+    });
+    expect(upgradeSync.status).toBe("sent");
+    expect(calls.some((c) => c.method === "editMessageCaption" && c.messageId === "9001")).toBe(
+      true,
+    );
+    const binding2 = await cfgEnv.DB.prepare(
+      `SELECT message_id, qr_message_id, qr_mode, template_snapshot_json FROM telegram_message_bindings WHERE bill_batch_id = ?`,
+    )
+      .bind(batchRow.id)
+      .first<{
+        message_id: string;
+        qr_message_id: string | null;
+        qr_mode: string;
+        template_snapshot_json: string;
+      }>();
+    expect(binding2?.qr_mode).toBe("text_split");
+    expect(binding2?.qr_message_id).toBe("9001");
+    expect(sentMessages.get("9001")?.hasButtons).toBe(false);
+    const snap2 = JSON.parse(binding2?.template_snapshot_json ?? "{}") as {
+      _chunkMessageIds?: string[];
+    };
+    const upgradedText = (snap2._chunkMessageIds ?? [])
+      .map((id) => sentMessages.get(id)?.text ?? "")
+      .join("\n");
+    for (const name of memberNames) {
+      expect(upgradedText).toContain(name);
+    }
   });
 });

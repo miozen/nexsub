@@ -67,6 +67,10 @@ export function registerCarsAndMembersRoutes(app: NexSubHonoApp): void {
       db,
       displayName: readRequiredString(body, "displayName", "displayName"),
       note: readOptionalString(body, "note"),
+      tgUserId: readOptionalString(body, "tgUserId"),
+      tgDisplayName: readOptionalString(body, "tgDisplayName"),
+      tgUsername: readOptionalString(body, "tgUsername"),
+      commandKey: readOptionalString(body, "commandKey"),
       requestId: c.get("requestId"),
     });
     if (!result.ok) {

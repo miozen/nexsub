@@ -1,3 +1,4 @@
+import { sha256Hex } from "../../domain/auth/password";
 import { isValidLosslessTgId } from "../../domain/subscriptions/rules";
 import type { MemberItem, TgIdentityItem } from "../../shared/api";
 import { prepareAuditStatement } from "./audit";
@@ -96,19 +97,37 @@ export async function createMember(params: {
   db: D1Database;
   displayName: string;
   note?: string;
+  tgUserId?: string;
+  tgDisplayName?: string;
+  tgUsername?: string;
+  commandKey?: string;
   requestId: string;
 }): Promise<
   | { ok: true; member: MemberItem }
-  | { ok: false; code: "BAD_INPUT"; message: string }
+  | { ok: false; code: "BAD_INPUT" | "CONFLICT"; message: string }
 > {
   const displayName = params.displayName.trim();
   if (displayName.length < 1 || displayName.length > 60) {
     return { ok: false, code: "BAD_INPUT", message: "成员名称长度须为 1–60 个字符。" };
   }
   const note = (params.note ?? "").trim().slice(0, 300);
+  const tgUserId = params.tgUserId?.trim() || null;
+  if (tgUserId && !isValidLosslessTgId(tgUserId)) return { ok: false, code: "BAD_INPUT", message: "Telegram ID 格式无效。" };
+  const hash = await sha256Hex(JSON.stringify({ displayName, note, tgUserId }));
+  const readReplay = async (): Promise<MemberItem | null> => {
+    if (!params.commandKey) return null;
+    const receipt = await params.db.prepare("SELECT result_json, request_hash FROM command_receipts WHERE command_key = ? AND scope = 'member.create'")
+      .bind(params.commandKey).first<{result_json: string; request_hash: string}>();
+    if (receipt?.request_hash !== hash) return null;
+    const id = (JSON.parse(receipt.result_json) as { id: string }).id;
+    return (await listMembers(params.db)).find(m => m.id === id) ?? null;
+  };
+  const replay = await readReplay();
+  if (replay) return { ok: true, member: replay };
   const id = `mem_${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
 
+  try {
   await params.db.batch([
     params.db
       .prepare(
@@ -116,6 +135,17 @@ export async function createMember(params: {
          VALUES (?, ?, ?, 0, 1, ?, ?)`,
       )
       .bind(id, displayName, note, nowIso, nowIso),
+    ...(tgUserId ? [
+      params.db.prepare(`INSERT INTO _d1_guards (id,must_be_one) SELECT ?, CASE WHEN NOT EXISTS
+        (SELECT 1 FROM tg_identities WHERE tg_user_id = ? AND member_id IS NOT NULL) THEN 1 ELSE 0 END`)
+        .bind(id + ":tg", tgUserId),
+      params.db.prepare(`INSERT INTO tg_identities (id,member_id,tg_user_id,tg_username,tg_display_name,source,created_at,updated_at)
+        VALUES (?, ?, ?, ?, ?, 'manual', ?, ?) ON CONFLICT(tg_user_id) DO UPDATE SET member_id = excluded.member_id, updated_at = excluded.updated_at`)
+        .bind(`tgid_${crypto.randomUUID().slice(0, 8)}`, id, tgUserId, params.tgUsername ?? null, params.tgDisplayName ?? displayName, nowIso, nowIso),
+      params.db.prepare("DELETE FROM _d1_guards WHERE id = ?").bind(id + ":tg"),
+    ] : []),
+    ...(params.commandKey ? [params.db.prepare("INSERT INTO command_receipts (command_key,scope,request_hash,result_json,created_at) VALUES (?, 'member.create', ?, ?, ?)")
+      .bind(params.commandKey, hash, JSON.stringify({ id }), nowIso)] : []),
     prepareAuditStatement(params.db, {
       actor: "owner",
       action: "member.create",
@@ -126,6 +156,16 @@ export async function createMember(params: {
       createdAt: nowIso,
     }),
   ]);
+  } catch (err) {
+    const retry = await readReplay();
+    if (retry) return { ok: true, member: retry };
+    if (err instanceof Error && /constraint|unique|check/i.test(err.message)) return { ok: false, code: "CONFLICT", message: "成员已创建或 Telegram ID 已绑定，请刷新后选择已有成员。" };
+    throw err;
+  }
+  if (tgUserId) {
+    const member = (await listMembers(params.db)).find(m => m.id === id);
+    if (member) return { ok: true, member };
+  }
 
   return {
     ok: true,

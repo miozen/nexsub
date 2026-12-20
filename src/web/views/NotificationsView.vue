@@ -18,7 +18,7 @@ import type {
 } from "../../shared/api";
 import { ApiClientError } from "../api/client";
 import { listCarsApi } from "../api/s02";
-import { listQrAssetsApi } from "../api/s03";
+import { listQrAssetsApi, uploadQrAssetApi, deleteQrAssetApi } from "../api/s03";
 import {
   createTelegramTargetApi,
   deleteTelegramDiscoveryApi,
@@ -608,10 +608,51 @@ async function handleSaveCarConfig(): Promise<void> {
   if (!car) return;
   saving.value = true;
   errorMessage.value = null;
+  let newlyCreatedCombinedQrId: string | null = null;
   try {
+    const oldConfig = carConfigs.value[car.id];
+    const selected = carConfigForm.qrAssetIds.filter((id) => {
+      const found = qrAssets.value.find((q) => q.id === id);
+      return !found || !found.isGenerated;
+    });
+    if (selected.length > 6) throw new Error("每辆车最多选择 6 张收款二维码。");
+    const unchanged = oldConfig && JSON.stringify(oldConfig.qrAssetIds) === JSON.stringify(selected);
+    let combinedQrAssetId = unchanged ? oldConfig.combinedQrAssetId ?? null : null;
+    if (selected.length > 1 && !combinedQrAssetId) {
+      const images = await Promise.all(selected.map(async id => {
+        const response = await fetch(`/api/v1/qr-assets/${encodeURIComponent(id)}/image`);
+        if (!response.ok) throw new Error("收款二维码加载失败。");
+        return createImageBitmap(await response.blob());
+      }));
+      try {
+        const columns = Math.min(2, images.length);
+        const cell = 640;
+        const canvas = document.createElement("canvas");
+        canvas.width = columns * cell;
+        canvas.height = Math.ceil(images.length / columns) * cell;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("当前浏览器无法合并二维码。");
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.imageSmoothingEnabled = false;
+        images.forEach((image, index) => {
+          const scale = Math.min((cell - 48) / image.width, (cell - 48) / image.height);
+          const w = Math.round(image.width * scale), h = Math.round(image.height * scale);
+          ctx.drawImage(image, index % columns * cell + (cell - w) / 2, Math.floor(index / columns) * cell + (cell - h) / 2, w, h);
+        });
+        const result = await uploadQrAssetApi({
+          label: `合租收款码 · ${car.title}`.slice(0, 60), contentType: "image/png",
+          imageBase64: canvas.toDataURL("image/png").split(",")[1]!,
+          isGenerated: true,
+        });
+        combinedQrAssetId = result.qrId;
+        newlyCreatedCombinedQrId = result.qrId;
+      } finally { images.forEach(image => image.close()); }
+    }
     await saveCarNotificationConfigApi(car.id, {
       targetId: carConfigForm.targetId || null,
-      qrAssetIds: carConfigForm.qrAssetIds,
+      qrAssetIds: selected,
+      combinedQrAssetId,
       themeOverride: carConfigForm.themeOverride || null,
       pinBillOverride:
         carConfigForm.pinBillOverride === ""
@@ -624,10 +665,17 @@ async function handleSaveCarConfig(): Promise<void> {
       hideOptionalSummary: carConfigForm.hideOptionalSummary,
       notifyEnabled: carConfigForm.notifyEnabled,
     });
+    newlyCreatedCombinedQrId = null;
+    if (oldConfig?.combinedQrAssetId && oldConfig.combinedQrAssetId !== combinedQrAssetId) {
+      await deleteQrAssetApi(oldConfig.combinedQrAssetId).catch(() => undefined);
+    }
     editingCar.value = null;
     notice.value = `「${car.title}」的通知配置已保存。`;
     await loadAll();
   } catch (err) {
+    if (newlyCreatedCombinedQrId) {
+      await deleteQrAssetApi(newlyCreatedCombinedQrId).catch(() => undefined);
+    }
     showError(err);
   } finally {
     saving.value = false;
@@ -873,6 +921,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <p v-if="statusData?.config.credentialWarning" class="warn-box">{{ statusData.config.credentialWarning }}</p>
   <div class="stack">
     <FloatingNotice
       :error="errorMessage"
@@ -1582,7 +1631,7 @@ onBeforeUnmount(() => {
           </label>
           <div class="row-between">
             <button
-              v-if="statusData?.config.credentialsSource === 'db'"
+              v-if="statusData?.config.credentialsSource === 'db' || statusData?.config.credentialWarning"
               class="button button-small button-danger"
               type="button"
               :disabled="saving || props.maintenanceMode"
@@ -1851,8 +1900,8 @@ onBeforeUnmount(() => {
             <p class="muted small" style="margin: 0">
               勾选的收款码将随群账单发送；如需新增或拼接多张收款码，请前往「资金」页维护。
             </p>
-            <div v-if="qrAssets.length > 0" class="checkbox-grid">
-              <label v-for="q in qrAssets" :key="q.id" class="checkbox-chip">
+            <div v-if="qrAssets.filter((q) => !q.isGenerated).length > 0" class="checkbox-grid">
+              <label v-for="q in qrAssets.filter((item) => !item.isGenerated)" :key="q.id" class="checkbox-chip">
                 <input
                   v-model="carConfigForm.qrAssetIds"
                   type="checkbox"

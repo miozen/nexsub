@@ -399,7 +399,18 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
         ? directionParam
         : undefined;
     const carId = c.req.query("carId") || undefined;
-    const items = await listBills(db, { direction, carId });
+    const status = c.req.query("status");
+    const kind = c.req.query("businessType");
+    const sort = c.req.query("sort");
+    const offset = Number(c.req.query("offset") ?? 0);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new AppHttpError(400, "BAD_INPUT", "分页位置无效。");
+    const items = await listBills(db, {
+      direction, carId, offset,
+      sort: sort === "service_desc" || sort === "due_asc" ? sort : "priority",
+      status: status === "pending" || status === "settled" || status === "voided" ? status : undefined,
+      includeVoided: c.req.query("includeVoided") !== "false",
+      businessType: kind === "personal_or_host" || kind === "shared_participant" ? kind : undefined,
+    });
     return c.json(successEnvelope(items, c.get("requestId")), 200);
   });
 
@@ -407,7 +418,9 @@ export function registerSubscriptionAndBillRoutes(app: NexSubHonoApp): void {
     const { db } = await requireSchemaGate(c, { allowMaintenance: true });
     await requireAuthenticatedSession(c, db, { verifyCsrf: false });
     const carId = c.req.query("carId") || undefined;
-    const items = await listBillBatches(db, carId);
+    const offset = Number(c.req.query("offset") ?? 0);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new AppHttpError(400, "BAD_INPUT", "分页位置无效。");
+    const items = await listBillBatches(db, carId, offset);
     return c.json(successEnvelope(items, c.get("requestId")), 200);
   });
 }

@@ -161,6 +161,7 @@ export function saveCarNotificationConfigApi(
   input: {
     targetId: string | null;
     qrAssetIds: string[];
+    combinedQrAssetId?: string | null;
     themeOverride: MessageTheme | null;
     pinBillOverride: boolean | null;
     customTitle: string;

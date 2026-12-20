@@ -47,6 +47,7 @@ export interface ResolvedTelegramCredentials {
   webhookSecret: string | null;
   botTokenHint: string | null;
   source: "db" | "env" | "none";
+  credentialWarning: string | null;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -72,17 +73,9 @@ function maskBotToken(token: string): string {
   return `${t.slice(0, 6)}…${t.slice(-4)}`;
 }
 
-async function deriveTelegramSecretKey(
-  db: D1Database,
-  env: WorkerBindings,
-): Promise<CryptoKey> {
-  const inst = await db
-    .prepare(`SELECT created_at FROM installation WHERE id = 1 LIMIT 1`)
-    .first<{ created_at: string }>();
-  const seed =
-    env.BACKUP_ENCRYPTION_KEY?.trim() ||
-    env.ADMIN_BOOTSTRAP_SECRET?.trim() ||
-    `nexsub-tg-local:${inst?.created_at ?? "v1"}`;
+async function deriveTelegramSecretKey(env: WorkerBindings): Promise<CryptoKey> {
+  const seed = env.TELEGRAM_CREDENTIALS_KEY?.trim();
+  if (!seed || seed.length < 32) throw new Error("请在 Worker Secrets 配置至少 32 字符的独立 TELEGRAM_CREDENTIALS_KEY 后保存机器人凭据。");
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(`nexsub-telegram-secret-key-v1:${seed}`),
@@ -94,11 +87,10 @@ async function deriveTelegramSecretKey(
 }
 
 async function encryptSecretText(
-  db: D1Database,
   env: WorkerBindings,
   plaintext: string,
 ): Promise<string> {
-  const key = await deriveTelegramSecretKey(db, env);
+  const key = await deriveTelegramSecretKey(env);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const cipher = new Uint8Array(
     await crypto.subtle.encrypt(
@@ -107,19 +99,18 @@ async function encryptSecretText(
       new TextEncoder().encode(plaintext),
     ),
   );
-  return `v1:${bytesToBase64(iv)}:${bytesToBase64(cipher)}`;
+  return `v2:${bytesToBase64(iv)}:${bytesToBase64(cipher)}`;
 }
 
 async function decryptSecretText(
-  db: D1Database,
   env: WorkerBindings,
   encoded: string | null,
 ): Promise<string | null> {
-  if (!encoded || !encoded.startsWith("v1:")) return null;
+  if (!encoded || !encoded.startsWith("v2:")) return null;
   const parts = encoded.split(":");
   if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
   try {
-    const key = await deriveTelegramSecretKey(db, env);
+    const key = await deriveTelegramSecretKey(env);
     const iv = base64ToBytes(parts[1]);
     const cipher = base64ToBytes(parts[2]);
     const plain = await crypto.subtle.decrypt(
@@ -147,29 +138,29 @@ export async function resolveTelegramCredentials(
   }
 
   const dbToken = row?.bot_token_enc
-    ? await decryptSecretText(db, env, row.bot_token_enc)
+    ? await decryptSecretText(env, row.bot_token_enc)
     : null;
   const dbSecret = row?.webhook_secret_enc
-    ? await decryptSecretText(db, env, row.webhook_secret_enc)
+    ? await decryptSecretText(env, row.webhook_secret_enc)
     : null;
 
   const envToken = env.TELEGRAM_BOT_TOKEN?.trim() || null;
   const envSecret = env.TELEGRAM_WEBHOOK_SECRET?.trim() || null;
 
-  const botToken = dbToken || envToken;
-  const webhookSecret = dbSecret || envSecret;
-  const source: "db" | "env" | "none" = dbToken
+  const botToken = dbToken && dbSecret ? dbToken : envToken;
+  const webhookSecret = dbToken && dbSecret ? dbSecret : envSecret;
+  const source: "db" | "env" | "none" = dbToken && dbSecret
     ? "db"
     : envToken
       ? "env"
       : "none";
-  const botTokenHint = dbToken
+  const botTokenHint = dbToken && dbSecret
     ? row?.bot_token_hint ?? maskBotToken(dbToken)
     : envToken
       ? maskBotToken(envToken)
       : null;
 
-  return { botToken, webhookSecret, botTokenHint, source };
+  return { botToken, webhookSecret, botTokenHint, source, credentialWarning: row?.bot_token_enc && !(dbToken && dbSecret) ? "旧版机器人凭据或密钥不可解。请配置 TELEGRAM_CREDENTIALS_KEY 后重新录入 Bot Token，旧密文仍然保留。" : null };
 }
 
 export async function saveTelegramBotCredentials(params: {
@@ -209,11 +200,11 @@ export async function saveTelegramBotCredentials(params: {
     );
   } else if (params.botToken !== undefined && params.botToken.trim().length > 0) {
     const cleanToken = params.botToken.trim();
-    const tokenEnc = await encryptSecretText(params.db, params.env, cleanToken);
+    const tokenEnc = await encryptSecretText(params.env, cleanToken);
     const hint = maskBotToken(cleanToken);
     const existing = await resolveTelegramCredentials(params.db, params.env);
-    const nextSecret = existing.webhookSecret || generateRandomHex(24);
-    const secretEnc = await encryptSecretText(params.db, params.env, nextSecret);
+    const nextSecret = existing.botToken === cleanToken && existing.source === "db" && existing.webhookSecret ? existing.webhookSecret : generateRandomHex(24);
+    const secretEnc = await encryptSecretText(params.env, nextSecret);
 
     stmts.push(
       params.db
@@ -302,6 +293,7 @@ export async function readTelegramConfig(
       botTokenConfigured: hasToken,
       botTokenHint: creds.botTokenHint,
       credentialsSource: creds.source,
+      credentialWarning: creds.credentialWarning,
       webhookSecretConfigured: hasSecret,
       botId: null,
       botUsername: null,
@@ -320,6 +312,7 @@ export async function readTelegramConfig(
     botTokenConfigured: hasToken,
     botTokenHint: creds.botTokenHint,
     credentialsSource: creds.source,
+      credentialWarning: creds.credentialWarning,
     webhookSecretConfigured: hasSecret,
     botId: row.bot_id,
     botUsername: row.bot_username,
@@ -986,6 +979,7 @@ export async function readCarNotificationConfig(
       car_id: string;
       target_id: string | null;
       qr_asset_ids_json: string;
+      combined_qr_asset_id: string | null;
       theme_override: MessageTheme | null;
       pin_bill_override: number | null;
       custom_title: string;
@@ -1030,6 +1024,7 @@ export async function readCarNotificationConfig(
     carId: row.car_id,
     targetId: row.target_id,
     qrAssetIds,
+    combinedQrAssetId: row.combined_qr_asset_id,
     themeOverride: row.theme_override,
     pinBillOverride: row.pin_bill_override === null ? null : row.pin_bill_override === 1,
     customTitle: row.custom_title,
@@ -1048,6 +1043,7 @@ export async function upsertCarNotificationConfig(params: {
   carId: string;
   targetId: string | null;
   qrAssetIds: string[];
+  combinedQrAssetId?: string | null;
   themeOverride: MessageTheme | null;
   pinBillOverride: boolean | null;
   customTitle: string;
@@ -1080,19 +1076,41 @@ export async function upsertCarNotificationConfig(params: {
   }
 
   const nowIso = new Date().toISOString();
-  const cleanQrIds = params.qrAssetIds.slice(0, 6);
+  const cleanQrIds = [...new Set(params.qrAssetIds)].slice(0, 6);
+  if (cleanQrIds.length > 0) {
+    const placeholders = cleanQrIds.map(() => "?").join(", ");
+    const sourceRows = await params.db
+      .prepare(
+        `SELECT id, is_generated FROM qr_assets WHERE id IN (${placeholders}) AND is_active = 1`,
+      )
+      .bind(...cleanQrIds)
+      .all<{ id: string; is_generated: number }>();
+    if (sourceRows.results.some((r) => r.is_generated === 1)) {
+      return {
+        ok: false,
+        code: "UNPROCESSABLE_ENTITY",
+        message: "自动生成的合并二维码不能再次作为原始收款码选中。",
+      };
+    }
+  }
+  const combinedId = cleanQrIds.length > 1 ? params.combinedQrAssetId ?? null : null;
+  if (combinedId) {
+    const exists = await params.db.prepare("SELECT id FROM qr_assets WHERE id = ? AND is_active = 1").bind(combinedId).first();
+    if (!exists) return { ok: false, code: "UNPROCESSABLE_ENTITY", message: "合并二维码不存在。" };
+  }
 
   await params.db.batch([
     params.db
       .prepare(
         `INSERT INTO car_notification_configs (
-           car_id, target_id, qr_asset_ids_json, theme_override, pin_bill_override,
+           car_id, target_id, qr_asset_ids_json, combined_qr_asset_id, theme_override, pin_bill_override,
            custom_title, custom_opening, custom_closing, custom_salutation,
            hide_optional_summary, notify_enabled, version, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
          ON CONFLICT(car_id) DO UPDATE SET
            target_id = excluded.target_id,
            qr_asset_ids_json = excluded.qr_asset_ids_json,
+           combined_qr_asset_id = excluded.combined_qr_asset_id,
            theme_override = excluded.theme_override,
            pin_bill_override = excluded.pin_bill_override,
            custom_title = excluded.custom_title,
@@ -1108,6 +1126,7 @@ export async function upsertCarNotificationConfig(params: {
         params.carId,
         params.targetId,
         JSON.stringify(cleanQrIds),
+        combinedId,
         params.themeOverride,
         params.pinBillOverride === null ? null : params.pinBillOverride ? 1 : 0,
         params.customTitle.trim().slice(0, 120),

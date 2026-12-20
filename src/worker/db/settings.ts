@@ -42,7 +42,7 @@ function mapPreferencesRow(row: PreferencesRow): SystemPreferences {
   return {
     language: row.language,
     timezone: row.timezone,
-    baseCurrency: row.base_currency,
+    baseCurrency: "CNY",
     theme: row.theme,
     dateFormat: row.date_format,
     sessionTtlDays: row.session_ttl_days,

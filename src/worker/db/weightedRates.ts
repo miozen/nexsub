@@ -10,6 +10,7 @@ export interface EffectiveRatesResult {
   items: EffectiveExchangeRateItem[];
   rateMap: Map<string, string>;
   accountRates: Map<string, string>;
+  accountStates: ReturnType<typeof computeMovingWeightedAccountStates>;
 }
 
 /**
@@ -20,12 +21,7 @@ export async function readEffectiveCurrencyRates(
   db: D1Database,
   baseCurrencyInput?: string,
 ): Promise<EffectiveRatesResult> {
-  const prefRow = baseCurrencyInput
-    ? null
-    : await db
-        .prepare(`SELECT base_currency FROM preferences WHERE id = 1 LIMIT 1`)
-        .first<{ base_currency: string }>();
-  const baseCurrency = (baseCurrencyInput ?? prefRow?.base_currency ?? "CNY").toUpperCase();
+  const baseCurrency = (baseCurrencyInput ?? "CNY").toUpperCase();
 
   const [curRows, ledgerRows, manualRows, usedSubRows, usedCarRows, usedAcctRows, usedBillRows] =
     await Promise.all([
@@ -35,10 +31,11 @@ export async function readEffectiveCurrencyRates(
       db
         .prepare(
           `SELECT account_id, currency_code, signed_minor, kind,
-                  purchase_cost_minor, purchase_cost_currency_code, occurred_at
+                  purchase_cost_minor, purchase_cost_currency_code, created_at AS occurred_at
            FROM account_ledger
-           ORDER BY occurred_at ASC, rowid ASC`,
+           WHERE currency_code <> ? ORDER BY created_at ASC, rowid ASC`,
         )
+        .bind(baseCurrency)
         .all<{
           account_id: string;
           currency_code: string;
@@ -187,5 +184,32 @@ export async function readEffectiveCurrencyRates(
     }
   }
 
-  return { baseCurrency, items, rateMap, accountRates };
+  return { baseCurrency, items, rateMap, accountRates, accountStates };
+}
+
+/** Exact proportional cost in CNY minor units; unknown balances never use reference FX. */
+export async function readAccountWeightedState(db: D1Database, accountId: string) {
+  const rows = await db.prepare(
+    `SELECT account_id, currency_code, signed_minor, kind, purchase_cost_minor,
+            purchase_cost_currency_code, created_at AS occurred_at FROM account_ledger
+     WHERE account_id = ? ORDER BY created_at, rowid`
+  ).bind(accountId).all<{
+    account_id: string; currency_code: string; signed_minor: number; kind: string;
+    purchase_cost_minor: number | null; purchase_cost_currency_code: string | null; occurred_at: string;
+  }>();
+  return computeMovingWeightedAccountStates({
+    entries: rows.results.map(r => ({
+      accountId: r.account_id, currencyCode: r.currency_code, signedMinor: r.signed_minor,
+      kind: r.kind, purchaseCostMinor: r.purchase_cost_minor,
+      purchaseCostCurrencyCode: r.purchase_cost_currency_code, occurredAt: r.occurred_at,
+    })),
+    baseCurrency: "CNY", baseMinorUnits: 2, minorUnitsMap: new Map(),
+  }).get(accountId);
+}
+
+export async function readAccountConsumptionCost(db: D1Database, accountId: string, amount: number): Promise<number | null> {
+  const state = await readAccountWeightedState(db, accountId);
+  if (!state || state.costPoolBaseMinor === null || state.balanceMinor <= 0 || amount > state.balanceMinor) return null;
+  const balance = BigInt(state.balanceMinor);
+  return Number((BigInt(state.costPoolBaseMinor) * BigInt(amount) + balance / 2n) / balance);
 }

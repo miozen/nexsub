@@ -332,7 +332,7 @@ export async function createSubscription(params: {
         amountMinor,
         currencyCode,
         (params.paymentMethodNote ?? "").trim().slice(0, 80),
-        params.autoRenew === false ? 0 : 1,
+        params.autoRenew === true ? 1 : 0,
         params.leadDaysOverride ?? null,
         params.dueOffsetDaysOverride ?? null,
         params.renewalRemindDaysOverride ?? null,

@@ -4,7 +4,7 @@ import { timingSafeEqualStrings } from "../../domain/auth/password";
 import type { InstallationState } from "../../domain/system/schema";
 import type { ApiErrorCode } from "../../shared/api";
 import { verifyActiveSession, type ActiveSessionRecord } from "../db/auth";
-import { checkDatabaseWriteGate } from "../db/installation";
+import { checkDatabaseWriteGate, fenceBusinessWrites } from "../db/installation";
 import { resolveRuntimeConfig, type WorkerBindings } from "../env";
 import { AppHttpError } from "./errors";
 import {
@@ -83,7 +83,7 @@ export async function requireSchemaGate(
   }
 
   return {
-    db: c.env.DB,
+    db: options.allowMaintenance ? c.env.DB : fenceBusinessWrites(c.env.DB, gate.installation.runtimeEpoch),
     installation: gate.installation,
   };
 }
