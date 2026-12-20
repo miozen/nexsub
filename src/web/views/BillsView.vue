@@ -62,6 +62,7 @@ const refData = ref<ReferenceDataBundle | null>(null);
 
 const directionFilter = ref<"all" | "receivable" | "sub_payable" | "car_payable">("all");
 const statusFilter = ref<"all" | "unsettled" | "settled" | "voided">("all");
+const sortBy = ref<"priority" | "service_desc" | "due_asc">("priority");
 const showVoided = ref(false);
 
 const showBatches = ref(false);
@@ -126,8 +127,8 @@ function formatBillDirectionLabel(b: BillItem): string {
   return isParticipantPayable(b) ? "拼车应付" : "订阅应付";
 }
 
-const filteredBills = computed(() =>
-  bills.value.filter((b) => {
+const filteredBills = computed(() => {
+  const list = bills.value.filter((b) => {
     if (directionFilter.value === "receivable" && b.direction !== "receivable") {
       return false;
     }
@@ -153,8 +154,39 @@ const filteredBills = computed(() =>
       return false;
     }
     return true;
-  }),
-);
+  });
+
+  const billTier = (b: BillItem): number => {
+    if (b.status === "pending" && b.remainingMinor > 0) {
+      return b.isOverdue ? 0 : 1;
+    }
+    if (b.status === "settled") return 2;
+    return 3;
+  };
+
+  return [...list].sort((a, b) => {
+    if (sortBy.value === "service_desc") {
+      return (
+        b.serviceStartDate.localeCompare(a.serviceStartDate) ||
+        b.createdAt.localeCompare(a.createdAt)
+      );
+    }
+    if (sortBy.value === "due_asc") {
+      return a.dueDate.localeCompare(b.dueDate) || b.createdAt.localeCompare(a.createdAt);
+    }
+    // 默认：待处理优先（逾期 → 待结清，按截止日升序；已结清/已作废按账期倒序）
+    const ta = billTier(a);
+    const tb = billTier(b);
+    if (ta !== tb) return ta - tb;
+    if (ta <= 1) {
+      return a.dueDate.localeCompare(b.dueDate) || a.serviceStartDate.localeCompare(b.serviceStartDate);
+    }
+    return (
+      b.serviceStartDate.localeCompare(a.serviceStartDate) ||
+      b.createdAt.localeCompare(a.createdAt)
+    );
+  });
+});
 
 watch([directionFilter, statusFilter, showVoided], () => {
   if (selectedBillIds.value.length === 0) return;
@@ -741,6 +773,11 @@ onBeforeUnmount(() => {
             <option value="unsettled">待结算</option>
             <option value="settled">已结清</option>
             <option value="voided">已作废</option>
+          </select>
+          <select v-model="sortBy" style="width: auto" title="排序方式">
+            <option value="priority">待处理优先</option>
+            <option value="service_desc">按账单日（新→旧）</option>
+            <option value="due_asc">按截止日（近→远）</option>
           </select>
           <label
             v-if="statusFilter === 'all'"

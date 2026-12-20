@@ -133,6 +133,8 @@ function getAccountName(accountId: string | null): string {
   return accounts.value.find((a) => a.id === accountId)?.name ?? accountId;
 }
 
+const sortBy = ref<"next_bill" | "name">("next_bill");
+
 const ownedSubscriptions = computed(() =>
   subscriptions.value.filter((s) => s.businessType !== "shared_participant"),
 );
@@ -141,11 +143,28 @@ const archivedCount = computed(
   () => ownedSubscriptions.value.filter((s) => s.status === "archived").length,
 );
 
-const visibleSubscriptions = computed(() =>
-  showArchived.value
+const visibleSubscriptions = computed(() => {
+  const list = showArchived.value
     ? ownedSubscriptions.value
-    : ownedSubscriptions.value.filter((s) => s.status !== "archived"),
-);
+    : ownedSubscriptions.value.filter((s) => s.status !== "archived");
+
+  const statusOrder = (s: SubscriptionItem): number =>
+    s.status === "active" ? 0 : s.status === "paused" ? 1 : 2;
+
+  return [...list].sort((a, b) => {
+    const sa = statusOrder(a);
+    const sb = statusOrder(b);
+    if (sa !== sb) return sa - sb;
+    if (sortBy.value === "next_bill") {
+      const da = a.schedule?.nextStartDate ?? "";
+      const db = b.schedule?.nextStartDate ?? "";
+      if (da && db && da !== db) return da.localeCompare(db);
+      if (da && !db) return -1;
+      if (!da && db) return 1;
+    }
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+});
 
 const editingSub = computed(
   () => subscriptions.value.find((s) => s.id === editingSubId.value) ?? null,
@@ -585,7 +604,11 @@ onBeforeUnmount(() => {
     <section class="card stack">
       <div class="card-header">
         <h2 class="card-title">订阅列表 ({{ visibleSubscriptions.length }})</h2>
-        <div class="row-gap">
+        <div class="row-gap" style="flex-wrap: wrap">
+          <select v-model="sortBy" style="width: auto" title="排序方式">
+            <option value="next_bill">按下次续费日</option>
+            <option value="name">按名称</option>
+          </select>
           <button
             class="button button-small"
             type="button"

@@ -332,7 +332,31 @@ const availableHostSubscriptions = computed(() =>
   ),
 );
 
-const activeMembers = computed(() => members.value.filter((x) => !x.isArchived));
+const expandedCarIds = ref<Record<string, boolean>>({});
+
+function toggleCarMembers(carId: string): void {
+  expandedCarIds.value = {
+    ...expandedCarIds.value,
+    [carId]: !expandedCarIds.value[carId],
+  };
+}
+
+const sortedCars = computed(() =>
+  [...cars.value].sort((a, b) => {
+    const da = a.defaultNextBillDate ?? "";
+    const db = b.defaultNextBillDate ?? "";
+    if (da && db && da !== db) return da.localeCompare(db);
+    if (da && !db) return -1;
+    if (!da && db) return 1;
+    return a.title.localeCompare(b.title, "zh-CN");
+  }),
+);
+
+const activeMembers = computed(() =>
+  members.value
+    .filter((x) => !x.isArchived)
+    .sort((a, b) => a.displayName.localeCompare(b.displayName, "zh-CN")),
+);
 const unboundTgDiscoveries = computed(() =>
   tgDiscoveries.value.filter((d) => !d.boundMemberId),
 );
@@ -344,9 +368,13 @@ const archivedMembersCount = computed(
   () => members.value.filter((m) => m.isArchived).length,
 );
 
-const visibleMembers = computed(() =>
-  showArchivedMembers.value ? members.value : activeMembers.value,
-);
+const visibleMembers = computed(() => {
+  const list = showArchivedMembers.value ? members.value : activeMembers.value;
+  return [...list].sort((a, b) => {
+    if (a.isArchived !== b.isArchived) return a.isArchived ? 1 : -1;
+    return a.displayName.localeCompare(b.displayName, "zh-CN");
+  });
+});
 
 const joinedShares = computed(() =>
   subscriptions.value.filter((s) => s.businessType === "shared_participant"),
@@ -356,11 +384,24 @@ const archivedJoinedCount = computed(
   () => joinedShares.value.filter((s) => s.status === "archived").length,
 );
 
-const visibleJoinedShares = computed(() =>
-  showArchivedJoined.value
+const visibleJoinedShares = computed(() => {
+  const list = showArchivedJoined.value
     ? joinedShares.value
-    : joinedShares.value.filter((s) => s.status !== "archived"),
-);
+    : joinedShares.value.filter((s) => s.status !== "archived");
+  const statusOrder = (s: SubscriptionItem): number =>
+    s.status === "active" ? 0 : s.status === "paused" ? 1 : 2;
+  return [...list].sort((a, b) => {
+    const sa = statusOrder(a);
+    const sb = statusOrder(b);
+    if (sa !== sb) return sa - sb;
+    const da = a.schedule?.nextStartDate ?? "";
+    const db = b.schedule?.nextStartDate ?? "";
+    if (da && db && da !== db) return da.localeCompare(db);
+    if (da && !db) return -1;
+    if (!da && db) return 1;
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+});
 
 const editingCar = computed(
   () => cars.value.find((c) => c.id === editingCarId.value) ?? null,
@@ -409,9 +450,24 @@ const carEditNextPreview = computed(() => {
 });
 
 function membershipsForCar(carId: string): MembershipItem[] {
-  return memberships.value.filter(
-    (m) => m.carId === carId && m.status !== "ended",
-  );
+  const statusOrder = (m: MembershipItem): number =>
+    m.status === "active" ? 0 : m.status === "paused" ? 1 : 2;
+  return memberships.value
+    .filter((m) => m.carId === carId && m.status !== "ended")
+    .sort((a, b) => {
+      const sa = statusOrder(a);
+      const sb = statusOrder(b);
+      if (sa !== sb) return sa - sb;
+      const da = a.schedule?.nextStartDate ?? "";
+      const db = b.schedule?.nextStartDate ?? "";
+      if (da && db && da !== db) return da.localeCompare(db);
+      if (da && !db) return -1;
+      if (!da && db) return 1;
+      return (
+        a.startDate.localeCompare(b.startDate) ||
+        a.memberDisplayName.localeCompare(b.memberDisplayName, "zh-CN")
+      );
+    });
 }
 
 const carJoinNextBillPreview = computed(() => {
@@ -1638,9 +1694,9 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="loading" class="muted">加载中...</div>
-        <div v-else-if="cars.length === 0" class="muted">暂无合租车。</div>
+        <div v-else-if="sortedCars.length === 0" class="muted">暂无合租车。</div>
         <div v-else class="stack">
-          <div v-for="car in cars" :key="car.id" class="car-card">
+          <div v-for="car in sortedCars" :key="car.id" class="car-card">
             <div class="row-between">
               <div class="stack" style="gap: 0.2rem; flex: 1">
                 <div class="row-gap" style="flex-wrap: wrap">
@@ -1648,6 +1704,14 @@ onBeforeUnmount(() => {
                   <span class="badge badge-ok">
                     {{ formatTrustModeLabel(car.effectiveTrustMode) }}
                   </span>
+                  <span
+                    v-if="car.seats.availableSeats > 0"
+                    class="badge"
+                    style="background: #fff7ed; color: #c2410c; border: 1px solid #fdba74; font-weight: 600"
+                  >
+                    空闲 {{ car.seats.availableSeats }} / {{ car.seats.externalTotalCapacity }} 席
+                  </span>
+                  <span v-else class="badge badge-muted">已满员</span>
                 </div>
                 <div class="muted small">
                   默认单价：{{
@@ -1663,11 +1727,22 @@ onBeforeUnmount(() => {
                     · 账单日期：{{ car.defaultAnchorDate }}（下次收款：{{ car.defaultNextBillDate ?? "-" }}）
                   </template>
                   · 总车位：{{ car.seats.totalCapacity }}
-                  · 车友席位：{{ car.seats.occupiedSeats }} / {{ car.seats.externalTotalCapacity }}（空闲 {{ car.seats.availableSeats }}）
+                  · 已上车：{{ car.seats.occupiedSeats }} / {{ car.seats.externalTotalCapacity }}
                   <template v-if="car.notes"> · 备注：{{ car.notes }}</template>
                 </div>
               </div>
               <div class="actions-row">
+                <button
+                  class="button button-small button-ghost"
+                  type="button"
+                  @click="toggleCarMembers(car.id)"
+                >
+                  {{
+                    expandedCarIds[car.id]
+                      ? `收起成员 (${membershipsForCar(car.id).length})`
+                      : `展开成员 (${membershipsForCar(car.id).length})`
+                  }}
+                </button>
                 <button
                   class="button button-small"
                   type="button"
@@ -1695,52 +1770,54 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- 车内成员列表 -->
-            <div v-if="membershipsForCar(car.id).length > 0" class="nested-list">
-              <div
-                v-for="ms in membershipsForCar(car.id)"
-                :key="ms.id"
-                class="list-item"
-                :class="{ inactive: ms.status === 'ended' }"
-              >
-                <div class="stack" style="gap: 0.15rem; flex: 1">
-                  <div class="row-gap" style="flex-wrap: wrap">
-                    <strong>{{ ms.memberDisplayName }}</strong>
-                    <span :class="statusBadgeClass(ms.status)">{{ formatStatusLabel(ms.status) }}</span>
+            <!-- 车内成员列表（默认折叠，点击展开） -->
+            <template v-if="expandedCarIds[car.id]">
+              <div v-if="membershipsForCar(car.id).length > 0" class="nested-list">
+                <div
+                  v-for="ms in membershipsForCar(car.id)"
+                  :key="ms.id"
+                  class="list-item"
+                  :class="{ inactive: ms.status === 'ended' }"
+                >
+                  <div class="stack" style="gap: 0.15rem; flex: 1">
+                    <div class="row-gap" style="flex-wrap: wrap">
+                      <strong>{{ ms.memberDisplayName }}</strong>
+                      <span :class="statusBadgeClass(ms.status)">{{ formatStatusLabel(ms.status) }}</span>
+                    </div>
+                    <div class="muted small">
+                      每期应付：{{
+                        formatMinorMoney(
+                          ms.effectiveAmountMinor,
+                          ms.effectiveCurrencyCode,
+                          refData?.currencies ?? [],
+                          { showCode: true },
+                        )
+                      }}
+                      <template v-if="ms.schedule">
+                        · 周期：每 {{ ms.schedule.cycleInterval }} {{ formatCycleUnit(ms.schedule.cycleUnit) }}
+                        · 下次账单日：{{ ms.schedule.nextStartDate ?? "-" }}
+                      </template>
+                      <template v-if="ms.leaveEffectiveDate"> · 下车日：{{ ms.leaveEffectiveDate }}</template>
+                      <template v-if="ms.platformAccount"> · 账号：{{ ms.platformAccount }}</template>
+                      <template v-if="ms.privateNote"> · 备注：{{ ms.privateNote }}</template>
+                    </div>
                   </div>
-                  <div class="muted small">
-                    每期应付：{{
-                      formatMinorMoney(
-                        ms.effectiveAmountMinor,
-                        ms.effectiveCurrencyCode,
-                        refData?.currencies ?? [],
-                        { showCode: true },
-                      )
-                    }}
-                    <template v-if="ms.schedule">
-                      · 周期：每 {{ ms.schedule.cycleInterval }} {{ formatCycleUnit(ms.schedule.cycleUnit) }}
-                      · 下次账单日：{{ ms.schedule.nextStartDate ?? "-" }}
-                    </template>
-                    <template v-if="ms.leaveEffectiveDate"> · 下车日：{{ ms.leaveEffectiveDate }}</template>
-                    <template v-if="ms.platformAccount"> · 账号：{{ ms.platformAccount }}</template>
-                    <template v-if="ms.privateNote"> · 备注：{{ ms.privateNote }}</template>
+                  <div v-if="ms.status !== 'ended'" class="row-gap">
+                    <button
+                      class="button button-small button-warn"
+                      type="button"
+                      :disabled="saving || props.maintenanceMode"
+                      @click="openLeaveModal(ms)"
+                    >
+                      下车
+                    </button>
                   </div>
-                </div>
-                <div v-if="ms.status !== 'ended'" class="row-gap">
-                  <button
-                    class="button button-small button-warn"
-                    type="button"
-                    :disabled="saving || props.maintenanceMode"
-                    @click="openLeaveModal(ms)"
-                  >
-                    下车
-                  </button>
                 </div>
               </div>
-            </div>
-            <div v-else class="muted small">
-              当前无在车成员，点击右侧「+ 成员上车」添加。
-            </div>
+              <div v-else class="muted small">
+                当前无在车成员，点击右侧「+ 成员上车」添加。
+              </div>
+            </template>
           </div>
         </div>
       </section>

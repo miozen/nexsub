@@ -781,7 +781,15 @@ export async function listBills(
               EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
        FROM bills b
        ${whereSql}
-       ORDER BY b.service_start_date DESC, b.created_at DESC
+       ORDER BY
+         CASE b.status
+           WHEN 'pending' THEN 0
+           WHEN 'settled' THEN 1
+           ELSE 2
+         END ASC,
+         CASE WHEN b.status = 'pending' THEN b.due_date END ASC,
+         b.service_start_date DESC,
+         b.created_at DESC
        LIMIT ?`,
     )
     .bind(...binds)
@@ -799,7 +807,10 @@ export async function listBillBatches(
     FROM bill_batches b
     INNER JOIN cars c ON c.id = b.car_id
     ${carId ? "WHERE b.car_id = ?" : ""}
-    ORDER BY b.start_date DESC, b.created_at DESC
+    ORDER BY
+      CASE b.status WHEN 'open' THEN 0 ELSE 1 END ASC,
+      b.start_date DESC,
+      b.created_at DESC
     LIMIT 100
   `;
   const batchRows = await (carId

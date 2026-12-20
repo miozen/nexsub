@@ -109,7 +109,12 @@ const activeCurrencies = computed<CurrencyItem[]>(() =>
 );
 
 const visibleAccounts = computed<PaymentAccountItem[]>(() =>
-  accounts.value.filter((a) => (showInactive.value ? true : a.isActive)),
+  accounts.value
+    .filter((a) => (showInactive.value ? true : a.isActive))
+    .sort((a, b) => {
+      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+      return a.name.localeCompare(b.name, "zh-CN");
+    }),
 );
 
 function getMinorUnits(currencyCode: string): 0 | 2 | 3 {
