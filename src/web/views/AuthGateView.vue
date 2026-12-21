@@ -14,6 +14,7 @@ const emit = defineEmits<{
 const bootstrapSecret = ref("");
 const password = ref("");
 const confirmPassword = ref("");
+const rememberMe = ref(false);
 const showRecovery = ref(false);
 const recoverySecret = ref("");
 const recoveryNewPassword = ref("");
@@ -47,7 +48,7 @@ async function handleLogin(): Promise<void> {
   successMessage.value = null;
   submitting.value = true;
   try {
-    const session = await submitLogin(password.value);
+    const session = await submitLogin(password.value, rememberMe.value);
     password.value = "";
     emit("authenticated", session);
   } catch (err) {
@@ -149,6 +150,10 @@ async function handleRecover(): Promise<void> {
               required
               placeholder="请输入单所有者登录密码"
             />
+          </label>
+          <label class="checkbox-row">
+            <input v-model="rememberMe" type="checkbox" />
+            <span>记住此设备（默认关闭浏览器后退出，且 30 分钟无操作自动登出）</span>
           </label>
           <button class="button" type="submit" :disabled="submitting">
             {{ submitting ? "验证中..." : "登录" }}

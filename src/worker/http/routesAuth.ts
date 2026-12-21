@@ -33,6 +33,7 @@ import {
   isHttpsRequest,
   parseCookieValue,
   parseJsonObject,
+  readOptionalBoolean,
   readRequiredString,
   SESSION_COOKIE_NAME,
 } from "./security";
@@ -123,12 +124,11 @@ export function registerAuthRoutes(app: NexSubHonoApp): void {
     }
 
     await clearRateLimit(db, bucketKey);
-    const ttlDays = await readSessionTtlDays(db);
     c.header(
       "Set-Cookie",
       buildSessionCookie(
         result.sessionToken,
-        ttlDays * 24 * 60 * 60,
+        null,
         isHttpsRequest(c.req.raw),
       ),
     );
@@ -166,8 +166,9 @@ export function registerAuthRoutes(app: NexSubHonoApp): void {
 
     const body = await parseJsonObject(c);
     const password = readRequiredString(body, "password", "password");
+    const rememberMe = readOptionalBoolean(body, "rememberMe") ?? false;
 
-    const result = await loginOwner({ db, password, requestId });
+    const result = await loginOwner({ db, password, requestId, rememberMe });
     if (!result.ok) {
       if (result.code === "UNAUTHORIZED") {
         const failure = await recordRateLimitFailure(db, bucketKey);
@@ -188,12 +189,14 @@ export function registerAuthRoutes(app: NexSubHonoApp): void {
     }
 
     await clearRateLimit(db, bucketKey);
-    const ttlDays = await readSessionTtlDays(db);
+    const cookieMaxAge = rememberMe
+      ? (await readSessionTtlDays(db)) * 24 * 60 * 60
+      : null;
     c.header(
       "Set-Cookie",
       buildSessionCookie(
         result.sessionToken,
-        ttlDays * 24 * 60 * 60,
+        cookieMaxAge,
         isHttpsRequest(c.req.raw),
       ),
     );
@@ -228,8 +231,9 @@ export function registerAuthRoutes(app: NexSubHonoApp): void {
     const { db, installation } = await requireSchemaGate(c, {
       allowMaintenance: false,
     });
-    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const active = await requireAuthenticatedSession(c, db, { verifyCsrf: true });
     const requestId = c.get("requestId");
+    const rememberMe = active.session.rememberMe === true;
 
     const body = await parseJsonObject(c);
     const currentPassword = readRequiredString(
@@ -253,6 +257,7 @@ export function registerAuthRoutes(app: NexSubHonoApp): void {
       currentPassword,
       newPassword,
       requestId,
+      rememberMe,
     });
 
     if (!result.ok) {
@@ -263,12 +268,14 @@ export function registerAuthRoutes(app: NexSubHonoApp): void {
       );
     }
 
-    const ttlDays = await readSessionTtlDays(db);
+    const cookieMaxAge = rememberMe
+      ? (await readSessionTtlDays(db)) * 24 * 60 * 60
+      : null;
     c.header(
       "Set-Cookie",
       buildSessionCookie(
         result.sessionToken,
-        ttlDays * 24 * 60 * 60,
+        cookieMaxAge,
         isHttpsRequest(c.req.raw),
       ),
     );

@@ -35,7 +35,7 @@ export function isHttpsRequest(request: Request): boolean {
 
 export function buildSessionCookie(
   token: string,
-  maxAgeSeconds: number,
+  maxAgeSeconds: number | null,
   isHttps: boolean,
 ): string {
   const parts = [
@@ -43,8 +43,10 @@ export function buildSessionCookie(
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
-    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
   ];
+  if (maxAgeSeconds !== null) {
+    parts.push(`Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`);
+  }
   if (isHttps) {
     parts.push("Secure");
   }

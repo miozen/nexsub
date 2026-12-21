@@ -1143,8 +1143,8 @@ onBeforeUnmount(() => {
                 <option value="MM-DD">MM-DD</option>
               </select>
             </label>
-            <label class="field">
-              <span>登录会话有效期（天）</span>
+            <label class="field" title="仅在登录页勾选「记住此设备」时生效；未勾选时默认关闭浏览器退出且 30 分钟无操作自动登出">
+              <span>记住设备有效期（天）</span>
               <input
                 v-model.number="prefForm.sessionTtlDays"
                 type="number"

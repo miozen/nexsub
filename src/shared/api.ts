@@ -61,6 +61,8 @@ export interface SessionInfo {
   id: string;
   expiresAt: string;
   createdAt: string;
+  rememberMe?: boolean;
+  idleTimeoutSeconds?: number | null;
 }
 
 export interface SessionStatusData {

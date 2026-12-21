@@ -110,10 +110,13 @@ export async function submitSetup(
   return data;
 }
 
-export async function submitLogin(password: string): Promise<SessionStatusData> {
+export async function submitLogin(
+  password: string,
+  rememberMe = false,
+): Promise<SessionStatusData> {
   const data = await requestJson<SessionStatusData>("/api/v1/auth/login", {
     method: "POST",
-    body: { password },
+    body: { password, rememberMe },
   });
   setCsrfToken(data.csrfToken);
   return data;

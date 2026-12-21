@@ -13,6 +13,9 @@ const MAX_RATE_FAILURES = 5;
 const RATE_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LOCKOUT_MS = 15 * 60 * 1000;
 const MIN_DEPLOY_SECRET_LENGTH = 16;
+export const SESSION_IDLE_TIMEOUT_SECONDS = 30 * 60;
+const SESSION_IDLE_TIMEOUT_MS = SESSION_IDLE_TIMEOUT_SECONDS * 1000;
+const SESSION_TOUCH_INTERVAL_MS = 60 * 1000;
 
 interface OwnerAuthRow {
   id: number;
@@ -238,10 +241,7 @@ export async function setupOwner(params: {
 
   const now = new Date();
   const nowIso = now.toISOString();
-  const ttlDays = await readSessionTtlDays(db);
-  const expiresAt = new Date(
-    now.getTime() + ttlDays * 24 * 60 * 60 * 1000,
-  ).toISOString();
+  const expiresAt = new Date(now.getTime() + SESSION_IDLE_TIMEOUT_MS).toISOString();
 
   const [kdf, grantHash] = await Promise.all([
     hashPassword(password),
@@ -314,6 +314,8 @@ export async function setupOwner(params: {
       id: sessionId,
       expiresAt,
       createdAt: nowIso,
+      rememberMe: false,
+      idleTimeoutSeconds: SESSION_IDLE_TIMEOUT_SECONDS,
     },
   };
 }
@@ -322,11 +324,13 @@ export async function loginOwner(params: {
   db: D1Database;
   password: string;
   requestId: string;
+  rememberMe?: boolean;
 }): Promise<
   | { ok: true; sessionToken: string; csrfToken: string; session: SessionInfo }
   | { ok: false; code: "CONFLICT" | "UNAUTHORIZED"; message: string }
 > {
   const { db, password, requestId } = params;
+  const rememberMe = params.rememberMe === true;
   const owner = await db
     .prepare(
       `SELECT id, kdf_algorithm, kdf_iterations, kdf_salt, password_hash, auth_version
@@ -361,10 +365,11 @@ export async function loginOwner(params: {
 
   const now = new Date();
   const nowIso = now.toISOString();
-  const ttlDays = await readSessionTtlDays(db);
-  const expiresAt = new Date(
-    now.getTime() + ttlDays * 24 * 60 * 60 * 1000,
-  ).toISOString();
+  const expiresAt = rememberMe
+    ? new Date(
+        now.getTime() + (await readSessionTtlDays(db)) * 24 * 60 * 60 * 1000,
+      ).toISOString()
+    : new Date(now.getTime() + SESSION_IDLE_TIMEOUT_MS).toISOString();
 
   const sessionId = crypto.randomUUID();
   const sessionToken = generateRandomHex(32);
@@ -406,6 +411,8 @@ export async function loginOwner(params: {
       id: sessionId,
       expiresAt,
       createdAt: nowIso,
+      rememberMe,
+      idleTimeoutSeconds: rememberMe ? null : SESSION_IDLE_TIMEOUT_SECONDS,
     },
   };
 }
@@ -440,16 +447,57 @@ export async function verifyActiveSession(
     return null;
   }
 
+  const nowMs = now.getTime();
   const expiresMs = Date.parse(row.expires_at);
-  if (!Number.isFinite(expiresMs) || expiresMs <= now.getTime()) {
+  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
     return null;
+  }
+
+  const lastSeenMs = Date.parse(row.last_seen_at);
+  const isIdleSession =
+    Number.isFinite(lastSeenMs) &&
+    expiresMs - lastSeenMs <= SESSION_IDLE_TIMEOUT_MS + 60_000;
+
+  if (isIdleSession && nowMs - lastSeenMs >= SESSION_IDLE_TIMEOUT_MS) {
+    return null;
+  }
+
+  let effectiveExpiresAt = row.expires_at;
+  if (!Number.isFinite(lastSeenMs) || nowMs - lastSeenMs >= SESSION_TOUCH_INTERVAL_MS) {
+    const nowIso = now.toISOString();
+    try {
+      if (isIdleSession) {
+        effectiveExpiresAt = new Date(nowMs + SESSION_IDLE_TIMEOUT_MS).toISOString();
+        await db
+          .prepare(
+            `UPDATE sessions
+             SET last_seen_at = ?, expires_at = ?
+             WHERE id = ? AND revoked_at IS NULL`,
+          )
+          .bind(nowIso, effectiveExpiresAt, row.id)
+          .run();
+      } else {
+        await db
+          .prepare(
+            `UPDATE sessions
+             SET last_seen_at = ?
+             WHERE id = ? AND revoked_at IS NULL`,
+          )
+          .bind(nowIso, row.id)
+          .run();
+      }
+    } catch {
+      // Never block read/maintenance checks if session touch write fails transiently
+    }
   }
 
   return {
     session: {
       id: row.id,
-      expiresAt: row.expires_at,
+      expiresAt: effectiveExpiresAt,
       createdAt: row.created_at,
+      rememberMe: !isIdleSession,
+      idleTimeoutSeconds: isIdleSession ? SESSION_IDLE_TIMEOUT_SECONDS : null,
     },
     csrfToken: row.csrf_token,
     authVersion: row.auth_version,
@@ -535,11 +583,13 @@ export async function changeOwnerPassword(params: {
   currentPassword: string;
   newPassword: string;
   requestId: string;
+  rememberMe?: boolean;
 }): Promise<
   | { ok: true; sessionToken: string; csrfToken: string; session: SessionInfo }
   | { ok: false; code: "UNAUTHORIZED" | "CONFLICT"; message: string }
 > {
   const { db, currentPassword, newPassword, requestId } = params;
+  const rememberMe = params.rememberMe === true;
   const owner = await db
     .prepare(
       `SELECT id, kdf_algorithm, kdf_iterations, kdf_salt, password_hash, auth_version
@@ -575,10 +625,11 @@ export async function changeOwnerPassword(params: {
   const now = new Date();
   const nowIso = now.toISOString();
   const nextAuthVersion = owner.auth_version + 1;
-  const ttlDays = await readSessionTtlDays(db);
-  const expiresAt = new Date(
-    now.getTime() + ttlDays * 24 * 60 * 60 * 1000,
-  ).toISOString();
+  const expiresAt = rememberMe
+    ? new Date(
+        now.getTime() + (await readSessionTtlDays(db)) * 24 * 60 * 60 * 1000,
+      ).toISOString()
+    : new Date(now.getTime() + SESSION_IDLE_TIMEOUT_MS).toISOString();
 
   const kdf = await hashPassword(newPassword);
   const sessionId = crypto.randomUUID();
@@ -664,6 +715,8 @@ export async function changeOwnerPassword(params: {
       id: sessionId,
       expiresAt,
       createdAt: nowIso,
+      rememberMe,
+      idleTimeoutSeconds: rememberMe ? null : SESSION_IDLE_TIMEOUT_SECONDS,
     },
   };
 }

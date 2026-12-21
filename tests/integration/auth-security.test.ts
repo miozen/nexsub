@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { hashPassword, verifyPassword } from "../../src/domain/auth/password";
 import type { ApiErrorBody, ApiSuccess, SessionStatusData } from "../../src/shared/api";
 import type { WorkerBindings } from "../../src/worker/env";
+import { verifyActiveSession } from "../../src/worker/db/auth";
 import { createApp } from "../../src/worker/http/app";
 
 type D1Migration = Parameters<typeof applyD1Migrations>[1][number];
@@ -437,5 +438,100 @@ describe("Owner Auth, Sessions, CSRF, Rate Limiting, and Recovery (AC-H07 / AC-0
       baseEnv,
     );
     expect(newLoginResp.status).toBe(200);
+  });
+
+  it("issues Session Cookie with 30-minute sliding idle timeout by default and persistent Max-Age cookie when rememberMe is true", async () => {
+    await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+    const app = createApp();
+    const configuredEnv: TestEnv = {
+      ...testEnv,
+      ADMIN_BOOTSTRAP_SECRET: BOOTSTRAP_SECRET,
+    };
+
+    const setupResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/auth/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bootstrapSecret: BOOTSTRAP_SECRET,
+          password: STRONG_PASS_1,
+        }),
+      }),
+      configuredEnv,
+    );
+    expect(setupResp.status).toBe(201);
+    const setupSetCookie = setupResp.headers.get("set-cookie") ?? "";
+    expect(setupSetCookie).not.toContain("Max-Age=");
+
+    // 1. Default login (rememberMe omitted / false) -> Session Cookie + 30 min sliding idle timeout
+    const tempLoginResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: STRONG_PASS_1 }),
+      }),
+      configuredEnv,
+    );
+    expect(tempLoginResp.status).toBe(200);
+    const tempSetCookie = tempLoginResp.headers.get("set-cookie") ?? "";
+    expect(tempSetCookie).toContain("HttpOnly");
+    expect(tempSetCookie).not.toContain("Max-Age=");
+    const tempBody = (await tempLoginResp.json()) as ApiSuccess<SessionStatusData>;
+    expect(tempBody.data.session?.rememberMe).toBe(false);
+    expect(tempBody.data.session?.idleTimeoutSeconds).toBe(1800);
+
+    const tempToken = extractCookiePair(tempSetCookie).split("=")[1] ?? "";
+    const createdMs = Date.parse(tempBody.data.session!.createdAt);
+
+    // Active at +20 min -> stays valid and slides expiration forward
+    const activeAt20 = await verifyActiveSession(
+      testEnv.DB,
+      tempToken,
+      new Date(createdMs + 20 * 60 * 1000),
+    );
+    expect(activeAt20).not.toBeNull();
+    expect(activeAt20?.session.rememberMe).toBe(false);
+
+    // Still active at +40 min (20 min after previous activity)
+    const activeAt40 = await verifyActiveSession(
+      testEnv.DB,
+      tempToken,
+      new Date(createdMs + 40 * 60 * 1000),
+    );
+    expect(activeAt40).not.toBeNull();
+
+    // Idle for 31 min after +40 min (at +71 min) -> automatically expired
+    const expiredAt71 = await verifyActiveSession(
+      testEnv.DB,
+      tempToken,
+      new Date(createdMs + 71 * 60 * 1000),
+    );
+    expect(expiredAt71).toBeNull();
+
+    // 2. Remembered login (rememberMe: true) -> Persistent Max-Age Cookie + survives >30 min idle
+    const remLoginResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: STRONG_PASS_1, rememberMe: true }),
+      }),
+      configuredEnv,
+    );
+    expect(remLoginResp.status).toBe(200);
+    const remSetCookie = remLoginResp.headers.get("set-cookie") ?? "";
+    expect(remSetCookie).toContain("Max-Age=604800");
+    const remBody = (await remLoginResp.json()) as ApiSuccess<SessionStatusData>;
+    expect(remBody.data.session?.rememberMe).toBe(true);
+    expect(remBody.data.session?.idleTimeoutSeconds).toBeNull();
+
+    const remToken = extractCookiePair(remSetCookie).split("=")[1] ?? "";
+    const remCreatedMs = Date.parse(remBody.data.session!.createdAt);
+    const activeAfter2Hours = await verifyActiveSession(
+      testEnv.DB,
+      remToken,
+      new Date(remCreatedMs + 2 * 60 * 60 * 1000),
+    );
+    expect(activeAfter2Hours).not.toBeNull();
+    expect(activeAfter2Hours?.session.rememberMe).toBe(true);
   });
 });

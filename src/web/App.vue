@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { HealthStatusData, SessionStatusData, ThemePreference } from "../shared/api";
 import {
   ApiClientError,
@@ -203,14 +203,73 @@ function handleGlobalEsc(ev: KeyboardEvent): void {
   }
 }
 
+// 30-minute idle auto-logout for non-remembered sessions
+let lastUserActivityAt = Date.now();
+let idleCheckTimer: ReturnType<typeof setInterval> | null = null;
+let idleLogoutInFlight = false;
+const ACTIVITY_EVENTS: Array<keyof WindowEventMap> = [
+  "pointerdown",
+  "keydown",
+  "click",
+  "touchstart",
+  "scroll",
+];
+
+function recordUserActivity(): void {
+  lastUserActivityAt = Date.now();
+}
+
+function checkIdleTimeout(): void {
+  const idleSeconds = session.value?.authenticated
+    ? (session.value.session?.idleTimeoutSeconds ?? null)
+    : null;
+  if (!idleSeconds || idleSeconds <= 0 || idleLogoutInFlight) {
+    return;
+  }
+  if (Date.now() - lastUserActivityAt >= idleSeconds * 1000) {
+    idleLogoutInFlight = true;
+    void handleLogout().finally(() => {
+      idleLogoutInFlight = false;
+    });
+  }
+}
+
+function handleVisibilityChange(): void {
+  if (document.visibilityState === "visible") {
+    checkIdleTimeout();
+  }
+}
+
+watch(
+  () => session.value?.authenticated,
+  (authed) => {
+    if (authed) {
+      lastUserActivityAt = Date.now();
+    }
+  },
+);
+
 onMounted(() => {
   setUnauthorizedHandler(handleUnauthorized);
   window.addEventListener("keydown", handleGlobalEsc);
+  for (const evt of ACTIVITY_EVENTS) {
+    window.addEventListener(evt, recordUserActivity, { passive: true });
+  }
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  idleCheckTimer = setInterval(checkIdleTimeout, 15_000);
   void bootstrap();
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleGlobalEsc);
+  for (const evt of ACTIVITY_EVENTS) {
+    window.removeEventListener(evt, recordUserActivity);
+  }
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
+  if (idleCheckTimer !== null) {
+    clearInterval(idleCheckTimer);
+    idleCheckTimer = null;
+  }
 });
 </script>
 
