@@ -50,6 +50,7 @@ import {
 } from "../telegram/batchSync";
 import { TelegramApiClient } from "../telegram/client";
 import { lookupTelegramMember } from "../telegram/lookup";
+import { handleNexBotInboundRequest } from "../telegram/nexbotGateway";
 import { handleTelegramWebhookRequest } from "../telegram/webhook";
 import { AppHttpError, jsonErrorResponse, successEnvelope } from "./errors";
 import {
@@ -102,6 +103,24 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       successEnvelope({ acknowledged: true, status: res.code }, c.get("requestId")),
       200,
     );
+  });
+
+  // NexBot Unified Gateway Inbound Event Endpoint (HMAC-SHA256 authenticated ONLY; never accepts Web cookies)
+  app.post("/api/v1/nexbot/inbound", async (c) => {
+    const res = await handleNexBotInboundRequest({
+      request: c.req.raw,
+      env: c.env,
+    });
+    if (!res.ok) {
+      return jsonErrorResponse(
+        c,
+        res.httpStatus,
+        res.code,
+        res.message,
+        c.get("requestId"),
+      );
+    }
+    return c.json(res.body, 200);
   });
 
   app.get("/api/v1/telegram/status", async (c) => {

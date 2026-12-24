@@ -3,6 +3,12 @@ import type { TelegramMemberLookupResult } from "../../shared/api";
 import { listTelegramTargets, resolveTelegramCredentials } from "../db/telegram";
 import type { WorkerBindings } from "../env";
 import { TelegramApiClient, type TelegramTransport } from "./client";
+import {
+  isNexBotGatewayMode,
+  NexBotGatewayAdapter,
+  resolveNexBotCarRouteKey,
+  type GatewayFetchFn,
+} from "./nexbotGateway";
 
 export interface LookupTelegramMemberParams {
   db: D1Database;
@@ -10,6 +16,7 @@ export interface LookupTelegramMemberParams {
   tgUserId: string;
   chatId?: string | null;
   transport?: TelegramTransport;
+  gatewayFetch?: GatewayFetchFn;
 }
 
 export type LookupTelegramMemberOutcome =
@@ -81,9 +88,13 @@ export async function lookupTelegramMember(
         }
       : null;
 
-  // 3. 如已配置 Bot，则调用 getChatMember 在已绑定的合租群中核实实时昵称
-  const creds = await resolveTelegramCredentials(params.db, params.env);
-  const botConfigured = Boolean(creds.botToken);
+  // 3. 如处于 NexBot 网关模式则通过 NexBot `/api/gw/v1/targets/lookup-member` 核实；否则直连 Bot API
+  const useGateway = isNexBotGatewayMode(params.env);
+  const creds = useGateway ? { botToken: null } : await resolveTelegramCredentials(params.db, params.env);
+  const gatewayAdapter = useGateway
+    ? new NexBotGatewayAdapter({ env: params.env, gatewayFetch: params.gatewayFetch })
+    : null;
+  const botConfigured = useGateway ? Boolean(gatewayAdapter?.isConfigured()) : Boolean(creds.botToken);
 
   let found = false;
   let inGroup = false;
@@ -93,7 +104,30 @@ export async function lookupTelegramMember(
   let tgDisplayName = "";
   let tgUsername: string | null = null;
 
-  if (creds.botToken) {
+  if (gatewayAdapter && gatewayAdapter.isConfigured()) {
+    const cars = await params.db
+      .prepare(`SELECT id, title FROM cars ORDER BY created_at DESC LIMIT 15`)
+      .all<{ id: string; title: string }>();
+    for (const car of cars.results) {
+      const res = await gatewayAdapter.lookupMember({
+        tgUserId,
+        routeKey: resolveNexBotCarRouteKey(car.id),
+      });
+      if (!res.ok) continue;
+      const memberStatus = res.status;
+      const displayName = [res.user.firstName, res.user.lastName].filter(Boolean).join(" ").trim();
+      const username = res.user.username ? res.user.username.replace(/^@/, "") : null;
+      const currentlyInGroup = memberStatus !== "left" && memberStatus !== "kicked";
+      found = true;
+      inGroup = currentlyInGroup;
+      status = memberStatus;
+      matchedChatId = resolveNexBotCarRouteKey(car.id);
+      matchedChatTitle = car.title;
+      tgDisplayName = displayName;
+      tgUsername = username;
+      if (currentlyInGroup) break;
+    }
+  } else if (creds.botToken) {
     const targets = await listTelegramTargets(params.db);
     // 按 chatId 去重（同一群可能有多个话题，getChatMember 只需按群查一次）
     const uniqueChats = new Map<string, string>();
