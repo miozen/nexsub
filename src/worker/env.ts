@@ -16,6 +16,13 @@ export interface WorkerBindings {
   TELEGRAM_CREDENTIALS_KEY?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_API_BASE_URL?: string;
+  TELEGRAM_GATEWAY_MODE?: "direct" | "nexbot";
+  NEXBOT_SERVICE?: Fetcher;
+  NEXBOT_API_BASE_URL?: string;
+  NEXBOT_SERVICE_KEY?: string;
+  NEXBOT_API_TOKEN?: string;
+  NEXBOT_CALLBACK_SECRET?: string;
+  NEXBOT_ADMIN_ROUTE_KEY?: string;
   BACKUP_ENCRYPTION_KEY?: string;
 }
 

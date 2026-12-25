@@ -30,6 +30,39 @@ export function updateTelegramSettingsApi(
   });
 }
 
+export interface NexBotGatewayConfigView {
+  mode: "direct" | "nexbot";
+  apiBaseUrl: string;
+  serviceKey: string;
+  apiTokenConfigured: boolean;
+  apiTokenHint: string | null;
+  callbackSecretConfigured: boolean;
+  callbackSecretHint: string | null;
+  adminRouteKey: string;
+  source: "db" | "env" | "none";
+  hasServiceBinding: boolean;
+  warning: string | null;
+}
+
+export function getNexBotGatewayConfigApi(): Promise<NexBotGatewayConfigView> {
+  return requestJson<NexBotGatewayConfigView>("/api/v1/telegram/nexbot-config");
+}
+
+export function saveNexBotGatewayConfigApi(input: {
+  mode?: "direct" | "nexbot";
+  apiBaseUrl?: string;
+  serviceKey?: string;
+  apiToken?: string;
+  callbackSecret?: string;
+  adminRouteKey?: string;
+  clearSecrets?: boolean;
+}): Promise<NexBotGatewayConfigView> {
+  return requestJson<NexBotGatewayConfigView>("/api/v1/telegram/nexbot-config", {
+    method: "PUT",
+    body: input,
+  });
+}
+
 export function saveTelegramCredentialsApi(input: {
   botToken?: string;
   adminTgUserId?: string;

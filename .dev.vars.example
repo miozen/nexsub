@@ -20,3 +20,11 @@ EXPECTED_SCHEMA_VERSION=12
 
 # Optional independent stable key for page-managed Telegram credentials (at least 32 random characters).
 # TELEGRAM_CREDENTIALS_KEY=
+
+# NB-06 NexBot Unified Gateway Mode ("direct" default | "nexbot")
+# TELEGRAM_GATEWAY_MODE=direct
+# NEXBOT_API_BASE_URL=https://nexbot.miozen.workers.dev
+# NEXBOT_SERVICE_KEY=nexsub
+# NEXBOT_API_TOKEN=
+# NEXBOT_CALLBACK_SECRET=
+# NEXBOT_ADMIN_ROUTE_KEY=nexsub.admin.dm
