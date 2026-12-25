@@ -10,6 +10,7 @@ import type {
   SanitizedDiagnosticsSummary,
 } from "../../shared/api";
 import { resolveRuntimeConfig, type WorkerBindings } from "../env";
+import { resolveNexBotGatewayRuntimeConfig } from "../telegram/nexbotGateway";
 import { prepareAuditStatement } from "./audit";
 import { isOwnerInitialized } from "./auth";
 import { readInstallationState } from "./installation";
@@ -678,16 +679,24 @@ export async function buildSanitizedDiagnosticsSummary(
   env: WorkerBindings,
 ): Promise<SanitizedDiagnosticsSummary> {
   const runtime = resolveRuntimeConfig(env);
-  const [install, initialized, tgCfg, outboxCounts, jobRuns, audits] = await Promise.all([
+  const [install, initialized, tgCfg, gwCfg, outboxCounts, jobRuns, audits] = await Promise.all([
     readInstallationState(db),
     isOwnerInitialized(db),
     readTelegramConfig(db, env),
+    resolveNexBotGatewayRuntimeConfig(db, env),
     getOutboxCounts(db),
     listJobRuns(db, 10),
     listAuditEvents(db, { limit: 20 }),
   ]);
 
   const inst = install.status === "connected" ? install.installation : null;
+  const isNexBotMode = gwCfg.mode === "nexbot";
+  const telegramSecretsConfigured = isNexBotMode
+    ? Boolean((env.NEXBOT_SERVICE || gwCfg.apiBaseUrl) && gwCfg.apiToken && gwCfg.callbackSecret.length >= 16)
+    : tgCfg.botTokenConfigured && tgCfg.webhookSecretConfigured;
+  const adminTelegramBound = isNexBotMode
+    ? Boolean(gwCfg.adminRouteKey && (env.NEXBOT_SERVICE || gwCfg.apiBaseUrl) && gwCfg.apiToken)
+    : tgCfg.adminBound;
 
   return {
     exportedAt: new Date().toISOString(),
@@ -699,9 +708,8 @@ export async function buildSanitizedDiagnosticsSummary(
     maintenanceMode: inst?.maintenanceMode ?? false,
     automationPaused: inst?.automationPaused ?? false,
     initialized,
-    telegramSecretsConfigured:
-      tgCfg.botTokenConfigured && tgCfg.webhookSecretConfigured,
-    adminTelegramBound: tgCfg.adminBound,
+    telegramSecretsConfigured,
+    adminTelegramBound,
     outboxCounts,
     recentJobRuns: jobRuns,
     recentAuditErrors: audits,

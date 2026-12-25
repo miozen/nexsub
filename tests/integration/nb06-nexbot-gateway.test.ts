@@ -318,5 +318,167 @@ describe("NB-06 Integration: NexSub <-> NexBot Gateway Mode, HMAC Inbound, Dupli
       expect(lookupRes.result.inGroup).toBe(true);
       expect(lookupRes.result.tgUsername).toBe("alice_live");
     }
+
+    // 7. Manual admin HTTP endpoints work in nexbot mode without any direct Bot Token
+    const loginRes = await app.fetch(
+      new Request("https://nexsub.local/api/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: "NexSub#Owner2026!" }),
+      }),
+      gwEnv,
+    );
+    expect(loginRes.status).toBe(200);
+    const setCookies = loginRes.headers.getSetCookie?.() ?? [loginRes.headers.get("set-cookie") ?? ""];
+    const cookieHeader = setCookies.map((c) => c.split(";")[0]).filter(Boolean).join("; ");
+    const loginJson = (await loginRes.json()) as { data?: { csrfToken?: string } };
+    const csrfToken = loginJson.data?.csrfToken ?? "";
+    expect(csrfToken.length).toBeGreaterThan(0);
+
+    const adminHeaders = {
+      "Content-Type": "application/json",
+      Cookie: cookieHeader,
+      "X-CSRF-Token": csrfToken,
+    };
+
+    const httpGwCalls: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
+    const gwEnvWithBinding: TestEnv = {
+      ...gwEnv,
+      NEXBOT_SERVICE: {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = init?.method ?? "GET";
+          const body =
+            typeof init?.body === "string"
+              ? (JSON.parse(init.body) as Record<string, unknown>)
+              : null;
+          httpGwCalls.push({ url, method, body });
+          if (url.includes("/api/v1/health")) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                data: { status: "ok", activeBot: { username: "nexbot_main" } },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: { jobId: "job_http_1", status: "pending", replayed: false },
+            }),
+            { status: 202, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      } as unknown as Fetcher,
+    };
+
+    // Create a target group
+    const createTargetRes = await app.fetch(
+      new Request("https://nexsub.local/api/v1/telegram/targets", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ chatId: "-100999888", title: "测试合租群" }),
+      }),
+      gwEnvWithBinding,
+    );
+    expect(createTargetRes.status).toBe(201);
+    const createdTarget = (await createTargetRes.json()) as { data: { targetId: string } };
+    const targetId = createdTarget.data.targetId;
+
+    // 7a. send-register via NexBot gateway
+    const regRes = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/telegram/targets/${targetId}/send-register`, {
+        method: "POST",
+        headers: adminHeaders,
+      }),
+      gwEnvWithBinding,
+    );
+    expect(regRes.status).toBe(200);
+    expect(httpGwCalls.at(-1)?.body?.targetChatId).toBe("-100999888");
+    const regButtons = httpGwCalls.at(-1)?.body?.buttons as Array<Array<{ action: string }>>;
+    expect(regButtons?.[0]?.[0]?.action).toBe("register_member");
+
+    // 7b. car notification test-send via NexBot gateway
+    const carTestRes = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/cars/${car.carId}/notification-config/test-send`, {
+        method: "POST",
+        headers: adminHeaders,
+      }),
+      gwEnvWithBinding,
+    );
+    expect(carTestRes.status).toBe(200);
+    expect(httpGwCalls.at(-1)?.body?.routeKey).toBe("nexsub.admin.dm");
+
+    // 7c. message-templates test-send via NexBot gateway
+    const tplTestRes = await app.fetch(
+      new Request("https://nexsub.local/api/v1/message-templates/test-send", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      }),
+      gwEnvWithBinding,
+    );
+    expect(tplTestRes.status).toBe(200);
+    expect(httpGwCalls.at(-1)?.body?.routeKey).toBe("nexsub.admin.dm");
+
+    // 7d. manual bill-batch send-telegram via NexBot gateway
+    const manualBatchRes = await app.fetch(
+      new Request(`https://nexsub.local/api/v1/bill-batches/${billRow!.batch_id}/send-telegram`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      }),
+      gwEnvWithBinding,
+    );
+    expect(manualBatchRes.status).toBe(200);
+
+    // 7e. diagnostics via NexBot gateway
+    const diagRes = await app.fetch(
+      new Request("https://nexsub.local/api/v1/telegram/diagnostics", {
+        method: "POST",
+        headers: adminHeaders,
+      }),
+      gwEnvWithBinding,
+    );
+    expect(diagRes.status).toBe(200);
+    const diagJson = (await diagRes.json()) as {
+      data: { botReachable: boolean; botUsername: string | null; issues: string[] };
+    };
+    expect(diagJson.data.botReachable).toBe(true);
+    expect(diagJson.data.botUsername).toBe("nexbot_main");
+    expect(diagJson.data.issues).toEqual([]);
+
+    // 7f. ops diagnostics-summary reflects NexBot gateway readiness
+    const opsSummaryRes = await app.fetch(
+      new Request("https://nexsub.local/api/v1/ops/diagnostics-summary", {
+        method: "GET",
+        headers: adminHeaders,
+      }),
+      gwEnvWithBinding,
+    );
+    expect(opsSummaryRes.status).toBe(200);
+    const opsJson = (await opsSummaryRes.json()) as {
+      data: { telegramSecretsConfigured: boolean; adminTelegramBound: boolean };
+    };
+    expect(opsJson.data.telegramSecretsConfigured).toBe(true);
+    expect(opsJson.data.adminTelegramBound).toBe(true);
+
+    // 7g. manual backup send-telegram uploads media and dispatches document via NexBot gateway
+    httpGwCalls.length = 0;
+    const backupRes = await app.fetch(
+      new Request("https://nexsub.local/api/v1/backups/send-telegram", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      }),
+      gwEnvWithBinding,
+    );
+    expect(backupRes.status).toBe(200);
+    expect(httpGwCalls.some((c) => c.method === "PUT" && c.url.includes("/api/gw/v1/media/"))).toBe(true);
+    const backupDispatch = httpGwCalls.find((c) => c.url.includes("/api/gw/v1/messages/dispatch"));
+    expect(backupDispatch?.body?.routeKey).toBe("nexsub.admin.dm");
+    const backupMedia = (backupDispatch?.body?.content as { media?: Array<{ type: string }> })?.media;
+    expect(backupMedia?.[0]?.type).toBe("document");
   });
 });

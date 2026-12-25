@@ -140,6 +140,20 @@ const previewResult = ref<RenderedBatchPreview | null>(null);
 const previewLoading = ref(false);
 let previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
+const isNexBotMode = computed(() => nexbotConfig.value?.mode === "nexbot");
+const isNexBotReady = computed(() =>
+  Boolean(
+    nexbotConfig.value?.mode === "nexbot" &&
+      nexbotConfig.value.apiTokenConfigured &&
+      (nexbotConfig.value.hasServiceBinding || Boolean(nexbotConfig.value.apiBaseUrl)),
+  ),
+);
+const isAdminDmReady = computed(() =>
+  isNexBotMode.value
+    ? Boolean(isNexBotReady.value && nexbotConfig.value?.adminRouteKey)
+    : Boolean(statusData.value?.config.adminBound),
+);
+
 const targetMap = computed(() => {
   const m = new Map<string, TelegramTargetItem>();
   for (const t of targets.value) m.set(t.id, t);
@@ -1070,36 +1084,64 @@ onBeforeUnmount(() => {
     <!-- 状态摘要 KPI -->
     <div v-if="statusData" class="kpi-grid">
       <div class="kpi-card">
-        <span class="kpi-label">机器人状态</span>
+        <span class="kpi-label">{{ isNexBotMode ? "消息通道（NexBot 网关）" : "机器人状态" }}</span>
         <div class="kpi-value">
           <span
+            v-if="isNexBotMode"
+            :class="isNexBotReady ? 'badge badge-ok' : 'badge badge-degraded'"
+          >
+            {{ isNexBotReady ? "网关已就绪" : "网关待配置" }}
+          </span>
+          <span
+            v-else
             :class="statusData.config.botTokenConfigured ? 'badge badge-ok' : 'badge badge-muted'"
           >
             {{ statusData.config.botTokenConfigured ? "已配置" : "未配置" }}
           </span>
         </div>
         <span class="kpi-sub">
-          {{
-            statusData.config.botTokenConfigured
-              ? `${statusData.config.botUsername ? "@" + statusData.config.botUsername + " · " : ""}${statusData.config.webhookSecretConfigured ? "回调正常" : "回调待配置"}`
-              : "未配置时仍可纯后台使用"
-          }}
+          <template v-if="isNexBotMode">
+            {{
+              nexbotConfig?.hasServiceBinding
+                ? "Worker 内部直连"
+                : nexbotConfig?.apiBaseUrl || "未填写网关地址"
+            }}
+            · {{ nexbotConfig?.callbackSecretConfigured ? "回调已签" : "回调待配" }}
+          </template>
+          <template v-else>
+            {{
+              statusData.config.botTokenConfigured
+                ? `${statusData.config.botUsername ? "@" + statusData.config.botUsername + " · " : ""}${statusData.config.webhookSecretConfigured ? "回调正常" : "回调待配置"}`
+                : "未配置时仍可纯后台使用"
+            }}
+          </template>
         </span>
       </div>
 
       <div class="kpi-card">
         <span class="kpi-label">管理员私聊</span>
         <div class="kpi-value">
-          <span :class="statusData.config.adminBound ? 'badge badge-ok' : 'badge badge-muted'">
+          <span
+            v-if="isNexBotMode"
+            :class="isAdminDmReady ? 'badge badge-ok' : 'badge badge-muted'"
+          >
+            {{ isAdminDmReady ? "经网关路由" : "未就绪" }}
+          </span>
+          <span v-else :class="statusData.config.adminBound ? 'badge badge-ok' : 'badge badge-muted'">
             {{ statusData.config.adminBound ? "已绑定" : "未绑定" }}
           </span>
         </div>
         <span class="kpi-sub">
-          {{
-            statusData.config.adminBound
-              ? `ID ${statusData.config.adminTgUserId}`
-              : "点击下方「配置机器人」直接绑定"
-          }}
+          <template v-if="isNexBotMode">
+            路由：{{ nexbotConfig?.adminRouteKey || "nexsub.admin.dm" }}
+          </template>
+          <template v-else>
+            {{
+              statusData.config.adminBound
+                ? `ID ${statusData.config.adminTgUserId}`
+                : "点击下方「配置机器人」直接绑定"
+            }}
+          </template>
         </span>
       </div>
 
@@ -1412,8 +1454,14 @@ onBeforeUnmount(() => {
               <button
                 class="button button-small button-ghost"
                 type="button"
-                :disabled="saving || props.maintenanceMode || !statusData?.config.adminBound"
-                :title="statusData?.config.adminBound ? '发送到管理员私聊预览（含二维码，不发群）' : '请先绑定管理员 Telegram 私聊'"
+                :disabled="saving || props.maintenanceMode || !isAdminDmReady"
+                :title="
+                  isAdminDmReady
+                    ? '发送到管理员私聊预览（含二维码，不发群）'
+                    : isNexBotMode
+                      ? '请先完善 NexBot 网关配置'
+                      : '请先绑定管理员 Telegram 私聊'
+                "
                 @click="handleTestSendCar(car)"
               >
                 发送测试

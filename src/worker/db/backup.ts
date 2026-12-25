@@ -24,6 +24,11 @@ import type {
 } from "../../shared/api";
 import type { WorkerBindings } from "../env";
 import { TelegramApiClient, type TelegramTransport } from "../telegram/client";
+import {
+  NexBotGatewayAdapter,
+  resolveNexBotGatewayRuntimeConfig,
+  type GatewayFetchFn,
+} from "../telegram/nexbotGateway";
 import { prepareAuditStatement } from "./audit";
 import { verifyOwnerCurrentPassword } from "./auth";
 import { readInstallationState } from "./installation";
@@ -254,13 +259,25 @@ export async function updateBackupScheduleConfig(params: {
   | { ok: false; code: "UNPROCESSABLE_ENTITY"; message: string }
 > {
   if (params.autoBackupEnabled) {
-    const tg = await readTelegramConfig(params.db, params.env);
-    if (!tg.botTokenConfigured || !tg.adminBound || !tg.adminPrivateChatId) {
-      return {
-        ok: false,
-        code: "UNPROCESSABLE_ENTITY",
-        message: "启用自动 Telegram 备份前，必须先配置 Bot Token 并绑定单管理员私聊。",
-      };
+    const gwCfg = await resolveNexBotGatewayRuntimeConfig(params.db, params.env);
+    if (gwCfg.mode === "nexbot") {
+      const adapter = new NexBotGatewayAdapter({ env: params.env, resolvedConfig: gwCfg });
+      if (!adapter.isConfigured() || !gwCfg.adminRouteKey) {
+        return {
+          ok: false,
+          code: "UNPROCESSABLE_ENTITY",
+          message: "启用自动 Telegram 备份前，请先完善 NexBot 网关地址、API Token 与管理员私聊路由键。",
+        };
+      }
+    } else {
+      const tg = await readTelegramConfig(params.db, params.env);
+      if (!tg.botTokenConfigured || !tg.adminBound || !tg.adminPrivateChatId) {
+        return {
+          ok: false,
+          code: "UNPROCESSABLE_ENTITY",
+          message: "启用自动 Telegram 备份前，必须先配置 Bot Token 并绑定单管理员私聊。",
+        };
+      }
     }
   }
 
@@ -495,11 +512,128 @@ export async function sendEncryptedBackupToAdminDm(params: {
   backupKind: "auto_telegram_dm" | "manual_download";
   keyPassphrase?: string;
   transport?: TelegramTransport;
+  gatewayFetch?: GatewayFetchFn;
   requestId: string;
 }): Promise<
   | { ok: true; backupId: string; messageId: string }
   | { ok: false; code: "UNPROCESSABLE_ENTITY" | "INTERNAL_ERROR"; message: string }
 > {
+  const gwCfg = await resolveNexBotGatewayRuntimeConfig(params.db, params.env);
+  if (gwCfg.mode === "nexbot") {
+    const adapter = new NexBotGatewayAdapter({
+      env: params.env,
+      resolvedConfig: gwCfg,
+      gatewayFetch: params.gatewayFetch,
+    });
+    if (!adapter.isConfigured() || !adapter.adminRouteKey) {
+      return {
+        ok: false,
+        code: "UNPROCESSABLE_ENTITY",
+        message: "尚未配置 NexBot 网关地址、API Token 或管理员私聊路由键。",
+      };
+    }
+
+    const exported = await createEncryptedBackupSnapshot({
+      db: params.db,
+      env: params.env,
+      backupKind: params.backupKind === "auto_telegram_dm" ? "auto_telegram_dm" : "manual_download",
+      keyPassphrase: params.keyPassphrase,
+      requestId: params.requestId,
+    });
+    if (!exported.ok) {
+      return {
+        ok: false,
+        code: exported.code === "BAD_INPUT" ? "UNPROCESSABLE_ENTITY" : exported.code,
+        message: exported.message,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const mediaKey = `nexsub:backup:${exported.backupId}`;
+    const uploadRes = await adapter.uploadMedia({
+      mediaKey,
+      bytes: exported.encryptedBytes,
+      contentType: "application/octet-stream",
+      filename: exported.filename,
+      retention: "ephemeral",
+    });
+
+    if (!uploadRes.ok) {
+      const errText = uploadRes.detail;
+      await params.db.batch([
+        params.db
+          .prepare(
+            `UPDATE backup_records
+             SET delivery_status = 'failed', error_message = ?
+             WHERE id = ?`,
+          )
+          .bind(errText, exported.backupId),
+        params.db
+          .prepare(
+            `UPDATE backup_schedule_config SET last_status = ?, updated_at = ? WHERE id = 1`,
+          )
+          .bind(`failed: ${errText}`.slice(0, 200), nowIso),
+      ]);
+      return {
+        ok: false,
+        code: "INTERNAL_ERROR",
+        message: `NexBot 网关上传备份失败（未标记成功）：${errText}`,
+      };
+    }
+
+    const caption = `${exported.encrypted ? "🔐 NexSub 加密全量备份" : "📦 NexSub 全量备份"} (${exported.manifest.snapshotAt.slice(0, 10)}, schema v${exported.manifest.schemaVersion})`;
+    const sendRes = await adapter.dispatchMessage({
+      idempotencyKey: `nexsub:backup:${exported.backupId}`,
+      routeKey: adapter.adminRouteKey,
+      mode: "create",
+      text: caption,
+      parseMode: "HTML",
+      media: [{ type: "document", mediaKey }],
+    });
+
+    if (!sendRes.ok) {
+      const errText = sendRes.detail;
+      await params.db.batch([
+        params.db
+          .prepare(
+            `UPDATE backup_records
+             SET delivery_status = 'failed', error_message = ?
+             WHERE id = ?`,
+          )
+          .bind(errText, exported.backupId),
+        params.db
+          .prepare(
+            `UPDATE backup_schedule_config SET last_status = ?, updated_at = ? WHERE id = 1`,
+          )
+          .bind(`failed: ${errText}`.slice(0, 200), nowIso),
+      ]);
+      return {
+        ok: false,
+        code: "INTERNAL_ERROR",
+        message: `NexBot 网关发送备份失败（未标记成功）：${errText}`,
+      };
+    }
+
+    await params.db.batch([
+      params.db
+        .prepare(`UPDATE backup_records SET delivery_status = 'sent' WHERE id = ?`)
+        .bind(exported.backupId),
+      params.db
+        .prepare(
+          `UPDATE backup_schedule_config
+           SET last_sent_at = ?, last_status = 'sent', updated_at = ?
+           WHERE id = 1`,
+        )
+        .bind(nowIso, nowIso),
+    ]);
+
+    return {
+      ok: true,
+      backupId: exported.backupId,
+      messageId: sendRes.data?.jobId ?? "nexbot_queued",
+    };
+  }
+
   const [creds, tgCfg] = await Promise.all([
     resolveTelegramCredentials(params.db, params.env),
     readTelegramConfig(params.db, params.env),
