@@ -4,9 +4,9 @@ import { listTelegramTargets, resolveTelegramCredentials } from "../db/telegram"
 import type { WorkerBindings } from "../env";
 import { TelegramApiClient, type TelegramTransport } from "./client";
 import {
-  isNexBotGatewayMode,
   NexBotGatewayAdapter,
   resolveNexBotCarRouteKey,
+  resolveNexBotGatewayRuntimeConfig,
   type GatewayFetchFn,
 } from "./nexbotGateway";
 
@@ -89,10 +89,15 @@ export async function lookupTelegramMember(
       : null;
 
   // 3. 如处于 NexBot 网关模式则通过 NexBot `/api/gw/v1/targets/lookup-member` 核实；否则直连 Bot API
-  const useGateway = isNexBotGatewayMode(params.env);
+  const gwCfg = await resolveNexBotGatewayRuntimeConfig(params.db, params.env);
+  const useGateway = gwCfg.mode === "nexbot";
   const creds = useGateway ? { botToken: null } : await resolveTelegramCredentials(params.db, params.env);
   const gatewayAdapter = useGateway
-    ? new NexBotGatewayAdapter({ env: params.env, gatewayFetch: params.gatewayFetch })
+    ? new NexBotGatewayAdapter({
+        env: params.env,
+        resolvedConfig: gwCfg,
+        gatewayFetch: params.gatewayFetch,
+      })
     : null;
   const botConfigured = useGateway ? Boolean(gatewayAdapter?.isConfigured()) : Boolean(creds.botToken);
 

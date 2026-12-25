@@ -18,8 +18,8 @@ import { syncBillBatchToTelegram } from "../telegram/batchSync";
 import { TelegramApiClient, type TelegramTransport } from "../telegram/client";
 import {
   dispatchOutboxRowViaNexBot,
-  isNexBotGatewayMode,
   NexBotGatewayAdapter,
+  resolveNexBotGatewayRuntimeConfig,
   type GatewayFetchFn,
 } from "../telegram/nexbotGateway";
 
@@ -64,9 +64,14 @@ export async function processOutboxQueue(params: {
     skipped: 0,
   };
 
-  const useGateway = isNexBotGatewayMode(params.env);
+  const gwCfg = await resolveNexBotGatewayRuntimeConfig(params.db, params.env);
+  const useGateway = gwCfg.mode === "nexbot";
   const gatewayAdapter = useGateway
-    ? new NexBotGatewayAdapter({ env: params.env, gatewayFetch: params.gatewayFetch })
+    ? new NexBotGatewayAdapter({
+        env: params.env,
+        resolvedConfig: gwCfg,
+        gatewayFetch: params.gatewayFetch,
+      })
     : null;
 
   let token: string | null = null;

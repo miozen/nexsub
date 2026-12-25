@@ -10,6 +10,9 @@ import { getQrAssetBinary } from "../db/accounts";
 import { checkDatabaseWriteGate, fenceBusinessWrites } from "../db/installation";
 import { reviewPaymentClaim, submitPaymentClaim } from "../db/settlements";
 import {
+  decryptSecretText,
+  encryptSecretText,
+  maskBotToken,
   readCarNotificationConfig,
   readMessageTemplate,
   readNotificationRules,
@@ -36,12 +39,290 @@ export function isNexBotGatewayMode(env: WorkerBindings | undefined): boolean {
   return env?.TELEGRAM_GATEWAY_MODE?.trim().toLowerCase() === "nexbot";
 }
 
+export interface ResolvedNexBotGatewayConfig {
+  mode: "direct" | "nexbot";
+  apiBaseUrl: string;
+  serviceKey: string;
+  apiToken: string;
+  apiTokenHint: string | null;
+  callbackSecret: string;
+  callbackSecretHint: string | null;
+  adminRouteKey: string;
+  source: "db" | "env" | "none";
+  warning: string | null;
+}
+
+export interface NexBotGatewayConfigView {
+  mode: "direct" | "nexbot";
+  apiBaseUrl: string;
+  serviceKey: string;
+  apiTokenConfigured: boolean;
+  apiTokenHint: string | null;
+  callbackSecretConfigured: boolean;
+  callbackSecretHint: string | null;
+  adminRouteKey: string;
+  source: "db" | "env" | "none";
+  hasServiceBinding: boolean;
+  warning: string | null;
+}
+
+interface NexBotGatewayConfigRow {
+  mode: string;
+  api_base_url: string | null;
+  service_key: string | null;
+  api_token_enc: string | null;
+  api_token_hint: string | null;
+  callback_secret_enc: string | null;
+  callback_secret_hint: string | null;
+  admin_route_key: string | null;
+}
+
+async function ensureNexBotGatewayConfigTable(db: D1Database): Promise<void> {
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS nexbot_gateway_config (
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         mode TEXT NOT NULL DEFAULT 'direct',
+         api_base_url TEXT,
+         service_key TEXT,
+         api_token_enc TEXT,
+         api_token_hint TEXT,
+         callback_secret_enc TEXT,
+         callback_secret_hint TEXT,
+         admin_route_key TEXT,
+         updated_at TEXT NOT NULL
+       )`,
+    )
+    .run();
+}
+
+export async function resolveNexBotGatewayRuntimeConfig(
+  db: D1Database | undefined,
+  env: WorkerBindings,
+): Promise<ResolvedNexBotGatewayConfig> {
+  let row: NexBotGatewayConfigRow | null = null;
+  if (db) {
+    try {
+      row = await db
+        .prepare(`SELECT * FROM nexbot_gateway_config WHERE id = 1 LIMIT 1`)
+        .first<NexBotGatewayConfigRow>();
+    } catch {
+      // Table not created yet
+    }
+  }
+
+  const dbToken = row?.api_token_enc ? await decryptSecretText(env, row.api_token_enc) : null;
+  const dbCallback = row?.callback_secret_enc
+    ? await decryptSecretText(env, row.callback_secret_enc)
+    : null;
+
+  const envMode: "direct" | "nexbot" = isNexBotGatewayMode(env) ? "nexbot" : "direct";
+  const envBase = env.NEXBOT_API_BASE_URL?.trim().replace(/\/+$/, "") ?? "";
+  const envSvcKey = env.NEXBOT_SERVICE_KEY?.trim() || "nexsub";
+  const envToken = env.NEXBOT_API_TOKEN?.trim() ?? "";
+  const envCallback = env.NEXBOT_CALLBACK_SECRET?.trim() ?? "";
+  const envAdminRoute = resolveNexBotAdminRouteKey(env);
+
+  const hasDbRow = Boolean(row);
+  const mode: "direct" | "nexbot" = hasDbRow
+    ? row?.mode === "nexbot"
+      ? "nexbot"
+      : "direct"
+    : envMode;
+  const apiBaseUrl = (row?.api_base_url?.trim() || envBase).replace(/\/+$/, "");
+  const serviceKey = row?.service_key?.trim() || envSvcKey;
+  const apiToken = dbToken ?? envToken;
+  const callbackSecret = dbCallback ?? envCallback;
+  const adminRouteKey = row?.admin_route_key?.trim() || envAdminRoute;
+
+  const warning =
+    (row?.api_token_enc && !dbToken) || (row?.callback_secret_enc && !dbCallback)
+      ? "后台保存的 NexBot 密钥无法解密，请检查 TELEGRAM_CREDENTIALS_KEY 并重新保存。"
+      : null;
+
+  const source: "db" | "env" | "none" = hasDbRow
+    ? "db"
+    : envMode === "nexbot" || envBase || envToken || envCallback
+      ? "env"
+      : "none";
+
+  return {
+    mode,
+    apiBaseUrl,
+    serviceKey,
+    apiToken,
+    apiTokenHint: dbToken
+      ? row?.api_token_hint ?? maskBotToken(dbToken)
+      : envToken
+        ? maskBotToken(envToken)
+        : null,
+    callbackSecret,
+    callbackSecretHint: dbCallback
+      ? row?.callback_secret_hint ?? maskBotToken(dbCallback)
+      : envCallback
+        ? maskBotToken(envCallback)
+        : null,
+    adminRouteKey,
+    source,
+    warning,
+  };
+}
+
+export function toNexBotGatewayConfigView(
+  cfg: ResolvedNexBotGatewayConfig,
+  env: WorkerBindings,
+): NexBotGatewayConfigView {
+  return {
+    mode: cfg.mode,
+    apiBaseUrl: cfg.apiBaseUrl,
+    serviceKey: cfg.serviceKey,
+    apiTokenConfigured: cfg.apiToken.length > 0,
+    apiTokenHint: cfg.apiTokenHint,
+    callbackSecretConfigured: cfg.callbackSecret.length > 0,
+    callbackSecretHint: cfg.callbackSecretHint,
+    adminRouteKey: cfg.adminRouteKey,
+    source: cfg.source,
+    hasServiceBinding: Boolean(env.NEXBOT_SERVICE),
+    warning: cfg.warning,
+  };
+}
+
+export async function saveNexBotGatewayConfig(params: {
+  db: D1Database;
+  env: WorkerBindings;
+  mode?: "direct" | "nexbot";
+  apiBaseUrl?: string;
+  serviceKey?: string;
+  apiToken?: string;
+  callbackSecret?: string;
+  adminRouteKey?: string;
+  clearSecrets?: boolean;
+}): Promise<NexBotGatewayConfigView> {
+  await ensureNexBotGatewayConfigTable(params.db);
+  const existingRow = await params.db
+    .prepare(`SELECT * FROM nexbot_gateway_config WHERE id = 1 LIMIT 1`)
+    .first<NexBotGatewayConfigRow>();
+
+  const nextMode: "direct" | "nexbot" =
+    params.mode === "nexbot" || params.mode === "direct"
+      ? params.mode
+      : existingRow?.mode === "nexbot"
+        ? "nexbot"
+        : isNexBotGatewayMode(params.env)
+          ? "nexbot"
+          : "direct";
+
+  const nextBaseUrl =
+    params.apiBaseUrl !== undefined
+      ? params.apiBaseUrl.trim().replace(/\/+$/, "")
+      : existingRow?.api_base_url ?? "";
+  if (nextBaseUrl && !/^https?:\/\//i.test(nextBaseUrl)) {
+    throw new Error("NexBot 网关地址须以 http:// 或 https:// 开头。");
+  }
+
+  const nextServiceKey =
+    params.serviceKey !== undefined
+      ? params.serviceKey.trim() || "nexsub"
+      : existingRow?.service_key || "nexsub";
+  const nextAdminRouteKey =
+    params.adminRouteKey !== undefined
+      ? params.adminRouteKey.trim() || "nexsub.admin.dm"
+      : existingRow?.admin_route_key || "nexsub.admin.dm";
+
+  let nextTokenEnc = existingRow?.api_token_enc ?? null;
+  let nextTokenHint = existingRow?.api_token_hint ?? null;
+  let nextCbEnc = existingRow?.callback_secret_enc ?? null;
+  let nextCbHint = existingRow?.callback_secret_hint ?? null;
+
+  if (params.clearSecrets) {
+    nextTokenEnc = null;
+    nextTokenHint = null;
+    nextCbEnc = null;
+    nextCbHint = null;
+  } else {
+    const cleanToken = params.apiToken?.trim() ?? "";
+    if (cleanToken) {
+      nextTokenEnc = await encryptSecretText(params.env, cleanToken);
+      nextTokenHint = maskBotToken(cleanToken);
+    }
+    const cleanCb = params.callbackSecret?.trim() ?? "";
+    if (cleanCb) {
+      nextCbEnc = await encryptSecretText(params.env, cleanCb);
+      nextCbHint = maskBotToken(cleanCb);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  await params.db
+    .prepare(
+      `INSERT INTO nexbot_gateway_config (
+         id, mode, api_base_url, service_key,
+         api_token_enc, api_token_hint,
+         callback_secret_enc, callback_secret_hint,
+         admin_route_key, updated_at
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         mode = excluded.mode,
+         api_base_url = excluded.api_base_url,
+         service_key = excluded.service_key,
+         api_token_enc = excluded.api_token_enc,
+         api_token_hint = excluded.api_token_hint,
+         callback_secret_enc = excluded.callback_secret_enc,
+         callback_secret_hint = excluded.callback_secret_hint,
+         admin_route_key = excluded.admin_route_key,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(
+      nextMode,
+      nextBaseUrl || null,
+      nextServiceKey,
+      nextTokenEnc,
+      nextTokenHint,
+      nextCbEnc,
+      nextCbHint,
+      nextAdminRouteKey,
+      nowIso,
+    )
+    .run();
+
+  const resolved = await resolveNexBotGatewayRuntimeConfig(params.db, params.env);
+  return toNexBotGatewayConfigView(resolved, params.env);
+}
+
 export function resolveNexBotAdminRouteKey(env: WorkerBindings | undefined): string {
   return env?.NEXBOT_ADMIN_ROUTE_KEY?.trim() || "nexsub.admin.dm";
 }
 
 export function resolveNexBotCarRouteKey(carId: string): string {
   return `nexsub.car.${carId}`;
+}
+
+async function resolveCarDispatchTarget(
+  db: D1Database,
+  carId: string,
+): Promise<{
+  routeKey?: string;
+  targetChatId?: string;
+  targetTopicId?: string | null;
+}> {
+  const row = await db
+    .prepare(
+      `SELECT tt.chat_id, tt.topic_id
+       FROM car_notification_configs cfg
+       JOIN telegram_targets tt ON tt.id = cfg.target_id
+       WHERE cfg.car_id = ?
+       LIMIT 1`,
+    )
+    .bind(carId)
+    .first<{ chat_id: string; topic_id: string | null }>();
+
+  if (row?.chat_id?.trim()) {
+    return {
+      targetChatId: row.chat_id.trim(),
+      targetTopicId: row.topic_id?.trim() || null,
+    };
+  }
+  return { routeKey: resolveNexBotCarRouteKey(carId) };
 }
 
 async function computeHmacSha256Hex(secret: string, payload: string): Promise<string> {
@@ -101,11 +382,30 @@ export class NexBotGatewayAdapter {
   private readonly fetcher: GatewayFetchFn;
   private readonly serviceKey: string;
   private readonly apiToken: string;
+  private readonly apiBaseUrl: string;
+  readonly adminRouteKey: string;
 
-  constructor(params: { env: WorkerBindings; gatewayFetch?: GatewayFetchFn }) {
+  constructor(params: {
+    env: WorkerBindings;
+    resolvedConfig?: ResolvedNexBotGatewayConfig;
+    gatewayFetch?: GatewayFetchFn;
+  }) {
     this.env = params.env;
-    this.serviceKey = params.env.NEXBOT_SERVICE_KEY?.trim() || "nexsub";
-    this.apiToken = params.env.NEXBOT_API_TOKEN?.trim() || "";
+    this.serviceKey =
+      params.resolvedConfig?.serviceKey ||
+      params.env.NEXBOT_SERVICE_KEY?.trim() ||
+      "nexsub";
+    this.apiToken =
+      params.resolvedConfig?.apiToken ??
+      params.env.NEXBOT_API_TOKEN?.trim() ??
+      "";
+    this.apiBaseUrl = (
+      params.resolvedConfig?.apiBaseUrl ??
+      params.env.NEXBOT_API_BASE_URL?.trim() ??
+      ""
+    ).replace(/\/+$/, "");
+    this.adminRouteKey =
+      params.resolvedConfig?.adminRouteKey || resolveNexBotAdminRouteKey(params.env);
     this.fetcher =
       params.gatewayFetch ??
       ((input, init) => {
@@ -117,9 +417,7 @@ export class NexBotGatewayAdapter {
   }
 
   isConfigured(): boolean {
-    const hasEndpoint = Boolean(
-      this.env.NEXBOT_SERVICE || this.env.NEXBOT_API_BASE_URL?.trim(),
-    );
+    const hasEndpoint = Boolean(this.env.NEXBOT_SERVICE || this.apiBaseUrl);
     return hasEndpoint && this.apiToken.length > 0;
   }
 
@@ -127,8 +425,7 @@ export class NexBotGatewayAdapter {
     if (this.env.NEXBOT_SERVICE) {
       return `https://nexbot.internal${path}`;
     }
-    const base = (this.env.NEXBOT_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
-    return `${base}${path}`;
+    return `${this.apiBaseUrl}${path}`;
   }
 
   private baseHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -141,7 +438,9 @@ export class NexBotGatewayAdapter {
 
   async dispatchMessage(params: {
     idempotencyKey: string;
-    routeKey: string;
+    routeKey?: string;
+    targetChatId?: string | null;
+    targetTopicId?: string | null;
     logicalMessageKey?: string | null;
     mode: "create" | "upsert" | "edit_only";
     text: string;
@@ -179,7 +478,9 @@ export class NexBotGatewayAdapter {
           "Idempotency-Key": params.idempotencyKey,
         }),
         body: JSON.stringify({
-          routeKey: params.routeKey,
+          ...(params.routeKey ? { routeKey: params.routeKey } : {}),
+          ...(params.targetChatId ? { targetChatId: params.targetChatId } : {}),
+          ...(params.targetTopicId ? { targetTopicId: params.targetTopicId } : {}),
           logicalMessageKey: params.logicalMessageKey ?? null,
           mode: params.mode,
           content: {
@@ -480,9 +781,10 @@ export async function syncBillBatchViaNexBot(params: {
   }
 
   const allSettledOrClosed = rendered.buttonsRemoved;
+  const carTarget = await resolveCarDispatchTarget(params.db, batch.car_id);
   const dispatchRes = await params.adapter.dispatchMessage({
     idempotencyKey: `nexsub:batch:${batch.batch_id}:${params.idempotencySuffix}`,
-    routeKey: resolveNexBotCarRouteKey(batch.car_id),
+    ...carTarget,
     logicalMessageKey: `nexsub:batch:${batch.batch_id}`,
     mode: "upsert",
     text: rendered.chunks.join("\n"),
@@ -705,9 +1007,10 @@ export async function dispatchOutboxRowViaNexBot(params: {
       "请直接点击原账单消息下方按钮完成确认。",
     ].join("\n");
 
+    const carTarget = await resolveCarDispatchTarget(db, batchRow.car_id);
     const remRes = await adapter.dispatchMessage({
       idempotencyKey: `nexsub:reminder:${row.id}`,
-      routeKey: resolveNexBotCarRouteKey(batchRow.car_id),
+      ...carTarget,
       mode: "create",
       text,
       options: { replyToLogicalMessageKey: `nexsub:batch:${row.target_id}` },
@@ -794,13 +1097,14 @@ export async function handleNexBotInboundRequest(params: {
     return { httpStatus: 503, ok: false, code: "MAINTENANCE_MODE", message: "数据库未绑定。" };
   }
 
-  const secret = env.NEXBOT_CALLBACK_SECRET?.trim() ?? "";
+  const gwCfg = await resolveNexBotGatewayRuntimeConfig(env.DB, env);
+  const secret = gwCfg.callbackSecret;
   if (secret.length < 16) {
     return {
       httpStatus: 503,
       ok: false,
       code: "TELEGRAM_NOT_CONFIGURED",
-      message: "未配置 NEXBOT_CALLBACK_SECRET。",
+      message: "未配置 NexBot 回调签名密钥（Callback Secret）。",
     };
   }
 

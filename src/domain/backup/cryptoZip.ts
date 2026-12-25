@@ -77,6 +77,7 @@ export const FORBIDDEN_BACKUP_TABLES = new Set([
   "auth_grants",
   "auth_rate_limits",
   "telegram_bot_secrets",
+  "nexbot_gateway_config",
   "telegram_bind_codes",
   "telegram_callback_tokens",
   "outbox_events",
