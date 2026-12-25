@@ -622,6 +622,283 @@ export class NexBotGatewayAdapter {
       return { ok: false, detail: err instanceof Error ? err.message : "查询成员失败" };
     }
   }
+
+  async checkHealth(): Promise<
+    | { ok: true; status: string; botUsername: string | null }
+    | { ok: false; detail: string }
+  > {
+    if (!this.env.NEXBOT_SERVICE && !this.apiBaseUrl) {
+      return { ok: false, detail: "尚未配置 NexBot 网关地址。" };
+    }
+    try {
+      const resp = await this.fetcher(this.buildUrl("/api/v1/health"), {
+        method: "GET",
+      });
+      const json = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        data?: {
+          status?: string;
+          activeBot?: { username?: string | null } | null;
+        };
+        error?: { message?: string };
+      } | null;
+      if (resp.ok && json?.ok) {
+        return {
+          ok: true,
+          status: json.data?.status ?? "ok",
+          botUsername: json.data?.activeBot?.username ?? null,
+        };
+      }
+      return { ok: false, detail: json?.error?.message ?? `HTTP ${resp.status}` };
+    } catch (err) {
+      return { ok: false, detail: err instanceof Error ? err.message : "连接 NexBot 网关失败" };
+    }
+  }
+}
+
+/**
+ * Send a car bill notification test preview to the admin DM route via NexBot Gateway.
+ */
+export async function sendCarNotificationTestViaNexBot(params: {
+  db: D1Database;
+  adapter: NexBotGatewayAdapter;
+  carId: string;
+}): Promise<
+  | { ok: true; messageId: string; usedRealBatch: boolean; hasQr: boolean }
+  | { ok: false; code: "NOT_FOUND" | "TELEGRAM_API_ERROR"; message: string }
+> {
+  const car = await params.db
+    .prepare(
+      `SELECT c.id, c.title, c.currency_code, c.default_amount_minor,
+              COALESCE(rc.minor_units, 2) AS minor_units
+       FROM cars c
+       LEFT JOIN reference_currencies rc ON rc.code = c.currency_code
+       WHERE c.id = ? LIMIT 1`,
+    )
+    .bind(params.carId)
+    .first<{
+      id: string;
+      title: string;
+      currency_code: string;
+      default_amount_minor: number;
+      minor_units: number;
+    }>();
+  if (!car) {
+    return { ok: false, code: "NOT_FOUND", message: "合租车不存在。" };
+  }
+
+  const [carConfig, globalTemplate] = await Promise.all([
+    readCarNotificationConfig(params.db, car.id),
+    readMessageTemplate(params.db),
+  ]);
+
+  let targetLabel = "未绑定目标群";
+  if (carConfig?.targetId) {
+    const tgt = await params.db
+      .prepare(`SELECT title, topic_title, chat_id FROM telegram_targets WHERE id = ? LIMIT 1`)
+      .bind(carConfig.targetId)
+      .first<{ title: string; topic_title: string; chat_id: string }>();
+    if (tgt) {
+      const base = tgt.title || tgt.chat_id;
+      targetLabel = tgt.topic_title ? `${base} / ${tgt.topic_title}` : base;
+    }
+  }
+
+  const latestBatch = await params.db
+    .prepare(
+      `SELECT bb.id AS batch_id, bb.start_date, bb.due_date, bb.currency_code,
+              COALESCE(rc.minor_units, 2) AS minor_units, bb.status AS batch_status
+       FROM bill_batches bb
+       LEFT JOIN reference_currencies rc ON rc.code = bb.currency_code
+       WHERE bb.car_id = ? AND bb.status != 'voided'
+       ORDER BY bb.start_date DESC, bb.created_at DESC
+       LIMIT 1`,
+    )
+    .bind(car.id)
+    .first<{
+      batch_id: string;
+      start_date: string;
+      due_date: string;
+      currency_code: string;
+      minor_units: number;
+      batch_status: "open" | "settled" | "voided";
+    }>();
+
+  let usedRealBatch = false;
+  let startDate = new Date().toISOString().slice(0, 10);
+  let dueDate = startDate;
+  let currencyCode = car.currency_code;
+  let minorUnits = car.minor_units;
+  let batchStatus: "open" | "settled" | "voided" = "open";
+  let memberLines: BatchMemberRenderLine[] = [];
+
+  if (latestBatch) {
+    const billRows = await params.db
+      .prepare(
+        `SELECT b.id AS bill_id, b.subject_name_snapshot AS member_display_name,
+                b.service_start_date, b.service_end_date, b.final_amount_minor,
+                b.net_settled_minor, b.remaining_minor, b.status,
+                EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
+         FROM bills b
+         WHERE b.batch_id = ?
+         ORDER BY b.subject_name_snapshot ASC, b.created_at ASC`,
+      )
+      .bind(latestBatch.batch_id)
+      .all<{
+        bill_id: string;
+        member_display_name: string;
+        service_start_date: string;
+        service_end_date: string | null;
+        final_amount_minor: number;
+        net_settled_minor: number;
+        remaining_minor: number;
+        status: "pending" | "settled" | "voided";
+        has_pending_claim: number;
+      }>();
+
+    if (billRows.results.length > 0) {
+      usedRealBatch = true;
+      startDate = latestBatch.start_date;
+      dueDate = latestBatch.due_date;
+      currencyCode = latestBatch.currency_code;
+      minorUnits = latestBatch.minor_units;
+      batchStatus = latestBatch.batch_status;
+      memberLines = billRows.results.map((b) => ({
+        billId: b.bill_id,
+        memberDisplayName: b.member_display_name,
+        serviceStartDate: b.service_start_date,
+        serviceEndDate: b.service_end_date,
+        finalAmountMinor: b.final_amount_minor,
+        netSettledMinor: b.net_settled_minor,
+        remainingMinor: b.remaining_minor,
+        displayStatus:
+          b.status === "voided"
+            ? "voided"
+            : b.remaining_minor === 0
+              ? "settled"
+              : b.net_settled_minor > 0
+                ? "partial"
+                : "pending",
+        hasPendingClaim: b.has_pending_claim === 1,
+      }));
+    }
+  }
+
+  if (memberLines.length === 0) {
+    const activeMembers = await params.db
+      .prepare(
+        `SELECT m.id, mem.display_name, COALESCE(m.price_minor_override, ?) AS amount_minor
+         FROM memberships m
+         INNER JOIN members mem ON mem.id = m.member_id
+         WHERE m.car_id = ? AND m.status IN ('active', 'leaving_planned')
+         ORDER BY mem.display_name ASC`,
+      )
+      .bind(car.default_amount_minor, car.id)
+      .all<{ id: string; display_name: string; amount_minor: number }>();
+
+    const endDt = new Date(`${startDate}T00:00:00Z`);
+    endDt.setUTCMonth(endDt.getUTCMonth() + 1);
+    const sampleEndDate = endDt.toISOString().slice(0, 10);
+
+    if (activeMembers.results.length > 0) {
+      memberLines = activeMembers.results.map((m) => ({
+        billId: `preview_${m.id}`,
+        memberDisplayName: m.display_name,
+        serviceStartDate: startDate,
+        serviceEndDate: sampleEndDate,
+        finalAmountMinor: m.amount_minor,
+        netSettledMinor: 0,
+        remainingMinor: m.amount_minor,
+        displayStatus: "pending",
+        hasPendingClaim: false,
+      }));
+    } else {
+      memberLines = [
+        {
+          billId: "preview_placeholder",
+          memberDisplayName: "示例成员（当前暂无在车成员）",
+          serviceStartDate: startDate,
+          serviceEndDate: sampleEndDate,
+          finalAmountMinor: car.default_amount_minor || 1500,
+          netSettledMinor: 0,
+          remainingMinor: car.default_amount_minor || 1500,
+          displayStatus: "pending",
+          hasPendingClaim: false,
+        },
+      ];
+    }
+  }
+
+  const primaryQrId = carConfig?.combinedQrAssetId ?? carConfig?.qrAssetIds[0] ?? null;
+  const mediaList: Array<{ type: "photo"; mediaKey: string }> = [];
+  if (primaryQrId) {
+    const qrBinary = await getQrAssetBinary(params.db, primaryQrId);
+    if (qrBinary) {
+      const mediaKey = `nexsub:qr:${primaryQrId}`;
+      const uploadRes = await params.adapter.uploadMedia({
+        mediaKey,
+        bytes: qrBinary.bytes,
+        contentType: qrBinary.contentType,
+        filename: `${primaryQrId}.png`,
+        retention: "reusable",
+      });
+      if (uploadRes.ok) {
+        mediaList.push({ type: "photo", mediaKey });
+      }
+    }
+  }
+
+  const theme: MessageTheme = carConfig?.themeOverride ?? globalTemplate.defaultTheme;
+  const templateSnapshot = {
+    titleTemplate: carConfig?.customTitle || globalTemplate.titleTemplate,
+    openingTemplate: carConfig?.customOpening || globalTemplate.openingTemplate,
+    closingTemplate: carConfig?.customClosing || globalTemplate.closingTemplate,
+    salutation: carConfig?.customSalutation || globalTemplate.salutation,
+    hideOptionalSummary:
+      Boolean(carConfig?.hideOptionalSummary) || globalTemplate.hideOptionalSummary,
+  };
+
+  const rendered = renderGroupBatchMessage({
+    carTitle: car.title,
+    startDate,
+    dueDate,
+    currencyCode,
+    minorUnits,
+    batchStatus,
+    theme,
+    template: templateSnapshot,
+    members: memberLines,
+    hasQr: mediaList.length > 0,
+  });
+
+  const banner = `[测试预览 · 目标群：${escapeTgHtml(targetLabel)}（经 NexBot 仅发管理员私聊，未发群）]`;
+  const dispatchRes = await params.adapter.dispatchMessage({
+    idempotencyKey: `nexsub:car_test:${car.id}:${Date.now()}`,
+    routeKey: params.adapter.adminRouteKey,
+    mode: "create",
+    text: `${banner}\n\n${rendered.text}`,
+    parseMode: "HTML",
+    media: mediaList,
+    buttons: [
+      [
+        {
+          text: "⚡ 测试回调响应（不写入账单）",
+          action: "ping_test",
+          payload: { carId: car.id },
+        },
+      ],
+    ],
+  });
+
+  if (!dispatchRes.ok) {
+    return { ok: false, code: "TELEGRAM_API_ERROR", message: dispatchRes.detail };
+  }
+  return {
+    ok: true,
+    messageId: dispatchRes.data?.jobId ?? "nexbot_queued",
+    usedRealBatch,
+    hasQr: mediaList.length > 0,
+  };
 }
 
 /**
@@ -831,7 +1108,7 @@ export async function dispatchOutboxRowViaNexBot(params: {
     // ignore malformed payload json
   }
 
-  const adminRouteKey = resolveNexBotAdminRouteKey(env);
+  const adminRouteKey = adapter.adminRouteKey;
 
   if (
     row.target_type === "bill_batch" ||
@@ -1194,6 +1471,17 @@ export async function handleNexBotInboundRequest(params: {
     const action = payload.callback.action ?? "";
     const cbPayload = payload.callback.payload ?? {};
     const cbToken = payload.callback.token ?? eventId;
+
+    if (action === "ping_test") {
+      return {
+        httpStatus: 200,
+        ok: true,
+        body: {
+          ok: true,
+          callbackAnswer: { text: "✅ 回调链路正常（测试按钮，未写入任何账单）", showAlert: false },
+        },
+      };
+    }
 
     if (action === "register_member" && chatId) {
       await recordTelegramMemberDiscovery({

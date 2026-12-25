@@ -21,6 +21,7 @@ import {
 } from "../db/telegram";
 import { resolveRuntimeConfig, type WorkerBindings } from "../env";
 import type { TelegramTransport } from "../telegram/client";
+import { resolveNexBotGatewayRuntimeConfig } from "../telegram/nexbotGateway";
 import { processOutboxQueue } from "./outbox";
 
 export interface ScheduledCycleResult {
@@ -192,6 +193,15 @@ export async function runScheduledCycle(params: {
     const prefs = await readPreferences(db);
     const rules = await readNotificationRules(db);
     const tgConfig = await readTelegramConfig(db, params.env);
+    const gwCfg = await resolveNexBotGatewayRuntimeConfig(db, params.env);
+    const isNexBotMode = gwCfg.mode === "nexbot";
+    const nexBotReady = Boolean(
+      isNexBotMode &&
+        (params.env.NEXBOT_SERVICE || gwCfg.apiBaseUrl) &&
+        gwCfg.apiToken &&
+        gwCfg.adminRouteKey,
+    );
+    const canNotifyAdmin = isNexBotMode ? nexBotReady : tgConfig.adminBound;
     const notifyEval = evaluateLocalNotifyWindow(
       prefs.timezone,
       prefs.defaultDailyNotifyTime,
@@ -374,7 +384,7 @@ export async function runScheduledCycle(params: {
               todoHighlights.push(
                 `• 续费待办：${p.title_snapshot}（截止 ${p.due_date}，${formatMinorAmount(p.remaining_minor, p.currency_code, p.minor_units)}）`,
               );
-              if (tgConfig.adminBound) {
+              if (canNotifyAdmin) {
                 const dKey = `renewal:${p.id}:${p.due_date}`;
                 const claimed = await tryClaimDispatch({
                   db,
@@ -423,7 +433,7 @@ export async function runScheduledCycle(params: {
               todoHighlights.push(
                 `• 余额预警：${acct.name} 预计 ${forecast.firstShortfallDate} 缺口（建议充值 ${formatMinorAmount(forecast.suggestedTopUpMinor, acct.currencyCode)}）`,
               );
-              if (tgConfig.adminBound) {
+              if (canNotifyAdmin) {
                 const dKey = `low_bal:${acct.id}:${localToday}`;
                 const claimed = await tryClaimDispatch({
                   db,
@@ -509,7 +519,7 @@ export async function runScheduledCycle(params: {
         // 2d) D280: Scheduled leave platform-removal reminders have been retired (leave completes immediately without secondary removal todo).
 
         // 2e) Optional daily digest (D161: default send only when todos exist)
-        if (rules.dailyDigestEnabled && tgConfig.adminBound) {
+        if (rules.dailyDigestEnabled && canNotifyAdmin) {
           if (!rules.dailyDigestOnlyWhenTodos || todoHighlights.length > 0) {
             const dKey = `digest:${localToday}`;
             const claimed = await tryClaimDispatch({
@@ -560,11 +570,12 @@ export async function runScheduledCycle(params: {
     }
 
     // Phase 3.5: Lowest-priority optional backup to Admin DM (D207, D230, D294)
-    const tgCreds = await resolveTelegramCredentials(db, params.env);
+    const tgCreds = isNexBotMode ? { botToken: null } : await resolveTelegramCredentials(db, params.env);
     if (tgCreds.botToken) {
       resolvedBotTokenForSanitize = tgCreds.botToken;
     }
-    if (params.runKind !== "manual_outbox" && tgCreds.botToken) {
+    const canSendBackup = isNexBotMode ? nexBotReady : Boolean(tgCreds.botToken);
+    if (params.runKind !== "manual_outbox" && canSendBackup) {
       const bSched = await db
         .prepare(
           `SELECT auto_backup_enabled, frequency, last_sent_at

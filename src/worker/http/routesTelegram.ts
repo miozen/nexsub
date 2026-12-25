@@ -52,8 +52,11 @@ import { TelegramApiClient } from "../telegram/client";
 import { lookupTelegramMember } from "../telegram/lookup";
 import {
   handleNexBotInboundRequest,
+  NexBotGatewayAdapter,
   resolveNexBotGatewayRuntimeConfig,
   saveNexBotGatewayConfig,
+  sendCarNotificationTestViaNexBot,
+  syncBillBatchViaNexBot,
   toNexBotGatewayConfigView,
 } from "../telegram/nexbotGateway";
 import { handleTelegramWebhookRequest } from "../telegram/webhook";
@@ -380,15 +383,48 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   app.post("/api/v1/telegram/targets/:id/send-register", async (c) => {
     const { db, installation } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
-    const creds = await resolveTelegramCredentials(db, c.env);
-    const token = creds.botToken;
-    if (!token) {
-      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
-    }
     const targets = await listTelegramTargets(db);
     const target = targets.find((t) => t.id === c.req.param("id"));
     if (!target) {
       throw new AppHttpError(404, "NOT_FOUND", "Telegram 目标不存在。");
+    }
+
+    const gwCfg = await resolveNexBotGatewayRuntimeConfig(db, c.env);
+    if (gwCfg.mode === "nexbot") {
+      const adapter = new NexBotGatewayAdapter({ env: c.env, resolvedConfig: gwCfg });
+      if (!adapter.isConfigured()) {
+        throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 NexBot 网关地址或 API Token。");
+      }
+      const sendRes = await adapter.dispatchMessage({
+        idempotencyKey: `nexsub:register_prompt:${target.id}:${Date.now()}`,
+        targetChatId: target.chatId,
+        targetTopicId: target.topicId,
+        mode: "create",
+        text: "👋 请群内车友点击下方「登记我的 Telegram 身份」完成一次性身份记录（仅用于身份识别，不会自动扣费或上车）。",
+        parseMode: "HTML",
+        buttons: [
+          [
+            {
+              text: "📝 登记我的 Telegram 身份",
+              action: "register_member",
+              payload: { targetId: target.id },
+            },
+          ],
+        ],
+      });
+      if (!sendRes.ok) {
+        throw new AppHttpError(502, "TELEGRAM_API_ERROR", sendRes.detail);
+      }
+      return c.json(
+        successEnvelope({ messageId: sendRes.data?.jobId ?? "nexbot_queued" }, c.get("requestId")),
+        200,
+      );
+    }
+
+    const creds = await resolveTelegramCredentials(db, c.env);
+    const token = creds.botToken;
+    if (!token) {
+      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
     }
 
     const regToken = await issueCallbackToken({
@@ -519,6 +555,34 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   app.post("/api/v1/cars/:id/notification-config/test-send", async (c) => {
     const { db } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const gwCfg = await resolveNexBotGatewayRuntimeConfig(db, c.env);
+    if (gwCfg.mode === "nexbot") {
+      const adapter = new NexBotGatewayAdapter({ env: c.env, resolvedConfig: gwCfg });
+      if (!adapter.isConfigured()) {
+        throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 NexBot 网关地址或 API Token。");
+      }
+      const res = await sendCarNotificationTestViaNexBot({
+        db,
+        adapter,
+        carId: c.req.param("id"),
+      });
+      if (!res.ok) {
+        const status = res.code === "NOT_FOUND" ? 404 : 502;
+        throw new AppHttpError(status, res.code, res.message);
+      }
+      return c.json(
+        successEnvelope(
+          {
+            messageId: res.messageId,
+            usedRealBatch: res.usedRealBatch,
+            hasQr: res.hasQr,
+          },
+          c.get("requestId"),
+        ),
+        200,
+      );
+    }
+
     const creds = await resolveTelegramCredentials(db, c.env);
     if (!creds.botToken) {
       throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
@@ -677,15 +741,6 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   app.post("/api/v1/message-templates/test-send", async (c) => {
     const { db } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
-    const creds = await resolveTelegramCredentials(db, c.env);
-    const token = creds.botToken;
-    if (!token) {
-      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
-    }
-    const tgConfig = await readTelegramConfig(db, c.env);
-    if (!tgConfig.adminBound || !tgConfig.adminPrivateChatId) {
-      throw new AppHttpError(422, "UNPROCESSABLE_ENTITY", "请先绑定管理员 Telegram 私聊。");
-    }
 
     const body = await parseJsonObject(c);
     const stored = await readMessageTemplate(db);
@@ -724,6 +779,38 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       hasQr: false,
     });
 
+    const gwCfg = await resolveNexBotGatewayRuntimeConfig(db, c.env);
+    if (gwCfg.mode === "nexbot") {
+      const adapter = new NexBotGatewayAdapter({ env: c.env, resolvedConfig: gwCfg });
+      if (!adapter.isConfigured()) {
+        throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 NexBot 网关地址或 API Token。");
+      }
+      const sent = await adapter.dispatchMessage({
+        idempotencyKey: `nexsub:tpl_test:${Date.now()}`,
+        routeKey: adapter.adminRouteKey,
+        mode: "create",
+        text: `[私聊试发预览]\n\n${preview.text}`,
+        parseMode: "HTML",
+      });
+      if (!sent.ok) {
+        throw new AppHttpError(502, "TELEGRAM_API_ERROR", sent.detail);
+      }
+      return c.json(
+        successEnvelope({ messageId: sent.data?.jobId ?? "nexbot_queued" }, c.get("requestId")),
+        200,
+      );
+    }
+
+    const creds = await resolveTelegramCredentials(db, c.env);
+    const token = creds.botToken;
+    if (!token) {
+      throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
+    }
+    const tgConfig = await readTelegramConfig(db, c.env);
+    if (!tgConfig.adminBound || !tgConfig.adminPrivateChatId) {
+      throw new AppHttpError(422, "UNPROCESSABLE_ENTITY", "请先绑定管理员 Telegram 私聊。");
+    }
+
     const client = new TelegramApiClient({
       botToken: token,
       baseUrl: c.env.TELEGRAM_API_BASE_URL,
@@ -744,14 +831,45 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   app.post("/api/v1/bill-batches/:id/send-telegram", async (c) => {
     const { db, installation } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const body = await parseJsonObject(c);
+    const forceTemplateRefresh = readOptionalBoolean(body, "forceTemplateRefresh") ?? false;
+    const batchId = c.req.param("id");
+
+    const gwCfg = await resolveNexBotGatewayRuntimeConfig(db, c.env);
+    if (gwCfg.mode === "nexbot") {
+      const adapter = new NexBotGatewayAdapter({ env: c.env, resolvedConfig: gwCfg });
+      if (!adapter.isConfigured()) {
+        throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 NexBot 网关地址或 API Token。");
+      }
+      const res = await syncBillBatchViaNexBot({
+        db,
+        adapter,
+        batchId,
+        idempotencySuffix: `manual_${Date.now()}`,
+      });
+      if (res.status !== "sent" && res.status !== "skipped") {
+        const eventKey = `manual_sync:${batchId}:${Date.now()}`;
+        const event = prepareOutboxStatement(db, {
+          eventKey,
+          eventType: "bill_batch.manual_sync",
+          targetType: "bill_batch",
+          targetId: batchId,
+          payload: { batchId, forceTemplateRefresh },
+          nowIso: new Date().toISOString(),
+        });
+        const status = res.status === "unknown" ? "unknown" : res.status === "permanent" ? "dead" : "retry";
+        await db.batch([event, db.prepare("UPDATE outbox_events SET status = ?, last_error = ? WHERE event_key = ?")
+          .bind(status, res.detail.slice(0, 250), eventKey)]);
+        throw new AppHttpError(502, "TELEGRAM_API_ERROR", `发送未完成，请检查发送队列：${res.detail}`);
+      }
+      return c.json(successEnvelope(res, c.get("requestId")), 200);
+    }
+
     const creds = await resolveTelegramCredentials(db, c.env);
     const token = creds.botToken;
     if (!token) {
       throw new AppHttpError(503, "TELEGRAM_NOT_CONFIGURED", "尚未配置 Telegram 机器人 Token。");
     }
-    const body = await parseJsonObject(c);
-    const forceTemplateRefresh = readOptionalBoolean(body, "forceTemplateRefresh") ?? false;
-    const batchId = c.req.param("id");
 
     const client = new TelegramApiClient({
       botToken: token,
@@ -836,6 +954,61 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
   app.post("/api/v1/telegram/diagnostics", async (c) => {
     const { db, installation } = await requireSchemaGate(c, { allowMaintenance: true });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+
+    const gwCfg = await resolveNexBotGatewayRuntimeConfig(db, c.env);
+    if (gwCfg.mode === "nexbot") {
+      const issues: string[] = [];
+      const adapter = new NexBotGatewayAdapter({ env: c.env, resolvedConfig: gwCfg });
+      if (!c.env.NEXBOT_SERVICE && !gwCfg.apiBaseUrl) {
+        issues.push("尚未配置 NexBot 网关地址（API Base URL）。");
+      }
+      if (!gwCfg.apiToken) {
+        issues.push("尚未配置 NexBot API Token。");
+      }
+      if (gwCfg.callbackSecret.length < 16) {
+        issues.push("尚未配置有效的 NexBot 回调签名密钥（Callback Secret，至少 16 位）。");
+      }
+
+      let botReachable = false;
+      let botUsername: string | null = null;
+      if (c.env.NEXBOT_SERVICE || gwCfg.apiBaseUrl) {
+        const health = await adapter.checkHealth();
+        if (health.ok) {
+          botReachable = true;
+          botUsername = health.botUsername;
+          if (health.status !== "ok") {
+            issues.push(`NexBot 网关运行状态异常：${health.status}`);
+          }
+        } else {
+          issues.push(`NexBot 网关健康检查失败：${health.detail}`);
+        }
+      }
+
+      const targets = await listTelegramTargets(db);
+      const targetChecks: TelegramDiagnosticsResult["targetChecks"] = targets
+        .filter((x) => x.isActive)
+        .slice(0, 15)
+        .map((t) => ({
+          targetId: t.id,
+          title: t.title || t.chatId,
+          reachable: botReachable && Boolean(gwCfg.apiToken),
+          canPin: t.botCanPin,
+          detail:
+            botReachable && gwCfg.apiToken
+              ? `由 NexBot 网关代发（chatId: ${t.chatId}）`
+              : "等待 NexBot 网关配置完成",
+        }));
+
+      const result: TelegramDiagnosticsResult = {
+        botReachable,
+        botUsername,
+        webhookConfigured: gwCfg.callbackSecret.length >= 16,
+        adminDmReachable: botReachable && Boolean(gwCfg.apiToken) && Boolean(gwCfg.adminRouteKey),
+        targetChecks,
+        issues,
+      };
+      return c.json(successEnvelope(result, c.get("requestId")), 200);
+    }
 
     const creds = await resolveTelegramCredentials(db, c.env);
     const token = creds.botToken;
