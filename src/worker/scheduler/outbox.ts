@@ -16,6 +16,12 @@ import {
 import type { WorkerBindings } from "../env";
 import { syncBillBatchToTelegram } from "../telegram/batchSync";
 import { TelegramApiClient, type TelegramTransport } from "../telegram/client";
+import {
+  dispatchOutboxRowViaNexBot,
+  NexBotGatewayAdapter,
+  resolveNexBotGatewayRuntimeConfig,
+  type GatewayFetchFn,
+} from "../telegram/nexbotGateway";
 
 interface OutboxRow {
   id: string;
@@ -46,6 +52,7 @@ export async function processOutboxQueue(params: {
   env: WorkerBindings;
   runtimeEpoch: number;
   transport?: TelegramTransport;
+  gatewayFetch?: GatewayFetchFn;
   limit?: number;
   now?: Date;
 }): Promise<OutboxDispatchSummary> {
@@ -57,9 +64,24 @@ export async function processOutboxQueue(params: {
     skipped: 0,
   };
 
-  const creds = await resolveTelegramCredentials(params.db, params.env);
-  const token = creds.botToken;
-  if (!token) {
+  const gwCfg = await resolveNexBotGatewayRuntimeConfig(params.db, params.env);
+  const useGateway = gwCfg.mode === "nexbot";
+  const gatewayAdapter = useGateway
+    ? new NexBotGatewayAdapter({
+        env: params.env,
+        resolvedConfig: gwCfg,
+        gatewayFetch: params.gatewayFetch,
+      })
+    : null;
+
+  let token: string | null = null;
+  if (!useGateway) {
+    const creds = await resolveTelegramCredentials(params.db, params.env);
+    token = creds.botToken;
+    if (!token) {
+      return summary;
+    }
+  } else if (!gatewayAdapter?.isConfigured()) {
     return summary;
   }
 
@@ -74,11 +96,13 @@ export async function processOutboxQueue(params: {
     return summary;
   }
 
-  const client = new TelegramApiClient({
-    botToken: token,
-    baseUrl: params.env.TELEGRAM_API_BASE_URL,
-    transport: params.transport,
-  });
+  const client = token
+    ? new TelegramApiClient({
+        botToken: token,
+        baseUrl: params.env.TELEGRAM_API_BASE_URL,
+        transport: params.transport,
+      })
+    : null;
   const now = params.now ?? new Date();
   const nowIso = now.toISOString();
   const maxBatch = Math.min(Math.max(params.limit ?? 20, 1), 50);
@@ -162,15 +186,24 @@ export async function processOutboxQueue(params: {
       }
 
       try {
-        const outcome = await dispatchSingleOutboxRow({
-          db: params.db,
-          client,
-          row,
-          runtimeEpoch: params.runtimeEpoch,
-          adminChatId: tgConfig.adminPrivateChatId,
-          rules,
-          syncedBatchesThisRun,
-        });
+        const outcome = gatewayAdapter
+          ? await dispatchOutboxRowViaNexBot({
+              db: params.db,
+              env: params.env,
+              adapter: gatewayAdapter,
+              row,
+              rules,
+              syncedBatchesThisRun,
+            })
+          : await dispatchSingleOutboxRow({
+              db: params.db,
+              client: client!,
+              row,
+              runtimeEpoch: params.runtimeEpoch,
+              adminChatId: tgConfig.adminPrivateChatId,
+              rules,
+              syncedBatchesThisRun,
+            });
 
         if (outcome.status === "sent" || outcome.status === "skipped") {
           await markOutboxSent(params.db, row.id, null);
@@ -188,7 +221,7 @@ export async function processOutboxQueue(params: {
                    updated_at = ?
                WHERE id = ?`,
             )
-            .bind(sanitizeBotErrorMessage(outcome.detail, token), new Date().toISOString(), row.id)
+            .bind(sanitizeBotErrorMessage(outcome.detail, token ?? undefined), new Date().toISOString(), row.id)
             .run();
           summary.unknown += 1;
         } else if (outcome.status === "permanent" || row.attempts + 1 >= OUTBOX_MAX_ATTEMPTS) {
@@ -202,7 +235,7 @@ export async function processOutboxQueue(params: {
                    updated_at = ?
                WHERE id = ?`,
             )
-            .bind(sanitizeBotErrorMessage(outcome.detail, token), new Date().toISOString(), row.id)
+            .bind(sanitizeBotErrorMessage(outcome.detail, token ?? undefined), new Date().toISOString(), row.id)
             .run();
           summary.dead += 1;
         } else {
@@ -226,7 +259,7 @@ export async function processOutboxQueue(params: {
             .bind(
               nextAttempts,
               nextAttemptAt,
-              sanitizeBotErrorMessage(outcome.detail, token),
+              sanitizeBotErrorMessage(outcome.detail, token ?? undefined),
               new Date().toISOString(),
               row.id,
             )
@@ -251,7 +284,7 @@ export async function processOutboxQueue(params: {
                  updated_at = ?
              WHERE id = ?`,
           )
-          .bind(status, nextAttempts, nextAt, sanitizeBotErrorMessage(msg, token), new Date().toISOString(), row.id)
+          .bind(status, nextAttempts, nextAt, sanitizeBotErrorMessage(msg, token ?? undefined), new Date().toISOString(), row.id)
           .run();
         if (status === "dead") summary.dead += 1;
         else summary.retried += 1;

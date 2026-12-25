@@ -67,7 +67,7 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-function maskBotToken(token: string): string {
+export function maskBotToken(token: string): string {
   const t = token.trim();
   if (t.length <= 10) return "****";
   return `${t.slice(0, 6)}…${t.slice(-4)}`;
@@ -86,7 +86,7 @@ async function deriveTelegramSecretKey(env: WorkerBindings): Promise<CryptoKey> 
   ]);
 }
 
-async function encryptSecretText(
+export async function encryptSecretText(
   env: WorkerBindings,
   plaintext: string,
 ): Promise<string> {
@@ -102,7 +102,7 @@ async function encryptSecretText(
   return `v2:${bytesToBase64(iv)}:${bytesToBase64(cipher)}`;
 }
 
-async function decryptSecretText(
+export async function decryptSecretText(
   env: WorkerBindings,
   encoded: string | null,
 ): Promise<string | null> {

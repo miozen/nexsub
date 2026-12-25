@@ -24,6 +24,7 @@ import {
   deleteTelegramDiscoveryApi,
   deleteTelegramTargetApi,
   getMessageTemplateApi,
+  getNexBotGatewayConfigApi,
   getNotificationRulesApi,
   getTelegramStatusApi,
   listCarNotificationConfigsApi,
@@ -38,11 +39,13 @@ import {
   runManualOpsJobApi,
   runTelegramDiagnosticsApi,
   saveCarNotificationConfigApi,
+  saveNexBotGatewayConfigApi,
   testSendCarNotificationApi,
   saveTelegramCredentialsApi,
   sendTargetRegisterPromptApi,
   testSendMessageTemplateApi,
   toggleAutomationPausedApi,
+  type NexBotGatewayConfigView,
   updateMessageTemplateApi,
   updateNotificationRulesApi,
   updateTelegramDiscoveryApi,
@@ -83,6 +86,18 @@ const showBotConfigModal = ref(false);
 const botConfigForm = reactive({
   botToken: "",
   adminTgUserId: "",
+});
+
+// NexBot 统一网关配置弹窗（保留原机器人配置，新增网关通道）
+const nexbotConfig = ref<NexBotGatewayConfigView | null>(null);
+const showNexBotModal = ref(false);
+const nexbotForm = reactive({
+  mode: "direct" as "direct" | "nexbot",
+  apiBaseUrl: "",
+  serviceKey: "nexsub",
+  apiToken: "",
+  callbackSecret: "",
+  adminRouteKey: "nexsub.admin.dm",
 });
 
 // 添加 / 编辑合租群弹窗
@@ -311,8 +326,9 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   errorMessage.value = null;
   try {
-    const [st, tgts, disc, carList, cfgList, qrs, rules, tpl, ob, runs] = await Promise.all([
+    const [st, nbCfg, tgts, disc, carList, cfgList, qrs, rules, tpl, ob, runs] = await Promise.all([
       getTelegramStatusApi(),
+      getNexBotGatewayConfigApi().catch(() => null),
       listTelegramTargetsApi(),
       listTelegramDiscoveriesApi(),
       listCarsApi(),
@@ -324,6 +340,7 @@ async function loadAll(): Promise<void> {
       listJobRunsApi(),
     ]);
     statusData.value = st;
+    nexbotConfig.value = nbCfg;
     targets.value = tgts;
     discoveries.value = disc;
     cars.value = carList;
@@ -352,6 +369,49 @@ function openBotConfigModal(): void {
   botConfigForm.botToken = "";
   botConfigForm.adminTgUserId = statusData.value?.config.adminTgUserId ?? "";
   showBotConfigModal.value = true;
+}
+
+function openNexBotModal(): void {
+  errorMessage.value = null;
+  const cur = nexbotConfig.value;
+  nexbotForm.mode = cur?.mode ?? "direct";
+  nexbotForm.apiBaseUrl = cur?.apiBaseUrl ?? "https://nexbot.miozen.uk";
+  nexbotForm.serviceKey = cur?.serviceKey || "nexsub";
+  nexbotForm.apiToken = "";
+  nexbotForm.callbackSecret = "";
+  nexbotForm.adminRouteKey = cur?.adminRouteKey || "nexsub.admin.dm";
+  showNexBotModal.value = true;
+}
+
+async function handleSaveNexBotConfig(clearSecrets = false): Promise<void> {
+  saving.value = true;
+  errorMessage.value = null;
+  try {
+    const saved = await saveNexBotGatewayConfigApi({
+      mode: nexbotForm.mode,
+      apiBaseUrl: nexbotForm.apiBaseUrl.trim(),
+      serviceKey: nexbotForm.serviceKey.trim() || "nexsub",
+      apiToken: clearSecrets ? undefined : nexbotForm.apiToken.trim() || undefined,
+      callbackSecret: clearSecrets ? undefined : nexbotForm.callbackSecret.trim() || undefined,
+      adminRouteKey: nexbotForm.adminRouteKey.trim() || "nexsub.admin.dm",
+      clearSecrets,
+    });
+    nexbotConfig.value = saved;
+    nexbotForm.apiToken = "";
+    nexbotForm.callbackSecret = "";
+    if (!clearSecrets) {
+      showNexBotModal.value = false;
+    }
+    notice.value = clearSecrets
+      ? "已清除后台保存的 NexBot 网关密钥。"
+      : saved.mode === "nexbot"
+        ? "已保存并切换至 NexBot 统一网关通道。"
+        : "已保存 NexBot 网关配置（当前仍使用原机器人直连）。";
+  } catch (err) {
+    showError(err);
+  } finally {
+    saving.value = false;
+  }
 }
 
 async function handleSaveBotCredentials(): Promise<void> {
@@ -1141,6 +1201,49 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- NexBot 统一网关通道（与原通知机器人并存，可随时切换） -->
+        <div class="list-item">
+          <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
+            <div class="row-gap" style="flex-wrap: wrap">
+              <strong>NexBot 统一网关</strong>
+              <span
+                :class="
+                  nexbotConfig?.mode === 'nexbot' ? 'badge badge-ok' : 'badge badge-muted'
+                "
+              >
+                {{ nexbotConfig?.mode === "nexbot" ? "当前生效通道" : "未启用（当前走原机器人直连）" }}
+              </span>
+              <span v-if="nexbotConfig?.hasServiceBinding" class="badge badge-ok">
+                Worker 直连可用
+              </span>
+            </div>
+            <div class="muted small">
+              <template v-if="nexbotConfig && (nexbotConfig.apiBaseUrl || nexbotConfig.apiTokenConfigured)">
+                网关：{{ nexbotConfig.apiBaseUrl || "Service Binding" }}
+                · 应用标识：{{ nexbotConfig.serviceKey }}
+                · 令牌：{{ nexbotConfig.apiTokenHint ?? (nexbotConfig.apiTokenConfigured ? "已配置" : "未配置") }}
+                · 回调密钥：{{ nexbotConfig.callbackSecretHint ?? (nexbotConfig.callbackSecretConfigured ? "已配置" : "未配置") }}
+              </template>
+              <template v-else>
+                可选接入 NexBot 统一消息网关，保留原通知机器人设置不变，可随时无损切换。
+              </template>
+            </div>
+            <div v-if="nexbotConfig?.warning" class="error-box small">
+              {{ nexbotConfig.warning }}
+            </div>
+          </div>
+          <div class="actions-row">
+            <button
+              class="button button-small button-ghost"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="openNexBotModal"
+            >
+              配置网关
+            </button>
+          </div>
+        </div>
+
         <div v-if="diagnostics" class="info-box stack">
           <div class="row-gap" style="flex-wrap: wrap">
             <strong>连通诊断结果：</strong>
@@ -1649,6 +1752,112 @@ onBeforeUnmount(() => {
                 @click="showBotConfigModal = false"
               >
                 取消
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 弹窗 1.5：配置 NexBot 统一网关 -->
+    <div
+      v-if="showNexBotModal"
+      class="modal-backdrop"
+      @click.self="showNexBotModal = false"
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <strong>NexBot 统一网关配置</strong>
+          <button
+            type="button"
+            class="button button-ghost button-small"
+            aria-label="关闭"
+            @click="showNexBotModal = false"
+          >
+            ✕
+          </button>
+        </div>
+        <form class="stack" @submit.prevent="handleSaveNexBotConfig(false)">
+          <label class="field">
+            <span>通知通信通道</span>
+            <select v-model="nexbotForm.mode" class="input">
+              <option value="direct">原通知机器人直连（保留原逻辑）</option>
+              <option value="nexbot">NexBot 统一网关</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>NexBot 网关地址（不含末尾斜杠）</span>
+            <input
+              v-model="nexbotForm.apiBaseUrl"
+              class="input"
+              placeholder="例如：https://nexbot.miozen.uk"
+            />
+          </label>
+          <div class="form-grid">
+            <label class="field">
+              <span>应用标识（X-NexBot-Service）</span>
+              <input v-model="nexbotForm.serviceKey" class="input" placeholder="nexsub" />
+            </label>
+            <label class="field">
+              <span>管理员通知用途（Route Key）</span>
+              <input
+                v-model="nexbotForm.adminRouteKey"
+                class="input"
+                placeholder="nexsub.admin.dm"
+              />
+            </label>
+          </div>
+          <label class="field">
+            <span>
+              应用令牌 API Token{{ nexbotConfig?.apiTokenConfigured ? "（留空保持不变）" : "" }}
+            </span>
+            <input
+              v-model="nexbotForm.apiToken"
+              class="input"
+              type="password"
+              autocomplete="off"
+              :placeholder="nexbotConfig?.apiTokenHint ? `当前：${nexbotConfig.apiTokenHint}` : '粘贴 NexBot 后台生成的 API Token'"
+            />
+          </label>
+          <label class="field">
+            <span>
+              回调签名密钥 Callback Secret{{ nexbotConfig?.callbackSecretConfigured ? "（留空保持不变）" : "" }}
+            </span>
+            <input
+              v-model="nexbotForm.callbackSecret"
+              class="input"
+              type="password"
+              autocomplete="off"
+              :placeholder="nexbotConfig?.callbackSecretHint ? `当前：${nexbotConfig.callbackSecretHint}` : '粘贴 NexBot 后台生成的 Callback Secret'"
+            />
+          </label>
+          <div class="muted small">
+            密钥将使用 Worker 环境变量 <code>TELEGRAM_CREDENTIALS_KEY</code> 经 AES-GCM 加密存储，且不会包含在 .nxbk 业务备份中；在 NexBot 后台「应用」填回调地址时请填本站点域名 + <code>/api/v1/nexbot</code>（不要加 <code>/inbound</code>）。
+          </div>
+          <div class="row-between">
+            <button
+              v-if="nexbotConfig?.source === 'db' && (nexbotConfig.apiTokenConfigured || nexbotConfig.callbackSecretConfigured)"
+              class="button button-small button-danger"
+              type="button"
+              :disabled="saving || props.maintenanceMode"
+              @click="handleSaveNexBotConfig(true)"
+            >
+              清除后台密钥
+            </button>
+            <div class="actions-row" style="margin-left: auto">
+              <button
+                class="button button-small button-ghost"
+                type="button"
+                @click="showNexBotModal = false"
+              >
+                取消
+              </button>
+              <button
+                class="button button-small"
+                type="submit"
+                :disabled="saving || props.maintenanceMode"
+              >
+                {{ saving ? "保存中..." : "保存" }}
               </button>
             </div>
           </div>

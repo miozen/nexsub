@@ -50,6 +50,12 @@ import {
 } from "../telegram/batchSync";
 import { TelegramApiClient } from "../telegram/client";
 import { lookupTelegramMember } from "../telegram/lookup";
+import {
+  handleNexBotInboundRequest,
+  resolveNexBotGatewayRuntimeConfig,
+  saveNexBotGatewayConfig,
+  toNexBotGatewayConfigView,
+} from "../telegram/nexbotGateway";
 import { handleTelegramWebhookRequest } from "../telegram/webhook";
 import { AppHttpError, jsonErrorResponse, successEnvelope } from "./errors";
 import {
@@ -104,6 +110,24 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
     );
   });
 
+  // NexBot Unified Gateway Inbound Event Endpoint (HMAC-SHA256 authenticated ONLY; never accepts Web cookies)
+  app.post("/api/v1/nexbot/inbound", async (c) => {
+    const res = await handleNexBotInboundRequest({
+      request: c.req.raw,
+      env: c.env,
+    });
+    if (!res.ok) {
+      return jsonErrorResponse(
+        c,
+        res.httpStatus,
+        res.code,
+        res.message,
+        c.get("requestId"),
+      );
+    }
+    return c.json(res.body, 200);
+  });
+
   app.get("/api/v1/telegram/status", async (c) => {
     const { db } = await requireSchemaGate(c, { allowMaintenance: true });
     await requireAuthenticatedSession(c, db, { verifyCsrf: false });
@@ -122,6 +146,45 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
       heartbeatWarning: heartbeat.heartbeatWarning,
     };
     return c.json(successEnvelope(data, c.get("requestId")), 200);
+  });
+
+  app.get("/api/v1/telegram/nexbot-config", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: true });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: false });
+    const resolved = await resolveNexBotGatewayRuntimeConfig(db, c.env);
+    return c.json(
+      successEnvelope(toNexBotGatewayConfigView(resolved, c.env), c.get("requestId")),
+      200,
+    );
+  });
+
+  app.put("/api/v1/telegram/nexbot-config", async (c) => {
+    const { db } = await requireSchemaGate(c, { allowMaintenance: false });
+    await requireAuthenticatedSession(c, db, { verifyCsrf: true });
+    const body = await parseJsonObject(c);
+    const modeRaw = readOptionalString(body, "mode");
+    const mode =
+      modeRaw === "nexbot" || modeRaw === "direct" ? modeRaw : undefined;
+    try {
+      const saved = await saveNexBotGatewayConfig({
+        db,
+        env: c.env,
+        mode,
+        apiBaseUrl: readOptionalString(body, "apiBaseUrl"),
+        serviceKey: readOptionalString(body, "serviceKey"),
+        apiToken: readOptionalString(body, "apiToken"),
+        callbackSecret: readOptionalString(body, "callbackSecret"),
+        adminRouteKey: readOptionalString(body, "adminRouteKey"),
+        clearSecrets: readOptionalBoolean(body, "clearSecrets") ?? false,
+      });
+      return c.json(successEnvelope(saved, c.get("requestId")), 200);
+    } catch (err) {
+      throw new AppHttpError(
+        400,
+        "BAD_INPUT",
+        err instanceof Error ? err.message : "保存 NexBot 网关配置失败。",
+      );
+    }
   });
 
   app.put("/api/v1/telegram/credentials", async (c) => {
