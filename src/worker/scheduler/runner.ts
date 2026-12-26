@@ -1,4 +1,4 @@
-import { addDays } from "../../domain/cycles/calendar";
+import { addDays, parseIsoDate } from "../../domain/cycles/calendar";
 import {
   evaluateLocalNotifyWindow,
   sanitizeBotErrorMessage,
@@ -11,7 +11,7 @@ import { issueDueBills } from "../db/bills";
 import { checkDatabaseWriteGate, fenceBusinessWrites } from "../db/installation";
 import { readPreferences } from "../db/settings";
 import { readAccountConsumptionCost } from "../db/weightedRates";
-import { prepareOutboxStatement, recordBillPayment } from "../db/settlements";
+import { recordBillPayment } from "../db/settlements";
 import {
   acquireJobLease,
   readNotificationRules,
@@ -43,31 +43,69 @@ export interface ScheduledCycleResult {
   outboxUnknown: number;
 }
 
-async function tryClaimDispatch(params: {
+function diffCalendarDays(fromIsoDate: string, toIsoDate: string): number {
+  const from = parseIsoDate(fromIsoDate);
+  const to = parseIsoDate(toIsoDate);
+  const fromUtc = Date.UTC(from.year, from.month - 1, from.day);
+  const toUtc = Date.UTC(to.year, to.month - 1, to.day);
+  return Math.round((toUtc - fromUtc) / 86_400_000);
+}
+
+export async function claimAndEnqueueReminder(params: {
   db: D1Database;
   dispatchKey: string;
   ruleKind: string;
   entityId: string;
   localDate: string;
-  outboxId: string;
+  eventType: string;
+  targetType: string;
+  targetId: string;
+  payload: unknown;
+  nowIso: string;
 }): Promise<boolean> {
-  const res = await params.db
-    .prepare(
-      `INSERT INTO reminder_dispatches (dispatch_key, rule_kind, entity_id, local_date, outbox_event_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(dispatch_key) DO NOTHING`,
-    )
-    .bind(
-      params.dispatchKey,
-      params.ruleKind,
-      params.entityId,
-      params.localDate,
-      params.outboxId,
-      new Date().toISOString(),
-    )
-    .run();
+  const outboxId = `obx_${crypto.randomUUID().slice(0, 8)}`;
+  const results = await params.db.batch([
+    params.db
+      .prepare(
+        `INSERT INTO outbox_events (
+           id, event_key, event_type, target_type, target_id, payload_json,
+           status, attempts, next_attempt_at, lease_until, last_error, created_at, updated_at
+         )
+         SELECT ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, ?
+         WHERE NOT EXISTS (
+           SELECT 1 FROM reminder_dispatches WHERE dispatch_key = ?
+         )
+         ON CONFLICT(event_key) DO NOTHING`,
+      )
+      .bind(
+        outboxId,
+        params.dispatchKey,
+        params.eventType,
+        params.targetType,
+        params.targetId,
+        JSON.stringify(params.payload),
+        params.nowIso,
+        params.nowIso,
+        params.nowIso,
+        params.dispatchKey,
+      ),
+    params.db
+      .prepare(
+        `INSERT INTO reminder_dispatches (dispatch_key, rule_kind, entity_id, local_date, outbox_event_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(dispatch_key) DO NOTHING`,
+      )
+      .bind(
+        params.dispatchKey,
+        params.ruleKind,
+        params.entityId,
+        params.localDate,
+        outboxId,
+        params.nowIso,
+      ),
+  ]);
 
-  return (res.meta.changes ?? 0) > 0;
+  return (results[0]?.meta?.changes ?? 0) > 0 && (results[1]?.meta?.changes ?? 0) > 0;
 }
 
 export async function runScheduledCycle(params: {
@@ -308,24 +346,19 @@ export async function runScheduledCycle(params: {
             }
           }
           const dispatchKey = `batch_init:${batch.id}`;
-          const outboxKey = `batch_init:${batch.id}`;
-          const claimed = await tryClaimDispatch({
+          const enqueued = await claimAndEnqueueReminder({
             db,
             dispatchKey,
             ruleKind: "car_bill_initial",
             entityId: batch.id,
             localDate: localToday,
-            outboxId: outboxKey,
+            eventType: "bill_batch.issued",
+            targetType: "bill_batch",
+            targetId: batch.id,
+            payload: { batchId: batch.id },
+            nowIso,
           });
-          if (claimed) {
-            await prepareOutboxStatement(db, {
-              eventKey: outboxKey,
-              eventType: "bill_batch.issued",
-              targetType: "bill_batch",
-              targetId: batch.id,
-              payload: { batchId: batch.id },
-              nowIso,
-            }).run();
+          if (enqueued) {
             scheduledReminders += 1;
           }
         }
@@ -402,25 +435,21 @@ export async function runScheduledCycle(params: {
               );
               if (canNotifyAdmin) {
                 const dKey = `renewal:${p.id}:${p.due_date}`;
-                const claimed = await tryClaimDispatch({
+                const enqueued = await claimAndEnqueueReminder({
                   db,
                   dispatchKey: dKey,
                   ruleKind: "renewal",
                   entityId: p.id,
                   localDate: localToday,
-                  outboxId: dKey,
+                  eventType: "admin.reminder",
+                  targetType: "admin",
+                  targetId: p.id,
+                  payload: {
+                    text: `📅 <b>平台续费提醒</b>\n订阅账单：${escapeTgHtml(p.title_snapshot)}\n待付金额：<b>${escapeTgHtml(formatMinorAmount(p.remaining_minor, p.currency_code, p.minor_units))}</b>\n到期日：<code>${escapeTgHtml(p.due_date)}</code>${shortfallLine}`,
+                  },
+                  nowIso,
                 });
-                if (claimed) {
-                  await prepareOutboxStatement(db, {
-                    eventKey: dKey,
-                    eventType: "admin.reminder",
-                    targetType: "admin",
-                    targetId: p.id,
-                    payload: {
-                      text: `📅 <b>平台续费提醒</b>\n订阅账单：${escapeTgHtml(p.title_snapshot)}\n待付金额：<b>${escapeTgHtml(formatMinorAmount(p.remaining_minor, p.currency_code, p.minor_units))}</b>\n到期日：<code>${escapeTgHtml(p.due_date)}</code>${shortfallLine}`,
-                    },
-                    nowIso,
-                  }).run();
+                if (enqueued) {
                   scheduledReminders += 1;
                 }
               }
@@ -451,25 +480,21 @@ export async function runScheduledCycle(params: {
               );
               if (canNotifyAdmin) {
                 const dKey = `low_bal:${acct.id}:${localToday}`;
-                const claimed = await tryClaimDispatch({
+                const enqueued = await claimAndEnqueueReminder({
                   db,
                   dispatchKey: dKey,
                   ruleKind: "low_balance",
                   entityId: acct.id,
                   localDate: localToday,
-                  outboxId: dKey,
+                  eventType: "admin.reminder",
+                  targetType: "admin",
+                  targetId: acct.id,
+                  payload: {
+                    text: `💰 <b>账户余额不足预警</b>\n账户：<b>${escapeTgHtml(acct.name)}</b>\n预计首次缺口日：<code>${escapeTgHtml(forecast.firstShortfallDate)}</code>\n建议补充：<b>${escapeTgHtml(formatMinorAmount(forecast.suggestedTopUpMinor, acct.currencyCode))}</b>`,
+                  },
+                  nowIso,
                 });
-                if (claimed) {
-                  await prepareOutboxStatement(db, {
-                    eventKey: dKey,
-                    eventType: "admin.reminder",
-                    targetType: "admin",
-                    targetId: acct.id,
-                    payload: {
-                      text: `💰 <b>账户余额不足预警</b>\n账户：<b>${escapeTgHtml(acct.name)}</b>\n预计首次缺口日：<code>${escapeTgHtml(forecast.firstShortfallDate)}</code>\n建议补充：<b>${escapeTgHtml(formatMinorAmount(forecast.suggestedTopUpMinor, acct.currencyCode))}</b>`,
-                    },
-                    nowIso,
-                  }).run();
+                if (enqueued) {
                   scheduledReminders += 1;
                 }
               }
@@ -477,8 +502,12 @@ export async function runScheduledCycle(params: {
           }
         }
 
-        // 2c) Car overdue / pre-due reminders: due-1, overdue +1/+3/+7 ONLY (D156-158, D249)
+        // 2c) Car overdue reminders: overdue days > 0 and divisible by N (D305)
         if (rules.overdueReminderEnabled) {
+          const intervalDays = Math.min(
+            30,
+            Math.max(1, Math.trunc(rules.overdueReminderIntervalDays || 3)),
+          );
           const openBatches = await db
             .prepare(
               `SELECT bb.id, bb.due_date
@@ -500,35 +529,27 @@ export async function runScheduledCycle(params: {
             .all<{ id: string; due_date: string }>();
 
           for (const batch of openBatches.results) {
-            const checkpoints: Array<{ key: string; date: string; label: string }> = [
-              { key: "pre_1", date: addDays(batch.due_date, -1), label: "明日到期付款提醒" },
-              { key: "od_1", date: addDays(batch.due_date, 1), label: "逾期第 1 天付款提醒" },
-              { key: "od_3", date: addDays(batch.due_date, 3), label: "逾期第 3 天付款提醒" },
-              { key: "od_7", date: addDays(batch.due_date, 7), label: "逾期第 7 天最后自动催款" },
-            ];
+            const overdueDays = diffCalendarDays(batch.due_date, localToday);
+            if (overdueDays <= 0 || overdueDays % intervalDays !== 0) continue;
 
-            for (const cp of checkpoints) {
-              if (localToday !== cp.date) continue;
-              const dKey = `car_rem:${cp.key}:${batch.id}`;
-              const claimed = await tryClaimDispatch({
-                db,
-                dispatchKey: dKey,
-                ruleKind: "car_reminder",
-                entityId: batch.id,
-                localDate: localToday,
-                outboxId: dKey,
-              });
-              if (claimed) {
-                await prepareOutboxStatement(db, {
-                  eventKey: dKey,
-                  eventType: "car_batch.reminder",
-                  targetType: "bill_batch",
-                  targetId: batch.id,
-                  payload: { batchId: batch.id, reasonLabel: cp.label },
-                  nowIso,
-                }).run();
-                scheduledReminders += 1;
-              }
+            const dKey = `car_rem:od_${overdueDays}:${batch.id}`;
+            const enqueued = await claimAndEnqueueReminder({
+              db,
+              dispatchKey: dKey,
+              ruleKind: "car_reminder",
+              entityId: batch.id,
+              localDate: localToday,
+              eventType: "car_batch.reminder",
+              targetType: "bill_batch",
+              targetId: batch.id,
+              payload: {
+                batchId: batch.id,
+                reasonLabel: `逾期第 ${overdueDays} 天付款提醒`,
+              },
+              nowIso,
+            });
+            if (enqueued) {
+              scheduledReminders += 1;
             }
           }
         }
@@ -539,27 +560,23 @@ export async function runScheduledCycle(params: {
         if (rules.dailyDigestEnabled && canNotifyAdmin) {
           if (!rules.dailyDigestOnlyWhenTodos || todoHighlights.length > 0) {
             const dKey = `digest:${localToday}`;
-            const claimed = await tryClaimDispatch({
+            const body =
+              todoHighlights.length > 0
+                ? `📋 <b>NexSub 每日待办摘要 (${escapeTgHtml(localToday)})</b>\n${todoHighlights.slice(0, 15).map(escapeTgHtml).join("\n")}`
+                : `📋 <b>NexSub 每日摘要 (${escapeTgHtml(localToday)})</b>\n今日暂无紧急待办。`;
+            const enqueued = await claimAndEnqueueReminder({
               db,
               dispatchKey: dKey,
               ruleKind: "daily_digest",
               entityId: "1",
               localDate: localToday,
-              outboxId: dKey,
+              eventType: "admin.digest",
+              targetType: "admin",
+              targetId: "1",
+              payload: { text: body },
+              nowIso,
             });
-            if (claimed) {
-              const body =
-                todoHighlights.length > 0
-                  ? `📋 <b>NexSub 每日待办摘要 (${escapeTgHtml(localToday)})</b>\n${todoHighlights.slice(0, 15).map(escapeTgHtml).join("\n")}`
-                  : `📋 <b>NexSub 每日摘要 (${escapeTgHtml(localToday)})</b>\n今日暂无紧急待办。`;
-              await prepareOutboxStatement(db, {
-                eventKey: dKey,
-                eventType: "admin.digest",
-                targetType: "admin",
-                targetId: "1",
-                payload: { text: body },
-                nowIso,
-              }).run();
+            if (enqueued) {
               scheduledReminders += 1;
             }
           }

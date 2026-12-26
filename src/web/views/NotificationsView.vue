@@ -16,7 +16,7 @@ import type {
   TelegramModuleStatusData,
   TelegramTargetItem,
 } from "../../shared/api";
-import { ApiClientError } from "../api/client";
+import { ApiClientError, getSettings } from "../api/client";
 import { listCarsApi } from "../api/s02";
 import { listQrAssetsApi, uploadQrAssetApi, deleteQrAssetApi } from "../api/s03";
 import {
@@ -80,6 +80,7 @@ const qrAssets = ref<QrAssetItem[]>([]);
 const outbox = ref<OutboxEventItem[]>([]);
 const jobRuns = ref<JobRunItem[]>([]);
 const diagnostics = ref<TelegramDiagnosticsResult | null>(null);
+const defaultDailyNotifyTime = ref("09:00");
 
 // 机器人直配弹窗
 const showBotConfigModal = ref(false);
@@ -243,7 +244,7 @@ function outboxEventTypeLabel(eventType: string): string {
     bill_batch_created: "新账期出账通知",
     car_bill_notify: "合租账单通知",
     bill_reminder: "到期与逾期提醒",
-    "car_batch.reminder": "到期与逾期提醒",
+    "car_batch.reminder": "逾期提醒",
     overdue_reminder: "逾期账单提醒",
     renewal_reminder: "余额不足续费提醒",
     low_balance_alert: "账户余额预警",
@@ -340,7 +341,7 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   errorMessage.value = null;
   try {
-    const [st, nbCfg, tgts, disc, carList, cfgList, qrs, rules, tpl, ob, runs] = await Promise.all([
+    const [st, nbCfg, tgts, disc, carList, cfgList, qrs, rules, tpl, ob, runs, prefs] = await Promise.all([
       getTelegramStatusApi(),
       getNexBotGatewayConfigApi().catch(() => null),
       listTelegramTargetsApi(),
@@ -352,8 +353,12 @@ async function loadAll(): Promise<void> {
       getMessageTemplateApi(),
       listOutboxEventsApi(),
       listJobRunsApi(),
+      getSettings().catch(() => null),
     ]);
     statusData.value = st;
+    if (prefs?.defaultDailyNotifyTime) {
+      defaultDailyNotifyTime.value = prefs.defaultDailyNotifyTime;
+    }
     nexbotConfig.value = nbCfg;
     targets.value = tgts;
     discoveries.value = disc;
@@ -773,6 +778,11 @@ async function handleTestSendCar(car: CarItem): Promise<void> {
 
 async function handleSaveRules(): Promise<void> {
   if (!rulesForm.value) return;
+  const intervalDays = Number(rulesForm.value.overdueReminderIntervalDays);
+  if (!Number.isInteger(intervalDays) || intervalDays < 1 || intervalDays > 30) {
+    errorMessage.value = "逾期提醒间隔天数必须为 1 到 30 之间的整数。";
+    return;
+  }
   saving.value = true;
   errorMessage.value = null;
   try {
@@ -782,6 +792,7 @@ async function handleSaveRules(): Promise<void> {
       lowBalanceEnabled: rulesForm.value.lowBalanceEnabled,
       carBillEnabled: rulesForm.value.carBillEnabled,
       overdueReminderEnabled: rulesForm.value.overdueReminderEnabled,
+      overdueReminderIntervalDays: intervalDays,
       leaveReminderEnabled: rulesForm.value.leaveReminderEnabled,
       dailyDigestEnabled: rulesForm.value.dailyDigestEnabled,
       dailyDigestOnlyWhenTodos: rulesForm.value.dailyDigestOnlyWhenTodos,
@@ -1519,11 +1530,35 @@ onBeforeUnmount(() => {
               <input v-model="rulesForm.carBillEnabled" type="checkbox" :disabled="props.maintenanceMode" />
               <span>新账期出账通知</span>
             </label>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <h3 class="form-section-title">逾期提醒</h3>
+          <div class="form-grid" style="align-items: end">
             <label class="checkbox-chip">
               <input v-model="rulesForm.overdueReminderEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>到期与逾期提醒</span>
+              <span>启用逾期提醒</span>
+            </label>
+            <label class="field">
+              <span>提醒间隔天数 N（1–30 天）</span>
+              <input
+                v-model.number="rulesForm.overdueReminderIntervalDays"
+                type="number"
+                min="1"
+                max="30"
+                step="1"
+                :disabled="props.maintenanceMode"
+              />
             </label>
           </div>
+          <p class="muted small" style="margin: 0">
+            发送时间：<strong>{{ defaultDailyNotifyTime }}</strong>（跟随系统设置的「日常提醒时间」）。
+            规则：账单逾期天数大于 0 且能被 {{ rulesForm.overdueReminderIntervalDays }} 整除时在合租群提醒，付清即停；自动跳过待审核申报、下车冲突及未开启通知的合租车。
+          </p>
+          <p class="muted small" style="margin: 0">
+            运行说明：系统每小时检查一次，单次最多派发 10 条，发送失败最多尝试 5 次，结果不明的不自动重发。
+          </p>
         </div>
 
         <div class="form-section">
@@ -1539,7 +1574,7 @@ onBeforeUnmount(() => {
             </label>
             <label class="checkbox-chip">
               <input v-model="rulesForm.dailyDigestEnabled" type="checkbox" :disabled="props.maintenanceMode" />
-              <span>每日待办汇总（09:00）</span>
+              <span>每日待办汇总（{{ defaultDailyNotifyTime }}）</span>
             </label>
             <label class="checkbox-chip">
               <input v-model="rulesForm.dailyDigestOnlyWhenTodos" type="checkbox" :disabled="props.maintenanceMode" />

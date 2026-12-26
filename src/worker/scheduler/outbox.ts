@@ -122,7 +122,7 @@ export async function processOutboxQueue(params: {
            WHERE status = 'leased'
              AND lease_until IS NOT NULL
              AND lease_until <= ?
-             AND event_type IN ('bill_batch.issued', 'admin.reminder', 'admin.alert', 'daily.summary')`,
+             AND event_type IN ('bill_batch.issued', 'car_batch.reminder', 'admin.reminder', 'admin.digest', 'admin.alert')`,
         )
         .bind(nowIso, nowIso),
       params.db
@@ -531,10 +531,10 @@ async function dispatchSingleOutboxRow(params: {
     return { status: "sent", detail: "已发送管理员审核私聊。" };
   }
 
-  // Group car reminder (pre-due / overdue 1/3/7 days, D156–158)
+  // Group car overdue reminder (every N overdue days, D305)
   if (row.event_type === "car_batch.reminder") {
     if (!params.rules.overdueReminderEnabled) {
-      return { status: "skipped", detail: "催款提醒开关已关闭。" };
+      return { status: "skipped", detail: "逾期提醒开关已关闭。" };
     }
     const batchId = row.target_id;
     const binding = await db
@@ -576,11 +576,11 @@ async function dispatchSingleOutboxRow(params: {
       }>();
 
     if (unpaid.results.length === 0) {
-      return { status: "skipped", detail: "无待催款成员（已结清或处于待审核状态）。" };
+      return { status: "skipped", detail: "无待提醒成员（已结清或处于待审核状态）。" };
     }
 
     const reasonLabel =
-      typeof payload.reasonLabel === "string" ? payload.reasonLabel : "付款提醒";
+      typeof payload.reasonLabel === "string" ? payload.reasonLabel : "逾期提醒";
     const listLines = unpaid.results.map(
       (u) =>
         `• <b>${escapeTgHtml(u.member_name)}</b>：待付 ${escapeTgHtml(formatMinorAmount(u.remaining_minor, u.currency_code, u.minor_units))}`,
@@ -604,7 +604,7 @@ async function dispatchSingleOutboxRow(params: {
         retryAfterSeconds: res.retryAfterSeconds,
       };
     }
-    return { status: "sent", detail: "已引用原账单发送催款提醒。" };
+    return { status: "sent", detail: "已引用原账单发送逾期提醒。" };
   }
 
   // Generic Admin DM alerts / daily digest / renewal / low balance / scheduled leave

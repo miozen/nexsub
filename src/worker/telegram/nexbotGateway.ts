@@ -1245,7 +1245,7 @@ export async function dispatchOutboxRowViaNexBot(params: {
 
   if (row.event_type === "car_batch.reminder") {
     if (!rules.overdueReminderEnabled) {
-      return { status: "skipped", detail: "催款提醒开关已关闭。" };
+      return { status: "skipped", detail: "逾期提醒开关已关闭。" };
     }
     const batchRow = await db
       .prepare(`SELECT car_id FROM bill_batches WHERE id = ? LIMIT 1`)
@@ -1274,11 +1274,11 @@ export async function dispatchOutboxRowViaNexBot(params: {
       }>();
 
     if (unpaid.results.length === 0) {
-      return { status: "skipped", detail: "无待催款成员。" };
+      return { status: "skipped", detail: "无待提醒成员（已结清或处于待审核状态）。" };
     }
 
     const reasonLabel =
-      typeof payload.reasonLabel === "string" ? payload.reasonLabel : "付款提醒";
+      typeof payload.reasonLabel === "string" ? payload.reasonLabel : "逾期提醒";
     const text = [
       `⏰ <b>${escapeTgHtml(reasonLabel)}</b>`,
       ...unpaid.results.map(

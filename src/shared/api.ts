@@ -641,6 +641,7 @@ export interface NotificationRulesConfig {
   lowBalanceEnabled: boolean;
   carBillEnabled: boolean;
   overdueReminderEnabled: boolean;
+  overdueReminderIntervalDays: number;
   leaveReminderEnabled: boolean;
   dailyDigestEnabled: boolean;
   dailyDigestOnlyWhenTodos: boolean;

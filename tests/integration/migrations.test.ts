@@ -79,10 +79,11 @@ describe("D1 migrations and installation metadata", () => {
       "0010_s08_telegram_bot_secrets.sql",
       "0011_audit_qr_composite.sql",
       "0012_r2_backup_guard_and_indexes.sql",
+      "0013_overdue_reminder_interval.sql",
     ]);
   });
 
-  it("migrates v10 data to v12 without overwriting existing Telegram ciphertext or runtime epoch", async () => {
+  it("migrates v10 data to v13 without overwriting existing Telegram ciphertext or runtime epoch", async () => {
     await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS.slice(0, 10));
     expect((await readInstallationState(testEnv.DB)).installation?.schemaVersion).toBe(10);
     await testEnv.DB.prepare("UPDATE preferences SET base_currency = 'USD', theme = 'dark' WHERE id = 1").run();
@@ -90,9 +91,13 @@ describe("D1 migrations and installation metadata", () => {
     await testEnv.DB.prepare("UPDATE telegram_bot_secrets SET bot_token_enc = 'v1:synthetic:legacy' WHERE id = 1").run();
     await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
     const install = await readInstallationState(testEnv.DB);
-    expect(install.installation?.schemaVersion).toBe(12);
+    expect(install.installation?.schemaVersion).toBe(13);
     expect(install.installation?.runtimeEpoch).toBe(7);
     expect(install.installation?.maintenanceMode).toBe(true);
+    const rule = await testEnv.DB
+      .prepare("SELECT overdue_reminder_enabled, overdue_reminder_interval_days FROM notification_rules WHERE id = 1")
+      .first();
+    expect(rule).toEqual({ overdue_reminder_enabled: 1, overdue_reminder_interval_days: 3 });
     const prefs = await testEnv.DB.prepare("SELECT base_currency, theme FROM preferences WHERE id = 1").first();
     expect(prefs).toEqual({base_currency: "CNY", theme: "dark"});
     const secret = await testEnv.DB.prepare("SELECT bot_token_enc FROM telegram_bot_secrets WHERE id = 1").first();
