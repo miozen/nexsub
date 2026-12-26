@@ -859,6 +859,7 @@ export async function getDashboardOverview(
     if (b.direction === "payable" && b.due_date <= addDays(localToday, 7)) {
       todos.push({
         id: `todo_pay_${b.id}`,
+        entityId: b.id,
         kind: "payable_due",
         urgency: isOverdue ? "high" : "medium",
         dueDate: b.due_date,
@@ -880,6 +881,8 @@ export async function getDashboardOverview(
         );
         todos.push({
           id: `todo_od_${b.id}`,
+          entityId: b.id,
+          highlightName: b.subject_name_snapshot,
           kind: "receivable_overdue",
           urgency: "high",
           dueDate: b.due_date,
@@ -891,13 +894,18 @@ export async function getDashboardOverview(
     }
 
     if (b.due_date >= localToday && b.due_date <= windowEnd) {
+      const isReceivable = b.direction === "receivable";
       agenda.push({
         id: `ag_bill_${b.id}`,
+        entityId: b.id,
+        highlightName: isReceivable ? b.subject_name_snapshot : null,
         date: b.due_date,
-        kind: b.direction === "payable" ? "renewal" : "receivable",
-        title: `${b.direction === "payable" ? "续费应付" : "合租收款"}：${b.title_snapshot}`,
+        kind: isReceivable ? "receivable" : "renewal",
+        title: isReceivable
+          ? `合租收款：${b.subject_name_snapshot}`
+          : `续费应付：${b.title_snapshot}`,
         amountLabel: amtText,
-        statusLabel: "待结清",
+        statusLabel: isReceivable ? b.title_snapshot : "待结清",
         targetTab: "bills",
       });
     }
@@ -919,11 +927,13 @@ export async function getDashboardOverview(
   for (const lv of upcomingLeavesRes.results) {
     agenda.push({
       id: `ag_lv_${lv.id}`,
+      entityId: lv.id,
+      highlightName: lv.display_name,
       date: lv.leave_effective_date,
       kind: "member_change",
-      title: `计划下车：${lv.display_name}（${lv.car_title}）`,
+      title: `计划下车：${lv.display_name}`,
       amountLabel: null,
-      statusLabel: "即将下车",
+      statusLabel: `${lv.car_title} · 即将下车`,
       targetTab: "cars",
     });
   }
@@ -954,6 +964,7 @@ export async function getDashboardOverview(
       const units = minorMap.get(acct.currencyCode) ?? 2;
       todos.push({
         id: `todo_low_${acct.id}`,
+        entityId: acct.id,
         kind: "low_balance",
         urgency: "high",
         dueDate: fc.firstShortfallDate,

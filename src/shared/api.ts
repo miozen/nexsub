@@ -815,6 +815,8 @@ export type DerivedTodoKind =
 
 export interface DerivedTodoItem {
   id: string;
+  entityId?: string | null;
+  highlightName?: string | null;
   kind: DerivedTodoKind;
   urgency: "high" | "medium" | "low";
   dueDate: string | null;
@@ -827,6 +829,8 @@ export type AgendaKindFilter = "all" | "renewal" | "receivable" | "member_change
 
 export interface AgendaTimelineItem {
   id: string;
+  entityId?: string | null;
+  highlightName?: string | null;
   date: string;
   kind: Exclude<AgendaKindFilter, "all">;
   title: string;
