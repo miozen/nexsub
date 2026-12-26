@@ -279,6 +279,88 @@ describe("S05 Financial Reports, Derived Dashboard, Safe CSV Import/Export & Ops
     expect(dash2.todos.some((t) => t.kind === "payable_due")).toBe(false);
   });
 
+  it("populates shared entityId for payable deduplication and highlights member names on car receivable agenda items", async () => {
+    const { app, env: cfgEnv, cookie } = await setupAuth();
+
+    // Use a date 3 days from today so the bill appears in both todos (<=7d) and agenda (windowDays=7)
+    const now = new Date();
+    const due = new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000);
+    const dueStr = due.toISOString().slice(0, 10);
+    const todayStr = now.toISOString().slice(0, 10);
+
+    const hostSub = await createSubscription({
+      db: cfgEnv.DB,
+      name: "HBO Max",
+      businessType: "shared_host",
+      billingMode: "recurring",
+      amountMinor: 2400,
+      currencyCode: "CNY",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      anchorDate: dueStr,
+      requestId: "req_ov_sub",
+    });
+    if (!hostSub.ok) throw new Error(hostSub.message);
+
+    const car = await createCar({
+      db: cfgEnv.DB,
+      subscriptionId: hostSub.subscriptionId,
+      title: "Apple One 印度合租车",
+      totalCapacity: 4,
+      reservedOwnerSeats: 1,
+      reservedPendingSeats: 0,
+      disabledSeats: 0,
+      defaultAmountMinor: 1800,
+      currencyCode: "CNY",
+      requestId: "req_ov_car",
+    });
+    if (!car.ok) throw new Error(car.message);
+
+    const member = await createMember({
+      db: cfgEnv.DB,
+      displayName: "牛魔的酬宾",
+      requestId: "req_ov_mem",
+    });
+    if (!member.ok) throw new Error(member.message);
+
+    const join = await joinCarMember({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      memberId: member.member.id,
+      startDate: dueStr,
+      anchorDate: dueStr,
+      cycleUnit: "month",
+      cycleInterval: 1,
+      priceConfirmed: true,
+      joinChargeMode: "next_cycle",
+      requestId: "req_ov_join",
+    });
+    if (!join.ok) throw new Error(join.message);
+
+    await issueDueBills({ db: cfgEnv.DB, asOfDate: todayStr, requestId: "req_ov_issue" });
+
+    const dashResp = await app.fetch(
+      new Request("https://nexsub.local/api/v1/reports/dashboard?windowDays=7", {
+        headers: { Cookie: cookie },
+      }),
+      cfgEnv,
+    );
+    expect(dashResp.status).toBe(200);
+    const dash = ((await dashResp.json()) as ApiSuccess<DashboardOverviewData>).data;
+
+    // 1) Payable bill in both todos and agenda shares the exact same entityId for reliable deduplication
+    const payTodo = dash.todos.find((t) => t.kind === "payable_due");
+    const payAgenda = dash.agenda.find((a) => a.kind === "renewal");
+    expect(payTodo?.entityId).toBeTruthy();
+    expect(payAgenda?.entityId).toBe(payTodo?.entityId);
+
+    // 2) Car receivable agenda item highlights the member name and moves car/cycle into statusLabel
+    const recAgenda = dash.agenda.find((a) => a.kind === "receivable");
+    expect(recAgenda?.highlightName).toBe("牛魔的酬宾");
+    expect(recAgenda?.title).toBe("合租收款：牛魔的酬宾");
+    expect(recAgenda?.statusLabel).toContain("Apple One 印度合租车");
+  });
+
   it("AC-M12 / AC-M11 / AC-15: validates/commits idempotent CSV import without creating bills, escapes CSV export formulas, redacts diagnostics, and preserves receipts on cleanup", async () => {
     const { app, env: cfgEnv, cookie, csrf } = await setupAuth();
 

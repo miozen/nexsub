@@ -108,12 +108,33 @@ interface UnifiedActionRow {
   dateBadgeClass: string;
   typeLabel: string;
   title: string;
+  titlePrefix: string;
+  highlightName: string | null;
+  titleSuffix: string;
   detail: string;
   amountText: string;
   urgent: boolean;
   sortRank: number;
   sortDate: string;
   targetTab: DerivedTodoItem["targetTab"];
+}
+
+function splitHighlightedTitle(
+  title: string,
+  highlightName?: string | null,
+): { titlePrefix: string; highlightName: string | null; titleSuffix: string } {
+  if (!highlightName) {
+    return { titlePrefix: title, highlightName: null, titleSuffix: "" };
+  }
+  const idx = title.indexOf(highlightName);
+  if (idx === -1) {
+    return { titlePrefix: title, highlightName: null, titleSuffix: "" };
+  }
+  return {
+    titlePrefix: title.slice(0, idx),
+    highlightName,
+    titleSuffix: title.slice(idx + highlightName.length),
+  };
 }
 
 function todoTypeLabel(kind: DerivedTodoItem["kind"]): string {
@@ -133,7 +154,14 @@ function todoTypeLabel(kind: DerivedTodoItem["kind"]): string {
   }
 }
 
-function extractCoreEntityId(rawId: string): string | null {
+function extractCoreEntityId(rawId: string, explicitEntityId?: string | null): string | null {
+  if (explicitEntityId && explicitEntityId.trim().length > 0) {
+    return explicitEntityId.trim();
+  }
+  const stripped = rawId.replace(/^(?:todo_pay_|todo_od_|todo_low_|ag_bill_|ag_lv_)/, "");
+  if (stripped !== rawId && stripped.length > 0) {
+    return stripped;
+  }
   const m = /(bill_[a-zA-Z0-9_-]+|sub_[a-zA-Z0-9_-]+|acct_[a-zA-Z0-9_-]+|mship_[a-zA-Z0-9_-]+)/.exec(
     rawId,
   );
@@ -159,7 +187,7 @@ const unifiedActionRows = computed<UnifiedActionRow[]>(() => {
   );
 
   for (const t of overview.todos) {
-    const coreId = extractCoreEntityId(t.id);
+    const coreId = extractCoreEntityId(t.id, t.entityId);
     if (coreId) seenEntityIds.add(coreId);
     if (t.dueDate) {
       seenTitleDates.add(`${t.title}|${t.dueDate}`);
@@ -203,12 +231,14 @@ const unifiedActionRows = computed<UnifiedActionRow[]>(() => {
       }
     }
 
+    const titleParts = splitHighlightedTitle(t.title, t.highlightName);
     rows.push({
       key: `todo:${t.id}`,
       dateLabel,
       dateBadgeClass,
       typeLabel: todoTypeLabel(t.kind),
       title: t.title,
+      ...titleParts,
       detail: t.detail,
       amountText,
       urgent: isUrgent,
@@ -219,7 +249,7 @@ const unifiedActionRows = computed<UnifiedActionRow[]>(() => {
   }
 
   for (const ag of overview.agenda) {
-    const coreId = extractCoreEntityId(ag.id);
+    const coreId = extractCoreEntityId(ag.id, ag.entityId);
     if (coreId && seenEntityIds.has(coreId)) continue;
     if (seenTitleDates.has(`${ag.title}|${ag.date}`)) continue;
 
@@ -245,12 +275,14 @@ const unifiedActionRows = computed<UnifiedActionRow[]>(() => {
           ? "收款"
           : "下车";
 
+    const titleParts = splitHighlightedTitle(ag.title, ag.highlightName);
     rows.push({
       key: `ag:${ag.id}`,
       dateLabel,
       dateBadgeClass,
       typeLabel,
       title: ag.title,
+      ...titleParts,
       detail: ag.statusLabel,
       amountText: ag.amountLabel ?? "-",
       urgent: isOverdue,
@@ -443,7 +475,14 @@ onBeforeUnmount(() => {
                   <span class="badge badge-muted">{{ row.typeLabel }}</span>
                 </td>
                 <td>
-                  <div><strong>{{ row.title }}</strong></div>
+                  <div>
+                    <template v-if="row.highlightName">
+                      <span class="action-title-prefix">{{ row.titlePrefix }}</span>
+                      <span class="action-member-highlight">{{ row.highlightName }}</span>
+                      <span v-if="row.titleSuffix">{{ row.titleSuffix }}</span>
+                    </template>
+                    <strong v-else>{{ row.title }}</strong>
+                  </div>
                   <div v-if="row.detail" class="muted small">{{ row.detail }}</div>
                 </td>
                 <td class="tabular-nums">{{ row.amountText }}</td>
@@ -583,3 +622,18 @@ onBeforeUnmount(() => {
     </template>
   </div>
 </template>
+
+<style scoped>
+.action-title-prefix {
+  font-weight: 600;
+}
+
+.action-member-highlight {
+  display: inline-block;
+  padding: 0.06rem 0.45rem;
+  border-radius: 5px;
+  font-weight: 700;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+</style>

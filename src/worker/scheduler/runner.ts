@@ -269,12 +269,13 @@ export async function runScheduledCycle(params: {
         }
       }
 
-      // Enqueue initial car bill batches for fresh (non-stale-catchup) open batches (D156, D163, D221, AC-M07)
+      // Enqueue initial car bill batches for fresh (non-stale-catchup) open batches
+      // only after each batch's local notify time (default 09:00) or explicit forceReminders (D156, D161, D163, D221, D303, AC-M07)
       if (rules.globalEnabled && rules.carBillEnabled) {
         const minBatchDueForInitial = addDays(localToday, -1);
         const freshBatches = await db
           .prepare(
-            `SELECT bb.id, bb.due_date
+            `SELECT bb.id, bb.due_date, bb.timezone_snapshot, bb.notify_time_snapshot
              FROM bill_batches bb
              INNER JOIN car_notification_configs cnc ON cnc.car_id = bb.car_id
              WHERE bb.status = 'open'
@@ -288,9 +289,24 @@ export async function runScheduledCycle(params: {
              LIMIT 20`,
           )
           .bind(minBatchDueForInitial)
-          .all<{ id: string; due_date: string }>();
+          .all<{
+            id: string;
+            due_date: string;
+            timezone_snapshot: string | null;
+            notify_time_snapshot: string | null;
+          }>();
 
         for (const batch of freshBatches.results) {
+          if (!params.forceReminders) {
+            const batchWindow = evaluateLocalNotifyWindow(
+              batch.timezone_snapshot || prefs.timezone,
+              batch.notify_time_snapshot || prefs.defaultDailyNotifyTime,
+              now,
+            );
+            if (!batchWindow.windowReached) {
+              continue;
+            }
+          }
           const dispatchKey = `batch_init:${batch.id}`;
           const outboxKey = `batch_init:${batch.id}`;
           const claimed = await tryClaimDispatch({
@@ -476,6 +492,7 @@ export async function runScheduledCycle(params: {
                    WHERE b.batch_id = bb.id
                      AND b.status = 'pending'
                      AND b.remaining_minor > 0
+                     AND b.leave_conflict = 0
                      AND NOT EXISTS (SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending')
                  )
                LIMIT 30`,

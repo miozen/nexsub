@@ -8,7 +8,7 @@ import {
   listQrAssets,
 } from "../../src/worker/db/accounts";
 import { issueDueBills } from "../../src/worker/db/bills";
-import { createCar, joinCarMember } from "../../src/worker/db/cars";
+import { createCar, joinCarMember, leaveCarMember } from "../../src/worker/db/cars";
 import { setAutomationPaused, setMaintenanceMode } from "../../src/worker/db/installation";
 import { createMember } from "../../src/worker/db/members";
 import {
@@ -754,5 +754,380 @@ describe("S04 Scheduler, Lease Guards, Outbox Retries/Unknown, Overdue Limits & 
     for (const name of memberNames) {
       expect(upgradedText).toContain(name);
     }
+  });
+
+  it("D303: defers initial car bill group push until local notify_time (09:00 default) while still issuing bills at 00:00", async () => {
+    const { env: cfgEnv } = await setupInitializedEnv();
+    const sub = await createSubscription({
+      db: cfgEnv.DB,
+      name: "D303 Notify Window Sub",
+      businessType: "shared_host",
+      billingMode: "recurring",
+      amountMinor: 10000,
+      currencyCode: "CNY",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      anchorDate: "2026-12-29",
+      requestId: "req_d303_sub",
+    });
+    if (!sub.ok) throw new Error(sub.message);
+
+    const car = await createCar({
+      db: cfgEnv.DB,
+      subscriptionId: sub.subscriptionId,
+      title: "D303 早上九点车",
+      totalCapacity: 3,
+      reservedOwnerSeats: 1,
+      reservedPendingSeats: 0,
+      disabledSeats: 0,
+      defaultAmountMinor: 3000,
+      currencyCode: "CNY",
+      requestId: "req_d303_car",
+    });
+    if (!car.ok) throw new Error(car.message);
+
+    const m = await createMember({
+      db: cfgEnv.DB,
+      displayName: "车友甲",
+      requestId: "req_d303_m",
+    });
+    if (!m.ok) throw new Error(m.message);
+
+    const join = await joinCarMember({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      memberId: m.member.id,
+      startDate: "2026-12-29",
+      anchorDate: "2026-12-29",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      priceConfirmed: true,
+      joinChargeMode: "next_cycle",
+      requestId: "req_d303_join",
+    });
+    if (!join.ok) throw new Error(join.message);
+
+    const targetId = await upsertTelegramTarget({
+      db: cfgEnv.DB,
+      chatId: "-100999303",
+      chatType: "supergroup",
+      title: "D303 测试群",
+      botCanSend: true,
+      botCanPin: true,
+    });
+    await upsertCarNotificationConfig({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      targetId,
+      qrAssetIds: [],
+      themeOverride: null,
+      pinBillOverride: false,
+      customTitle: "",
+      customOpening: "",
+      customClosing: "",
+      customSalutation: "",
+      hideOptionalSummary: false,
+      notifyEnabled: true,
+      requestId: "req_d303_cnc",
+    });
+
+    const sentTexts: string[] = [];
+    const mockTransport: TelegramTransport = {
+      async callMethod(_tok, method, body) {
+        const b = body as Record<string, unknown>;
+        if (method === "sendMessage") {
+          sentTexts.push(String(b.text ?? ""));
+          return { httpStatus: 200, json: { ok: true, result: { message_id: 3031 } } };
+        }
+        return { httpStatus: 200, json: { ok: true, result: true } };
+      },
+    };
+
+    // 2026-12-22 00:00 Asia/Shanghai (2026-12-21T16:00:00Z): bill is issued, but NOT pushed to group yet
+    const midnightRun = await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-22",
+      now: new Date("2026-12-21T16:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(midnightRun.generatedBills).toBeGreaterThanOrEqual(1);
+    expect(midnightRun.outboxSent).toBe(0);
+    expect(sentTexts.length).toBe(0);
+
+    // 2026-12-22 09:00 Asia/Shanghai (2026-12-22T01:00:00Z): initial batch push fires cleanly
+    const morningRun = await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-22",
+      now: new Date("2026-12-22T01:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(morningRun.outboxSent).toBe(1);
+    expect(sentTexts.length).toBe(1);
+    expect(sentTexts[0]).toContain("车友甲");
+  });
+
+  it("D304: leaving after pre-issue auto-closes unpaid future bills, updates group message, stops pre-due/overdue reminders, and suppresses conflict bill reminders", async () => {
+    const { env: cfgEnv } = await setupInitializedEnv();
+    const sub = await createSubscription({
+      db: cfgEnv.DB,
+      name: "D304 Leave Close Sub",
+      businessType: "shared_host",
+      billingMode: "recurring",
+      amountMinor: 12000,
+      currencyCode: "CNY",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      anchorDate: "2026-12-29",
+      requestId: "req_d304_sub",
+    });
+    if (!sub.ok) throw new Error(sub.message);
+
+    const car = await createCar({
+      db: cfgEnv.DB,
+      subscriptionId: sub.subscriptionId,
+      title: "D304 下车关闭测试车",
+      totalCapacity: 4,
+      reservedOwnerSeats: 1,
+      reservedPendingSeats: 0,
+      disabledSeats: 0,
+      defaultAmountMinor: 3000,
+      currencyCode: "CNY",
+      requestId: "req_d304_car",
+    });
+    if (!car.ok) throw new Error(car.message);
+
+    const mA = await createMember({ db: cfgEnv.DB, displayName: "成员A", requestId: "req_d304_ma" });
+    const mB = await createMember({ db: cfgEnv.DB, displayName: "成员B", requestId: "req_d304_mb" });
+    const mC = await createMember({ db: cfgEnv.DB, displayName: "成员C", requestId: "req_d304_mc" });
+    if (!mA.ok || !mB.ok || !mC.ok) throw new Error("member create failed");
+
+    const jA = await joinCarMember({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      memberId: mA.member.id,
+      startDate: "2026-11-29",
+      anchorDate: "2026-12-29",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      priceConfirmed: true,
+      joinChargeMode: "next_cycle",
+      requestId: "req_d304_ja",
+    });
+    const jB = await joinCarMember({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      memberId: mB.member.id,
+      startDate: "2026-11-29",
+      anchorDate: "2026-12-29",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      priceConfirmed: true,
+      joinChargeMode: "next_cycle",
+      requestId: "req_d304_jb",
+    });
+    const jC = await joinCarMember({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      memberId: mC.member.id,
+      startDate: "2026-11-29",
+      anchorDate: "2026-12-29",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      priceConfirmed: true,
+      joinChargeMode: "next_cycle",
+      requestId: "req_d304_jc",
+    });
+    if (!jA.ok || !jB.ok || !jC.ok) throw new Error("join failed");
+
+    const targetId = await upsertTelegramTarget({
+      db: cfgEnv.DB,
+      chatId: "-100999304",
+      chatType: "supergroup",
+      title: "D304 合租群",
+      botCanSend: true,
+      botCanPin: true,
+    });
+    await upsertCarNotificationConfig({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      targetId,
+      qrAssetIds: [],
+      themeOverride: null,
+      pinBillOverride: false,
+      customTitle: "",
+      customOpening: "",
+      customClosing: "",
+      customSalutation: "",
+      hideOptionalSummary: false,
+      notifyEnabled: true,
+      requestId: "req_d304_cnc",
+    });
+
+    const events: Array<{ method: string; text: string; buttonLabels: string[] }> = [];
+    let nextMsgId = 4000;
+    const mockTransport: TelegramTransport = {
+      async callMethod(_tok, method, body) {
+        const b = body as Record<string, unknown>;
+        const markup = b.reply_markup as
+          | { inline_keyboard?: Array<Array<{ text: string }>> }
+          | undefined;
+        const buttonLabels = (markup?.inline_keyboard ?? []).flat().map((btn) => btn.text);
+        if (method === "sendMessage" || method === "editMessageText") {
+          events.push({ method, text: String(b.text ?? ""), buttonLabels });
+        }
+        if (method === "sendMessage") {
+          nextMsgId += 1;
+          return { httpStatus: 200, json: { ok: true, result: { message_id: nextMsgId } } };
+        }
+        return { httpStatus: 200, json: { ok: true, result: true } };
+      },
+    };
+
+    // 1) 12-22 09:00: pre-issue 12-29 bills and send to group
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-22",
+      now: new Date("2026-12-22T01:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(events.length).toBe(1);
+    expect(events[0]?.text).toContain("成员A");
+    expect(events[0]?.text).toContain("成员B");
+    expect(events[0]?.text).toContain("成员C");
+
+    // 2) Record partial payment for C so C becomes a conflict-only leave bill
+    const billC = await cfgEnv.DB.prepare(
+      `SELECT id FROM bills WHERE subject_id = ? AND service_start_date = '2026-12-29'`,
+    )
+      .bind(jC.membershipId)
+      .first<{ id: string }>();
+    if (!billC) throw new Error("missing billC");
+    await recordBillPayment({
+      db: cfgEnv.DB,
+      billId: billC.id,
+      billMinor: 1000,
+      source: "manual_verified",
+      commandKey: "cmd_d304_partial_c",
+      requestId: "req_d304_partial_c",
+    });
+
+    // 3) 12-25: A leaves (scheduled for 12-29), C leaves (scheduled for 12-29)
+    const mshipA = await cfgEnv.DB.prepare(
+      `SELECT version FROM memberships WHERE id = ?`,
+    )
+      .bind(jA.membershipId)
+      .first<{ version: number }>();
+    const mshipC = await cfgEnv.DB.prepare(
+      `SELECT version FROM memberships WHERE id = ?`,
+    )
+      .bind(jC.membershipId)
+      .first<{ version: number }>();
+    if (!mshipA || !mshipC) throw new Error("missing memberships");
+
+    const leaveA = await leaveCarMember({
+      db: cfgEnv.DB,
+      membershipId: jA.membershipId,
+      effectiveDate: "2026-12-29",
+      expectedVersion: mshipA.version,
+      requestId: "req_d304_leave_a",
+    });
+    expect(leaveA.ok).toBe(true);
+    if (!leaveA.ok) throw new Error(leaveA.message);
+    expect(leaveA.closedBillCount).toBe(1);
+    expect(leaveA.conflictBillCount).toBe(0);
+
+    const leaveC = await leaveCarMember({
+      db: cfgEnv.DB,
+      membershipId: jC.membershipId,
+      effectiveDate: "2026-12-29",
+      expectedVersion: mshipC.version,
+      requestId: "req_d304_leave_c",
+    });
+    expect(leaveC.ok).toBe(true);
+    if (!leaveC.ok) throw new Error(leaveC.message);
+    expect(leaveC.closedBillCount).toBe(0);
+    expect(leaveC.conflictBillCount).toBe(1);
+
+    const billAAfter = await cfgEnv.DB.prepare(
+      `SELECT status, remaining_minor, leave_conflict FROM bills WHERE subject_id = ? AND service_start_date = '2026-12-29'`,
+    )
+      .bind(jA.membershipId)
+      .first<{ status: string; remaining_minor: number; leave_conflict: number }>();
+    expect(billAAfter).toEqual({ status: "voided", remaining_minor: 0, leave_conflict: 1 });
+
+    // Dispatch outbox -> group message edited in place: A shows 已下车关闭 and A's button is removed
+    events.length = 0;
+    await processOutboxQueue({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runtimeEpoch: 1,
+      transport: mockTransport,
+    });
+    expect(events.length).toBe(1);
+    expect(events[0]?.method).toBe("editMessageText");
+    expect(events[0]?.text).toContain("已下车关闭");
+    expect(events[0]?.buttonLabels.some((t) => t.includes("成员A"))).toBe(false);
+    expect(events[0]?.buttonLabels.some((t) => t.includes("成员B"))).toBe(true);
+
+    // 4) 12-28 09:00 (pre_1) & 12-30 09:00 (od_1): only B is reminded; neither A nor conflict C is reminded
+    events.length = 0;
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-28",
+      now: new Date("2026-12-28T01:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(events.length).toBe(1);
+    expect(events[0]?.text).toContain("明日到期付款提醒");
+    expect(events[0]?.text).toContain("成员B");
+    expect(events[0]?.text).not.toContain("成员A");
+    expect(events[0]?.text).not.toContain("成员C");
+
+    events.length = 0;
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-30",
+      now: new Date("2026-12-30T01:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(events.length).toBe(1);
+    expect(events[0]?.text).toContain("逾期第 1 天付款提醒");
+    expect(events[0]?.text).toContain("成员B");
+    expect(events[0]?.text).not.toContain("成员A");
+    expect(events[0]?.text).not.toContain("成员C");
+
+    // 5) Next cycle (2027-01-22 09:00 for 2027-01-29): only B gets a new bill; A gets none
+    events.length = 0;
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2027-01-22",
+      now: new Date("2027-01-22T01:00:00Z"),
+      transport: mockTransport,
+    });
+    const nextBillsA = await cfgEnv.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM bills WHERE subject_id = ? AND service_start_date = '2027-01-29'`,
+    )
+      .bind(jA.membershipId)
+      .first<{ cnt: number }>();
+    const nextBillsB = await cfgEnv.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM bills WHERE subject_id = ? AND service_start_date = '2027-01-29'`,
+    )
+      .bind(jB.membershipId)
+      .first<{ cnt: number }>();
+    expect(nextBillsA?.cnt).toBe(0);
+    expect(nextBillsB?.cnt).toBe(1);
+    expect(events.some((e) => e.text.includes("成员B") && !e.text.includes("成员A"))).toBe(true);
   });
 });

@@ -25,6 +25,10 @@ import type {
 } from "../../shared/api";
 import { prepareAuditStatement } from "./audit";
 import { readPreferences } from "./settings";
+import {
+  prepareBatchStatusSyncStatement,
+  prepareOutboxStatement,
+} from "./settlements";
 
 interface CarRow {
   id: string;
@@ -1208,9 +1212,11 @@ export async function joinCarMember(params: {
 }
 
 /**
- * Immediate or scheduled leave (D36, D37, D265, AC-H05, AC-M02).
- * Releases seat when effectiveDate <= localToday; flags any pre-issued bills
- * starting on or after effectiveDate as leave_conflict without erasing debt.
+ * Immediate or scheduled leave (D36, D37, D265, D280, D304, AC-H05, AC-M02).
+ * Releases seat when effectiveDate <= localToday; automatically closes unpaid,
+ * claim-free pre-issued bills starting on or after effectiveDate (syncing batch
+ * status and Telegram group message), and flags settled/pending-claim conflict
+ * bills as leave_conflict without erasing paid amounts.
  */
 export async function leaveCarMember(params: {
   db: D1Database;
@@ -1219,7 +1225,12 @@ export async function leaveCarMember(params: {
   expectedVersion: number;
   requestId: string;
 }): Promise<
-  | { ok: true; immediate: boolean }
+  | {
+      ok: true;
+      immediate: boolean;
+      closedBillCount: number;
+      conflictBillCount: number;
+    }
   | {
       ok: false;
       code: "BAD_INPUT" | "NOT_FOUND" | "CONFLICT" | "UNPROCESSABLE_ENTITY";
@@ -1262,12 +1273,40 @@ export async function leaveCarMember(params: {
     };
   }
 
+  const futurePendingBills = await params.db
+    .prepare(
+      `SELECT b.id, b.batch_id, b.net_settled_minor, b.version,
+              EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
+       FROM bills b
+       WHERE b.subject_type = 'membership'
+         AND b.subject_id = ?
+         AND b.status = 'pending'
+         AND b.service_start_date >= ?`,
+    )
+    .bind(mship.id, params.effectiveDate)
+    .all<{
+      id: string;
+      batch_id: string | null;
+      net_settled_minor: number;
+      version: number;
+      has_pending_claim: number;
+    }>();
+
+  const closableBills = futurePendingBills.results.filter(
+    (b) => b.net_settled_minor === 0 && b.has_pending_claim === 0,
+  );
+  const conflictOnlyBills = futurePendingBills.results.filter(
+    (b) => b.net_settled_minor > 0 || b.has_pending_claim === 1,
+  );
+
   const prefs = await readPreferences(params.db);
   const localToday = getLocalDateInTimezone(prefs.timezone);
   const immediate = params.effectiveDate <= localToday;
   const nextStatus: MembershipStatus = immediate ? "ended" : "active";
   const nowIso = new Date().toISOString();
-  const guardId = crypto.randomUUID();
+  const guardIds: string[] = [];
+  const mainGuardId = crypto.randomUUID();
+  guardIds.push(mainGuardId);
 
   const statements: D1PreparedStatement[] = [
     params.db
@@ -1275,7 +1314,7 @@ export async function leaveCarMember(params: {
         `INSERT INTO _d1_guards (id, must_be_one)
          SELECT ?, CASE WHEN (SELECT version FROM memberships WHERE id = ?) = ? THEN 1 ELSE 0 END`,
       )
-      .bind(guardId, mship.id, params.expectedVersion),
+      .bind(mainGuardId, mship.id, params.expectedVersion),
     params.db
       .prepare(
         `UPDATE memberships
@@ -1294,17 +1333,71 @@ export async function leaveCarMember(params: {
         nowIso,
         mship.id,
       ),
-    params.db
-      .prepare(
-        `UPDATE bills
-         SET leave_conflict = 1, updated_at = ?
-         WHERE subject_type = 'membership'
-           AND subject_id = ?
-           AND status = 'pending'
-           AND service_start_date >= ?`,
-      )
-      .bind(nowIso, mship.id, params.effectiveDate),
   ];
+
+  const affectedBatchIds = new Set<string>();
+  for (const bill of closableBills) {
+    const billGuardId = crypto.randomUUID();
+    guardIds.push(billGuardId);
+    statements.push(
+      params.db
+        .prepare(
+          `INSERT INTO _d1_guards (id, must_be_one)
+           SELECT ?, CASE
+             WHEN (SELECT status FROM bills WHERE id = ?) = 'pending'
+              AND (SELECT net_settled_minor FROM bills WHERE id = ?) = 0
+              AND (SELECT version FROM bills WHERE id = ?) = ?
+              AND NOT EXISTS (SELECT 1 FROM payment_claims WHERE bill_id = ? AND status = 'pending')
+             THEN 1 ELSE 0 END`,
+        )
+        .bind(billGuardId, bill.id, bill.id, bill.id, bill.version, bill.id),
+      params.db
+        .prepare(
+          `UPDATE bills
+           SET status = 'voided',
+               remaining_minor = 0,
+               leave_conflict = 1,
+               void_reason = '成员已办理下车，系统自动关闭下期预出账单',
+               voided_at = ?,
+               version = version + 1,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(nowIso, nowIso, bill.id),
+    );
+    if (bill.batch_id) {
+      affectedBatchIds.add(bill.batch_id);
+    }
+  }
+
+  for (const bill of conflictOnlyBills) {
+    statements.push(
+      params.db
+        .prepare(
+          `UPDATE bills
+           SET leave_conflict = 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(nowIso, bill.id),
+    );
+  }
+
+  for (const batchId of affectedBatchIds) {
+    statements.push(
+      ...prepareBatchStatusSyncStatement(params.db, batchId, nowIso),
+      prepareOutboxStatement(params.db, {
+        eventKey: `bill.void:leave:${batchId}:${mship.id}`,
+        eventType: "bill.voided",
+        targetType: "bill_batch",
+        targetId: batchId,
+        payload: {
+          membershipId: mship.id,
+          reason: "成员已办理下车，系统自动关闭下期预出账单",
+        },
+        nowIso,
+      }),
+    );
+  }
 
   if (immediate) {
     statements.push(
@@ -1321,14 +1414,28 @@ export async function leaveCarMember(params: {
     );
   }
 
+  const summaryParts = [
+    `${mship.display_name} ${immediate ? "立即下车" : `计划于 ${params.effectiveDate} 下车`}`,
+  ];
+  if (closableBills.length > 0) {
+    summaryParts.push(`自动关闭 ${closableBills.length} 笔下期预出账单`);
+  }
+  if (conflictOnlyBills.length > 0) {
+    summaryParts.push(`标记 ${conflictOnlyBills.length} 笔冲突账单待核对`);
+  }
+
+  for (const gid of guardIds) {
+    statements.push(
+      params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(gid),
+    );
+  }
   statements.push(
-    params.db.prepare(`DELETE FROM _d1_guards WHERE id = ?`).bind(guardId),
     prepareAuditStatement(params.db, {
       actor: "owner",
       action: immediate ? "membership.leave.immediate" : "membership.leave.scheduled",
       entityType: "membership",
       entityId: mship.id,
-      summary: `${mship.display_name} ${immediate ? "立即下车" : `计划于 ${params.effectiveDate} 下车`}`,
+      summary: summaryParts.join("，"),
       requestId: params.requestId,
       createdAt: nowIso,
     }),
@@ -1339,12 +1446,17 @@ export async function leaveCarMember(params: {
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : "";
     if (msg.includes("check") || msg.includes("constraint")) {
-      return { ok: false, code: "CONFLICT", message: "下车状态更新发生并发冲突，请刷新重试。" };
+      return { ok: false, code: "CONFLICT", message: "下车状态或关联账单发生并发冲突，请刷新重试。" };
     }
     throw err;
   }
 
-  return { ok: true, immediate };
+  return {
+    ok: true,
+    immediate,
+    closedBillCount: closableBills.length,
+    conflictBillCount: conflictOnlyBills.length,
+  };
 }
 
 export async function confirmMembershipPlatformRemoval(params: {
