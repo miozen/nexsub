@@ -336,11 +336,12 @@ async function dispatchSingleOutboxRow(params: {
     payload = {};
   }
 
-  // Group batch sync / issuance / settlement edits
+  // Group batch sync / issuance / settlement edits (exclude car_batch.reminder which has its own handler below)
   if (
-    row.target_type === "bill_batch" ||
-    row.event_type === "bill_batch.issued" ||
-    row.event_type === "bill_batch.manual_sync"
+    row.event_type !== "car_batch.reminder" &&
+    (row.target_type === "bill_batch" ||
+      row.event_type === "bill_batch.issued" ||
+      row.event_type === "bill_batch.manual_sync")
   ) {
     if (!params.rules.carBillEnabled && row.event_type !== "bill_batch.manual_sync") {
       return { status: "skipped", detail: "合租账单群通知已关闭。" };
@@ -563,6 +564,7 @@ async function dispatchSingleOutboxRow(params: {
          WHERE b.batch_id = ?
            AND b.status = 'pending'
            AND b.remaining_minor > 0
+           AND b.leave_conflict = 0
            AND NOT EXISTS (SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending')`,
       )
       .bind(batchId)

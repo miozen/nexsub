@@ -22,6 +22,7 @@ export interface BatchMemberRenderLine {
   remainingMinor: number;
   displayStatus: "pending" | "partial" | "settled" | "voided";
   hasPendingClaim: boolean;
+  leaveConflict?: boolean;
 }
 
 export interface BatchRenderInput {
@@ -88,7 +89,9 @@ export function renderWhitelistedTemplate(
 }
 
 function memberStatusLabel(line: BatchMemberRenderLine): string {
-  if (line.displayStatus === "voided") return "🚫 已作废";
+  if (line.displayStatus === "voided") {
+    return line.leaveConflict ? "🚪 已下车关闭" : "🚫 已作废";
+  }
   if (line.displayStatus === "settled") return "✅ 已结清";
   if (line.hasPendingClaim) return "⏳ 待审核";
   if (line.displayStatus === "partial") return "🟡 部分付";

@@ -1167,9 +1167,17 @@ async function handleConfirmLeave(): Promise<void> {
       mship.version,
     );
     leavingMembership.value = null;
-    notice.value = res.immediate
-      ? `成员「${mship.memberDisplayName}」已立即下车并释放席位。`
-      : `已为「${mship.memberDisplayName}」设置计划下车日期（${effective}）。`;
+    const baseMsg = res.immediate
+      ? `成员「${mship.memberDisplayName}」已立即下车并释放席位`
+      : `已为「${mship.memberDisplayName}」设置计划下车日期（${effective}）`;
+    const extra: string[] = [];
+    if (res.closedBillCount > 0) {
+      extra.push(`已自动关闭 ${res.closedBillCount} 笔下期预出账单并停止催收`);
+    }
+    if (res.conflictBillCount > 0) {
+      extra.push(`${res.conflictBillCount} 笔下期账单已有收款或待审申报，已屏蔽自动催收，请前往账单页核对`);
+    }
+    notice.value = extra.length > 0 ? `${baseMsg}；${extra.join("，")}。` : `${baseMsg}。`;
     await loadAll();
   } catch (err) {
     errorMessage.value = err instanceof ApiClientError ? err.message : "下车操作失败。";

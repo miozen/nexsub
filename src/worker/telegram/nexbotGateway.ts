@@ -940,7 +940,7 @@ export async function syncBillBatchViaNexBot(params: {
       .prepare(
         `SELECT b.id AS bill_id, b.subject_id, mship.member_id, b.subject_name_snapshot AS member_display_name,
                 b.service_start_date, b.service_end_date, b.final_amount_minor,
-                b.net_settled_minor, b.remaining_minor, b.status, b.version,
+                b.net_settled_minor, b.remaining_minor, b.status, b.leave_conflict, b.version,
                 EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
          FROM bills b
          LEFT JOIN memberships mship ON b.subject_type = 'membership' AND mship.id = b.subject_id
@@ -959,6 +959,7 @@ export async function syncBillBatchViaNexBot(params: {
         net_settled_minor: number;
         remaining_minor: number;
         status: "pending" | "settled" | "voided";
+        leave_conflict: number;
         version: number;
         has_pending_claim: number;
       }>(),
@@ -1019,6 +1020,7 @@ export async function syncBillBatchViaNexBot(params: {
             ? "partial"
             : "pending",
     hasPendingClaim: b.has_pending_claim === 1,
+    leaveConflict: b.leave_conflict === 1,
   }));
 
   const rendered = renderGroupBatchMessage({
@@ -1100,7 +1102,7 @@ export async function dispatchOutboxRowViaNexBot(params: {
   detail: string;
   retryAfterSeconds?: number;
 }> {
-  const { db, env, adapter, row, rules, syncedBatchesThisRun } = params;
+  const { db, adapter, row, rules, syncedBatchesThisRun } = params;
   let payload: Record<string, unknown> = {};
   try {
     payload = JSON.parse(row.payload_json) as Record<string, unknown>;
@@ -1111,9 +1113,10 @@ export async function dispatchOutboxRowViaNexBot(params: {
   const adminRouteKey = adapter.adminRouteKey;
 
   if (
-    row.target_type === "bill_batch" ||
-    row.event_type === "bill_batch.issued" ||
-    row.event_type === "bill_batch.manual_sync"
+    row.event_type !== "car_batch.reminder" &&
+    (row.target_type === "bill_batch" ||
+      row.event_type === "bill_batch.issued" ||
+      row.event_type === "bill_batch.manual_sync")
   ) {
     if (!rules.carBillEnabled && row.event_type !== "bill_batch.manual_sync") {
       return { status: "skipped", detail: "合租账单群通知已关闭。" };
@@ -1259,6 +1262,7 @@ export async function dispatchOutboxRowViaNexBot(params: {
          WHERE b.batch_id = ?
            AND b.status = 'pending'
            AND b.remaining_minor > 0
+           AND b.leave_conflict = 0
            AND NOT EXISTS (SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending')`,
       )
       .bind(row.target_id)

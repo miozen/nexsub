@@ -337,8 +337,18 @@ export function leaveCarMemberApi(
   membershipId: string,
   effectiveDate: string,
   expectedVersion: number,
-): Promise<{ left: boolean; immediate: boolean }> {
-  return requestJson<{ left: boolean; immediate: boolean }>(
+): Promise<{
+  left: boolean;
+  immediate: boolean;
+  closedBillCount: number;
+  conflictBillCount: number;
+}> {
+  return requestJson<{
+    left: boolean;
+    immediate: boolean;
+    closedBillCount: number;
+    conflictBillCount: number;
+  }>(
     `/api/v1/memberships/${encodeURIComponent(membershipId)}/leave`,
     { method: "POST", body: { effectiveDate, expectedVersion } },
   );

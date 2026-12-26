@@ -471,7 +471,15 @@ export function registerCarsAndMembersRoutes(app: NexSubHonoApp): void {
     }
 
     return c.json(
-      successEnvelope({ left: true, immediate: result.immediate }, c.get("requestId")),
+      successEnvelope(
+        {
+          left: true,
+          immediate: result.immediate,
+          closedBillCount: result.closedBillCount,
+          conflictBillCount: result.conflictBillCount,
+        },
+        c.get("requestId"),
+      ),
       200,
     );
   });

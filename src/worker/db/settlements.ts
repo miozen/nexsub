@@ -114,7 +114,7 @@ export function prepareOutboxStatement(
     );
 }
 
-function prepareBatchStatusSyncStatement(
+export function prepareBatchStatusSyncStatement(
   db: D1Database,
   batchId: string | null,
   nowIso: string,

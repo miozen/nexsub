@@ -245,11 +245,14 @@ function formatMoney(minor: number, currencyCode: string): string {
   });
 }
 
-function formatBillStatus(status: BillItem["displayStatus"]): string {
+function formatBillStatus(
+  status: BillItem["displayStatus"],
+  leaveConflict = false,
+): string {
   if (status === "pending") return "待结算";
   if (status === "partial") return "部分结算";
   if (status === "settled") return "已结清";
-  if (status === "voided") return "已作废";
+  if (status === "voided") return leaveConflict ? "已下车关闭" : "已作废";
   return status;
 }
 
@@ -1027,7 +1030,7 @@ onBeforeUnmount(() => {
                 <strong>{{ bill.titleSnapshot }}</strong>
                 <span class="muted small">· {{ bill.subjectNameSnapshot }}</span>
                 <span :class="billStatusBadgeClass(bill.displayStatus)">
-                  {{ formatBillStatus(bill.displayStatus) }}
+                  {{ formatBillStatus(bill.displayStatus, bill.leaveConflict) }}
                 </span>
                 <span v-if="bill.hasPendingClaim" class="badge badge-degraded">待审核</span>
                 <span v-if="bill.isOverdue" class="badge badge-err">已逾期</span>
@@ -1093,7 +1096,7 @@ onBeforeUnmount(() => {
           <div class="row-gap" style="flex-wrap: wrap">
             <h3 class="card-title">{{ activeDetail.bill.titleSnapshot }}</h3>
             <span :class="billStatusBadgeClass(activeDetail.bill.displayStatus)">
-              {{ formatBillStatus(activeDetail.bill.displayStatus) }}
+              {{ formatBillStatus(activeDetail.bill.displayStatus, activeDetail.bill.leaveConflict) }}
             </span>
           </div>
           <button

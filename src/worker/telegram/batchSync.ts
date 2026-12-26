@@ -39,6 +39,7 @@ interface BatchBillJoinRow {
   net_settled_minor: number;
   remaining_minor: number;
   status: "pending" | "settled" | "voided";
+  leave_conflict: number;
   version: number;
   has_pending_claim: number;
 }
@@ -119,7 +120,7 @@ async function syncBillBatchUnlocked(params: {
       .prepare(
         `SELECT b.id AS bill_id, b.subject_id, mship.member_id, b.subject_name_snapshot AS member_display_name,
                 b.service_start_date, b.service_end_date, b.final_amount_minor,
-                b.net_settled_minor, b.remaining_minor, b.status, b.version,
+                b.net_settled_minor, b.remaining_minor, b.status, b.leave_conflict, b.version,
                 EXISTS(SELECT 1 FROM payment_claims pc WHERE pc.bill_id = b.id AND pc.status = 'pending') AS has_pending_claim
          FROM bills b
          LEFT JOIN memberships mship ON b.subject_type = 'membership' AND mship.id = b.subject_id
@@ -218,6 +219,7 @@ async function syncBillBatchUnlocked(params: {
       remainingMinor: b.remaining_minor,
       displayStatus,
       hasPendingClaim: b.has_pending_claim === 1,
+      leaveConflict: b.leave_conflict === 1,
     };
   });
 
