@@ -1164,6 +1164,7 @@ export async function readNotificationRules(db: D1Database): Promise<Notificatio
       low_balance_enabled: number;
       car_bill_enabled: number;
       overdue_reminder_enabled: number;
+      overdue_reminder_interval_days: number | null;
       leave_reminder_enabled: number;
       daily_digest_enabled: number;
       daily_digest_only_when_todos: number;
@@ -1180,6 +1181,7 @@ export async function readNotificationRules(db: D1Database): Promise<Notificatio
       lowBalanceEnabled: true,
       carBillEnabled: true,
       overdueReminderEnabled: true,
+      overdueReminderIntervalDays: 3,
       leaveReminderEnabled: true,
       dailyDigestEnabled: true,
       dailyDigestOnlyWhenTodos: true,
@@ -1196,6 +1198,13 @@ export async function readNotificationRules(db: D1Database): Promise<Notificatio
     lowBalanceEnabled: row.low_balance_enabled === 1,
     carBillEnabled: row.car_bill_enabled === 1,
     overdueReminderEnabled: row.overdue_reminder_enabled === 1,
+    overdueReminderIntervalDays:
+      typeof row.overdue_reminder_interval_days === "number" &&
+      Number.isInteger(row.overdue_reminder_interval_days) &&
+      row.overdue_reminder_interval_days >= 1 &&
+      row.overdue_reminder_interval_days <= 30
+        ? row.overdue_reminder_interval_days
+        : 3,
     leaveReminderEnabled: row.leave_reminder_enabled === 1,
     dailyDigestEnabled: row.daily_digest_enabled === 1,
     dailyDigestOnlyWhenTodos: row.daily_digest_only_when_todos === 1,
@@ -1213,6 +1222,13 @@ export async function updateNotificationRules(params: {
 }): Promise<NotificationRulesConfig> {
   const current = await readNotificationRules(params.db);
   const next = { ...current, ...params.patch };
+  if (
+    !Number.isInteger(next.overdueReminderIntervalDays) ||
+    next.overdueReminderIntervalDays < 1 ||
+    next.overdueReminderIntervalDays > 30
+  ) {
+    throw new Error("逾期提醒间隔天数必须为 1 到 30 之间的整数。");
+  }
   const nowIso = new Date().toISOString();
 
   await params.db.batch([
@@ -1224,6 +1240,7 @@ export async function updateNotificationRules(params: {
              low_balance_enabled = ?,
              car_bill_enabled = ?,
              overdue_reminder_enabled = ?,
+             overdue_reminder_interval_days = ?,
              leave_reminder_enabled = ?,
              daily_digest_enabled = ?,
              daily_digest_only_when_todos = ?,
@@ -1239,6 +1256,7 @@ export async function updateNotificationRules(params: {
         next.lowBalanceEnabled ? 1 : 0,
         next.carBillEnabled ? 1 : 0,
         next.overdueReminderEnabled ? 1 : 0,
+        next.overdueReminderIntervalDays,
         next.leaveReminderEnabled ? 1 : 0,
         next.dailyDigestEnabled ? 1 : 0,
         next.dailyDigestOnlyWhenTodos ? 1 : 0,

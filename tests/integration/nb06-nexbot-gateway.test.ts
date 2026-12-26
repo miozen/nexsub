@@ -155,7 +155,7 @@ describe("NB-06 Integration: NexSub <-> NexBot Gateway Mode, HMAC Inbound, Dupli
     const gwEnv: TestEnv = {
       ...testEnv,
       APP_ENV: "test",
-      EXPECTED_SCHEMA_VERSION: "12",
+      EXPECTED_SCHEMA_VERSION: "13",
       TELEGRAM_GATEWAY_MODE: "nexbot",
       NEXBOT_API_BASE_URL: "https://nexbot.example.test",
       NEXBOT_SERVICE_KEY: "nexsub",

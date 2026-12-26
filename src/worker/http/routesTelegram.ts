@@ -630,6 +630,14 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
     const { db } = await requireSchemaGate(c, { allowMaintenance: false });
     await requireAuthenticatedSession(c, db, { verifyCsrf: true });
     const body = await parseJsonObject(c);
+    let overdueReminderIntervalDays: number | undefined;
+    if (Object.prototype.hasOwnProperty.call(body, "overdueReminderIntervalDays")) {
+      const raw = body.overdueReminderIntervalDays;
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > 30) {
+        throw new AppHttpError(400, "BAD_INPUT", "逾期提醒间隔天数必须为 1 到 30 之间的整数。");
+      }
+      overdueReminderIntervalDays = raw;
+    }
     const rules = await updateNotificationRules({
       db,
       patch: {
@@ -638,6 +646,9 @@ export function registerTelegramAndSchedulerRoutes(app: NexSubHonoApp): void {
         lowBalanceEnabled: readOptionalBoolean(body, "lowBalanceEnabled"),
         carBillEnabled: readOptionalBoolean(body, "carBillEnabled"),
         overdueReminderEnabled: readOptionalBoolean(body, "overdueReminderEnabled"),
+        ...(overdueReminderIntervalDays !== undefined
+          ? { overdueReminderIntervalDays }
+          : {}),
         leaveReminderEnabled: readOptionalBoolean(body, "leaveReminderEnabled"),
         dailyDigestEnabled: readOptionalBoolean(body, "dailyDigestEnabled"),
         dailyDigestOnlyWhenTodos: readOptionalBoolean(body, "dailyDigestOnlyWhenTodos"),

@@ -141,7 +141,7 @@ export async function readBackupModuleStatus(
         updated_at: string;
       }>(),
     db
-      .prepare(`SELECT * FROM backup_records ORDER BY created_at DESC LIMIT 30`)
+      .prepare(`SELECT * FROM backup_records ORDER BY created_at DESC, rowid DESC LIMIT 30`)
       .all<{
         id: string;
         backup_kind: BackupRecordItem["backupKind"];
@@ -160,7 +160,7 @@ export async function readBackupModuleStatus(
         created_at: string;
       }>(),
     db
-      .prepare(`SELECT * FROM restore_jobs ORDER BY created_at DESC LIMIT 20`)
+      .prepare(`SELECT * FROM restore_jobs ORDER BY created_at DESC, rowid DESC LIMIT 20`)
       .all<{
         id: string;
         source_manifest_sha256: string;

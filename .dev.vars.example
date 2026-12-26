@@ -6,7 +6,7 @@
 
 APP_ENV=development
 APP_VERSION=0.1.0
-EXPECTED_SCHEMA_VERSION=12
+EXPECTED_SCHEMA_VERSION=13
 
 # S01.2 Owner Setup & Recovery Secrets (set via Cloudflare Secrets in production):
 # ADMIN_BOOTSTRAP_SECRET=replace-with-random-bootstrap-secret-min-16-chars

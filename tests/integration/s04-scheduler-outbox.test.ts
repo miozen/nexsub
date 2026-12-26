@@ -29,7 +29,7 @@ import {
 import type { WorkerBindings } from "../../src/worker/env";
 import { createApp } from "../../src/worker/http/app";
 import { processOutboxQueue } from "../../src/worker/scheduler/outbox";
-import { runScheduledCycle } from "../../src/worker/scheduler/runner";
+import { claimAndEnqueueReminder, runScheduledCycle } from "../../src/worker/scheduler/runner";
 import { syncBillBatchToTelegram } from "../../src/worker/telegram/batchSync";
 import { TelegramApiClient, type TelegramTransport } from "../../src/worker/telegram/client";
 import { handleTelegramWebhookRequest } from "../../src/worker/telegram/webhook";
@@ -420,7 +420,7 @@ describe("S04 Scheduler, Lease Guards, Outbox Retries/Unknown, Overdue Limits & 
       db: cfgEnv.DB,
       env: cfgEnv,
       runKind: "cron",
-      asOfDate: "2026-12-09", // overdue +8 days (> day 7 cutoff: no new overdue reminder)
+      asOfDate: "2026-12-09", // overdue +8 days (not divisible by default interval N=3)
       now: new Date("2026-12-09T02:00:00Z"),
     });
 
@@ -1075,7 +1075,7 @@ describe("S04 Scheduler, Lease Guards, Outbox Retries/Unknown, Overdue Limits & 
     expect(events[0]?.buttonLabels.some((t) => t.includes("成员A"))).toBe(false);
     expect(events[0]?.buttonLabels.some((t) => t.includes("成员B"))).toBe(true);
 
-    // 4) 12-28 09:00 (pre_1) & 12-30 09:00 (od_1): only B is reminded; neither A nor conflict C is reminded
+    // 4) D305: due-1 (12-28) does NOT fire; overdue +3 (2027-01-01, default N=3) reminds ONLY B (neither A nor conflict C)
     events.length = 0;
     await runScheduledCycle({
       db: cfgEnv.DB,
@@ -1085,23 +1085,19 @@ describe("S04 Scheduler, Lease Guards, Outbox Retries/Unknown, Overdue Limits & 
       now: new Date("2026-12-28T01:00:00Z"),
       transport: mockTransport,
     });
-    expect(events.length).toBe(1);
-    expect(events[0]?.text).toContain("明日到期付款提醒");
-    expect(events[0]?.text).toContain("成员B");
-    expect(events[0]?.text).not.toContain("成员A");
-    expect(events[0]?.text).not.toContain("成员C");
+    expect(events.length).toBe(0);
 
     events.length = 0;
     await runScheduledCycle({
       db: cfgEnv.DB,
       env: cfgEnv,
       runKind: "cron",
-      asOfDate: "2026-12-30",
-      now: new Date("2026-12-30T01:00:00Z"),
+      asOfDate: "2027-01-01",
+      now: new Date("2027-01-01T01:00:00Z"),
       transport: mockTransport,
     });
     expect(events.length).toBe(1);
-    expect(events[0]?.text).toContain("逾期第 1 天付款提醒");
+    expect(events[0]?.text).toContain("逾期第 3 天付款提醒");
     expect(events[0]?.text).toContain("成员B");
     expect(events[0]?.text).not.toContain("成员A");
     expect(events[0]?.text).not.toContain("成员C");
@@ -1129,5 +1125,351 @@ describe("S04 Scheduler, Lease Guards, Outbox Retries/Unknown, Overdue Limits & 
     expect(nextBillsA?.cnt).toBe(0);
     expect(nextBillsB?.cnt).toBe(1);
     expect(events.some((e) => e.text.includes("成员B") && !e.text.includes("成员A"))).toBe(true);
+  });
+
+  it("D305: marks expired leases for car_batch.reminder and admin.digest as unknown while keeping in-place edits retryable", async () => {
+    const { env: cfgEnv } = await setupInitializedEnv();
+    const expiredIso = "2026-12-15T00:00:00.000Z";
+    const now = new Date("2026-12-15T01:00:00.000Z");
+
+    await cfgEnv.DB.batch([
+      cfgEnv.DB.prepare(
+        `INSERT INTO outbox_events (id, event_key, event_type, target_type, target_id, payload_json, status, attempts, next_attempt_at, lease_until, created_at, updated_at)
+         VALUES ('obx_exp_rem', 'exp_rem', 'car_batch.reminder', 'bill_batch', 'batch_1', '{}', 'leased', 1, ?, ?, ?, ?)`,
+      ).bind(expiredIso, expiredIso, expiredIso, expiredIso),
+      cfgEnv.DB.prepare(
+        `INSERT INTO outbox_events (id, event_key, event_type, target_type, target_id, payload_json, status, attempts, next_attempt_at, lease_until, created_at, updated_at)
+         VALUES ('obx_exp_dig', 'exp_dig', 'admin.digest', 'admin', '1', '{"text":"digest"}', 'leased', 1, ?, ?, ?, ?)`,
+      ).bind(expiredIso, expiredIso, expiredIso, expiredIso),
+      cfgEnv.DB.prepare(
+        `INSERT INTO outbox_events (id, event_key, event_type, target_type, target_id, payload_json, status, attempts, next_attempt_at, lease_until, created_at, updated_at)
+         VALUES ('obx_exp_edit', 'exp_edit', 'bill.payment_recorded', 'bill_batch', 'batch_1', '{}', 'leased', 1, ?, ?, ?, ?)`,
+      ).bind(expiredIso, expiredIso, expiredIso, expiredIso),
+    ]);
+
+    await processOutboxQueue({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runtimeEpoch: 1,
+      now,
+      limit: 10,
+      transport: {
+        async callMethod() {
+          return { httpStatus: 500, json: { ok: false, description: "temporary network error" } };
+        },
+      },
+    });
+
+    const rows = await cfgEnv.DB
+      .prepare(`SELECT id, status, attempts FROM outbox_events WHERE id IN ('obx_exp_rem', 'obx_exp_dig', 'obx_exp_edit')`)
+      .all<{ id: string; status: string; attempts: number }>();
+    const rowById = Object.fromEntries(rows.results.map((r) => [r.id, r]));
+    expect(rowById["obx_exp_rem"]?.status).toBe("unknown");
+    expect(rowById["obx_exp_rem"]?.attempts).toBe(1);
+    expect(rowById["obx_exp_dig"]?.status).toBe("unknown");
+    expect(rowById["obx_exp_dig"]?.attempts).toBe(1);
+    expect(rowById["obx_exp_edit"]?.status).not.toBe("unknown");
+    expect(rowById["obx_exp_edit"]?.attempts).toBe(2);
+  });
+
+  it("D305: rolls back both reminder_dispatches and outbox_events when either batch write fails, and stays idempotent on retry", async () => {
+    const { env: cfgEnv } = await setupInitializedEnv();
+    const nowIso = "2026-12-15T01:00:00.000Z";
+
+    // Case 1: Fail second statement (reminder_dispatches) -> outbox_events must also roll back
+    await cfgEnv.DB.prepare(
+      `CREATE TRIGGER fail_dispatch_insert
+       BEFORE INSERT ON reminder_dispatches
+       WHEN NEW.dispatch_key = 'atomic_fail_dispatch'
+       BEGIN
+         SELECT RAISE(ABORT, 'injected dispatch failure');
+       END`,
+    ).run();
+
+    await expect(
+      claimAndEnqueueReminder({
+        db: cfgEnv.DB,
+        dispatchKey: "atomic_fail_dispatch",
+        ruleKind: "daily_digest",
+        entityId: "1",
+        localDate: "2026-12-15",
+        eventType: "admin.digest",
+        targetType: "admin",
+        targetId: "1",
+        payload: { text: "fail dispatch" },
+        nowIso,
+      }),
+    ).rejects.toThrow();
+
+    const obxAfterDispatchFail = await cfgEnv.DB
+      .prepare(`SELECT COUNT(*) AS cnt FROM outbox_events WHERE event_key = 'atomic_fail_dispatch'`)
+      .first<{ cnt: number }>();
+    const dispAfterDispatchFail = await cfgEnv.DB
+      .prepare(`SELECT COUNT(*) AS cnt FROM reminder_dispatches WHERE dispatch_key = 'atomic_fail_dispatch'`)
+      .first<{ cnt: number }>();
+    expect(obxAfterDispatchFail?.cnt).toBe(0);
+    expect(dispAfterDispatchFail?.cnt).toBe(0);
+
+    // Case 2: Fail first statement (outbox_events) -> reminder_dispatches must also roll back
+    await cfgEnv.DB.prepare(
+      `CREATE TRIGGER fail_outbox_insert
+       BEFORE INSERT ON outbox_events
+       WHEN NEW.event_key = 'atomic_fail_outbox'
+       BEGIN
+         SELECT RAISE(ABORT, 'injected outbox failure');
+       END`,
+    ).run();
+
+    await expect(
+      claimAndEnqueueReminder({
+        db: cfgEnv.DB,
+        dispatchKey: "atomic_fail_outbox",
+        ruleKind: "daily_digest",
+        entityId: "1",
+        localDate: "2026-12-15",
+        eventType: "admin.digest",
+        targetType: "admin",
+        targetId: "1",
+        payload: { text: "fail outbox" },
+        nowIso,
+      }),
+    ).rejects.toThrow();
+
+    const obxAfterOutboxFail = await cfgEnv.DB
+      .prepare(`SELECT COUNT(*) AS cnt FROM outbox_events WHERE event_key = 'atomic_fail_outbox'`)
+      .first<{ cnt: number }>();
+    const dispAfterOutboxFail = await cfgEnv.DB
+      .prepare(`SELECT COUNT(*) AS cnt FROM reminder_dispatches WHERE dispatch_key = 'atomic_fail_outbox'`)
+      .first<{ cnt: number }>();
+    expect(obxAfterOutboxFail?.cnt).toBe(0);
+    expect(dispAfterOutboxFail?.cnt).toBe(0);
+
+    // Case 3: Normal atomic enqueue + idempotent duplicate run
+    const first = await claimAndEnqueueReminder({
+      db: cfgEnv.DB,
+      dispatchKey: "atomic_ok_1",
+      ruleKind: "daily_digest",
+      entityId: "1",
+      localDate: "2026-12-15",
+      eventType: "admin.digest",
+      targetType: "admin",
+      targetId: "1",
+      payload: { text: "ok" },
+      nowIso,
+    });
+    const second = await claimAndEnqueueReminder({
+      db: cfgEnv.DB,
+      dispatchKey: "atomic_ok_1",
+      ruleKind: "daily_digest",
+      entityId: "1",
+      localDate: "2026-12-15",
+      eventType: "admin.digest",
+      targetType: "admin",
+      targetId: "1",
+      payload: { text: "ok" },
+      nowIso,
+    });
+    expect(first).toBe(true);
+    expect(second).toBe(false);
+    const okCount = await cfgEnv.DB
+      .prepare(`SELECT COUNT(*) AS cnt FROM outbox_events WHERE event_key = 'atomic_ok_1'`)
+      .first<{ cnt: number }>();
+    expect(okCount?.cnt).toBe(1);
+  });
+
+  it("D305: fires overdue reminders on N and 2N days, skips N-1/duplicate/disabled/paid-off", async () => {
+    const { env: cfgEnv } = await setupInitializedEnv();
+
+    const sub = await createSubscription({
+      db: cfgEnv.DB,
+      name: "Spotify 家庭车",
+      businessType: "shared_host",
+      billingMode: "recurring",
+      amountMinor: 3000,
+      currencyCode: "CNY",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      anchorDate: "2026-12-10",
+      leadDaysOverride: 0,
+      autoRenew: false,
+      requestId: "req_d305_sub",
+    });
+    if (!sub.ok) throw new Error(sub.message);
+
+    const car = await createCar({
+      db: cfgEnv.DB,
+      subscriptionId: sub.subscriptionId,
+      title: "Spotify 家庭车",
+      totalCapacity: 4,
+      reservedOwnerSeats: 1,
+      reservedPendingSeats: 0,
+      disabledSeats: 0,
+      defaultAmountMinor: 1500,
+      currencyCode: "CNY",
+      requestId: "req_d305_car",
+    });
+    if (!car.ok) throw new Error(car.message);
+
+    const mem = await createMember({
+      db: cfgEnv.DB,
+      displayName: "车友甲",
+      tgUserId: "305001",
+      requestId: "req_d305_mem",
+    });
+    if (!mem.ok) throw new Error(mem.message);
+
+    const join = await joinCarMember({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      memberId: mem.member.id,
+      startDate: "2026-12-10",
+      anchorDate: "2026-12-10",
+      cycleUnit: "month",
+      cycleInterval: 1,
+      leadDaysOverride: 0,
+      priceConfirmed: true,
+      joinChargeMode: "next_cycle",
+      requestId: "req_d305_join",
+    });
+    if (!join.ok) throw new Error(join.message);
+
+    const targetId = await upsertTelegramTarget({
+      db: cfgEnv.DB,
+      chatId: "-100305001",
+      chatType: "supergroup",
+      title: "逾期测试群",
+      botCanSend: true,
+      botCanPin: true,
+    });
+    await upsertCarNotificationConfig({
+      db: cfgEnv.DB,
+      carId: car.carId,
+      targetId,
+      qrAssetIds: [],
+      themeOverride: null,
+      pinBillOverride: false,
+      customTitle: "",
+      customOpening: "",
+      customClosing: "",
+      customSalutation: "",
+      hideOptionalSummary: false,
+      notifyEnabled: true,
+      requestId: "req_d305_cfg",
+    });
+
+    // Configure interval N = 4
+    await updateNotificationRules({
+      db: cfgEnv.DB,
+      patch: { overdueReminderEnabled: true, overdueReminderIntervalDays: 4 },
+      requestId: "req_d305_rules",
+    });
+
+    const sentTexts: string[] = [];
+    const mockTransport: TelegramTransport = {
+      async callMethod(_tok, method, body) {
+        const b = body as Record<string, unknown>;
+        if (method === "sendMessage") {
+          sentTexts.push(String(b.text ?? ""));
+          return { httpStatus: 200, json: { ok: true, result: { message_id: 400 + sentTexts.length } } };
+        }
+        return { httpStatus: 200, json: { ok: true, result: true } };
+      },
+    };
+
+    // Issue on due_date 2026-12-10 09:00 Asia/Shanghai -> initial bill sent
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-10",
+      now: new Date("2026-12-10T01:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(sentTexts.length).toBe(1);
+
+    // Day N-1 = 3 (2026-12-13): must NOT fire
+    sentTexts.length = 0;
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-13",
+      now: new Date("2026-12-13T01:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(sentTexts.length).toBe(0);
+
+    // Day N = 4 (2026-12-14): fires once
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-14",
+      now: new Date("2026-12-14T01:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(sentTexts.length).toBe(1);
+    expect(sentTexts[0]).toContain("逾期第 4 天付款提醒");
+
+    // Same day duplicate run (2026-12-14 10:00): must NOT fire again
+    const dupRun = await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-14",
+      now: new Date("2026-12-14T02:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(dupRun.scheduledReminders).toBe(0);
+    expect(sentTexts.length).toBe(1);
+
+    // Day 2N = 8 (2026-12-18) with toggle OFF: must NOT fire
+    await updateNotificationRules({
+      db: cfgEnv.DB,
+      patch: { overdueReminderEnabled: false },
+      requestId: "req_d305_off",
+    });
+    sentTexts.length = 0;
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-18",
+      now: new Date("2026-12-18T01:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(sentTexts.length).toBe(0);
+
+    // Turn toggle back ON on day 2N = 8 (2026-12-18 10:00): fires once
+    await updateNotificationRules({
+      db: cfgEnv.DB,
+      patch: { overdueReminderEnabled: true },
+      requestId: "req_d305_on",
+    });
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-18",
+      now: new Date("2026-12-18T02:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(sentTexts.length).toBe(1);
+    expect(sentTexts[0]).toContain("逾期第 8 天付款提醒");
+
+    // Mark bill as settled, then run on day 3N = 12 (2026-12-22): must NOT fire
+    await cfgEnv.DB.prepare(
+      `UPDATE bills SET status = 'settled', remaining_minor = 0, net_settled_minor = final_amount_minor WHERE direction = 'receivable'`,
+    ).run();
+    sentTexts.length = 0;
+    await runScheduledCycle({
+      db: cfgEnv.DB,
+      env: cfgEnv,
+      runKind: "cron",
+      asOfDate: "2026-12-22",
+      now: new Date("2026-12-22T01:00:00Z"),
+      transport: mockTransport,
+    });
+    expect(sentTexts.length).toBe(0);
   });
 });
