@@ -1773,7 +1773,7 @@ onBeforeUnmount(() => {
         <p v-if="mergedBackupRestoreLogs.length === 0" class="notice">
           暂无备份或恢复过程日志。
         </p>
-        <div v-else class="stack">
+        <div v-else class="stack list-scroll">
           <div v-for="entry in mergedBackupRestoreLogs" :key="entry.key" class="list-item">
             <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
               <div class="row-gap" style="flex-wrap: wrap">
@@ -1990,7 +1990,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="auditEvents.length === 0" class="muted">暂无匹配的操作记录。</div>
-        <div v-else class="stack">
+        <div v-else class="stack list-scroll">
           <div v-for="ev in auditEvents" :key="ev.id" class="list-item">
             <div class="stack" style="gap: 0.15rem; flex: 1; min-width: 0">
               <div class="row-gap" style="flex-wrap: wrap">

@@ -550,7 +550,7 @@ onBeforeUnmount(() => {
 
         <div v-if="props.loading" class="muted">加载中...</div>
         <div v-else-if="visibleJoinedShares.length === 0" class="muted">暂无拼车记录。</div>
-        <div v-else class="stack">
+        <div v-else class="stack list-scroll">
           <template v-for="sub in visibleJoinedShares" :key="sub.id">
             <article class="list-item" :class="{ inactive: sub.status === 'archived' }">
               <div class="stack" style="gap: 0.25rem; flex: 1">

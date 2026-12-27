@@ -966,7 +966,7 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
         {{ showInactive ? "暂无账户，请点击右上角「+ 新建账户」创建。" : "暂无启用中的账户。" }}
       </p>
 
-      <div v-else class="stack">
+      <div v-else class="stack list-scroll">
         <div
           v-for="acct in visibleAccounts"
           :key="acct.id"
@@ -1088,7 +1088,7 @@ async function handleDeleteQr(qr: QrAssetItem): Promise<void> {
       </div>
 
       <p v-if="!globalLedger.length" class="notice">暂无资金流水记录。</p>
-      <div v-else class="stack">
+      <div v-else class="stack list-scroll">
         <div v-for="item in globalLedger" :key="item.id" class="list-item">
           <div style="min-width: 0; flex: 1">
             <div class="row-gap" style="flex-wrap: wrap">
