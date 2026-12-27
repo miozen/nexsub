@@ -639,7 +639,7 @@ onBeforeUnmount(() => {
 
       <div v-if="loading" class="muted">加载中...</div>
       <div v-else-if="visibleSubscriptions.length === 0" class="muted">暂无订阅记录。</div>
-      <div v-else class="stack">
+      <div v-else class="stack list-scroll">
         <template v-for="sub in visibleSubscriptions" :key="sub.id">
           <article
             class="list-item"

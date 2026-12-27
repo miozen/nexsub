@@ -306,7 +306,7 @@ onBeforeUnmount(() => {
 
         <div v-if="props.loading" class="muted">加载中...</div>
         <div v-else-if="visibleMembers.length === 0" class="muted">暂无成员记录，点击右上角「+ 新建成员」添加。</div>
-        <div v-else class="stack">
+        <div v-else class="stack list-scroll">
           <div
             v-for="m in visibleMembers"
             :key="m.id"

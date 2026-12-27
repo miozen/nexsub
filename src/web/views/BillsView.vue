@@ -1006,7 +1006,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="loading" class="muted">加载中...</div>
       <div v-else-if="filteredBills.length === 0" class="muted">当前筛选条件下暂无账单。</div>
-      <div v-else class="stack">
+      <div v-else class="stack list-scroll">
         <div
           v-for="bill in filteredBills"
           :key="bill.id"

@@ -1335,7 +1335,7 @@ onBeforeUnmount(() => {
         <div v-if="targets.length === 0" class="muted">
           暂无合租群。将机器人加入合租群后会自动发现，或点击右上角「+ 添加合租群」。
         </div>
-        <div v-else class="stack">
+        <div v-else class="stack list-scroll">
           <div v-for="t in targets" :key="t.id" class="list-item">
             <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
               <div class="row-gap" style="flex-wrap: wrap">
@@ -1392,7 +1392,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="discoveries.length === 0" class="muted">暂无已发现的群成员身份。</div>
-        <div v-else class="stack">
+        <div v-else class="stack list-scroll">
           <div v-for="d in discoveries" :key="d.id" class="list-item">
             <div class="stack" style="gap: 0.15rem; flex: 1; min-width: 0">
               <div class="row-gap" style="flex-wrap: wrap">
@@ -1434,7 +1434,7 @@ onBeforeUnmount(() => {
         <div v-if="cars.length === 0" class="muted">
           暂无自建合租车，请先在「合租」页创建合租车。
         </div>
-        <div v-else class="stack">
+        <div v-else class="stack list-scroll">
           <div v-for="car in cars" :key="car.id" class="list-item">
             <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
               <div class="row-gap" style="flex-wrap: wrap">
@@ -1697,7 +1697,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="outbox.length === 0" class="muted">暂无消息发送记录。</div>
-        <div v-else class="stack">
+        <div v-else class="stack list-scroll">
           <div v-for="o in outbox" :key="o.id" class="list-item">
             <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
               <div class="row-gap" style="flex-wrap: wrap">
@@ -1751,7 +1751,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="jobRuns.length === 0" class="muted">暂无任务执行记录。</div>
-        <div v-else class="stack">
+        <div v-else class="stack list-scroll">
           <div v-for="r in jobRuns" :key="r.id" class="list-item">
             <div class="stack" style="gap: 0.2rem; flex: 1; min-width: 0">
               <div class="row-gap" style="flex-wrap: wrap">
