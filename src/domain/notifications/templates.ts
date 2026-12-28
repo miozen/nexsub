@@ -88,9 +88,31 @@ export function renderWhitelistedTemplate(
   });
 }
 
+function formatBatchAmount(
+  minor: number,
+  currencyCode: string,
+  minorUnits: number,
+  theme: MessageTheme,
+): string {
+  if (theme === "attendant" && currencyCode.toUpperCase() === "CNY") {
+    const safe = Number.isSafeInteger(minor) ? minor : 0;
+    const sign = safe < 0 ? "-" : "";
+    const abs = Math.abs(safe);
+    if (minorUnits <= 0) {
+      return `${sign}￥${abs}`;
+    }
+    const scale = 10n ** BigInt(minorUnits);
+    const absBig = BigInt(abs);
+    const whole = absBig / scale;
+    const frac = String(absBig % scale).padStart(minorUnits, "0");
+    return `${sign}￥${whole.toString()}.${frac}`;
+  }
+  return formatMinorAmount(minor, currencyCode, minorUnits);
+}
+
 function memberStatusLabel(line: BatchMemberRenderLine): string {
   if (line.displayStatus === "voided") {
-    return line.leaveConflict ? "🚪 已下车关闭" : "🚫 已作废";
+    return line.leaveConflict ? "🚪 已下车" : "🚫 已作废";
   }
   if (line.displayStatus === "settled") return "✅ 已结清";
   if (line.hasPendingClaim) return "⏳ 待审核";
@@ -197,14 +219,14 @@ export function renderGroupBatchMessage(
   }
   if (!input.template.hideOptionalSummary) {
     lines.push(
-      `本批应收：<b>${escapeTgHtml(formatMinorAmount(totalFinalMinor, input.currencyCode, minorUnits))}</b> ｜ 剩余待收：<b>${escapeTgHtml(formatMinorAmount(totalRemainingMinor, input.currencyCode, minorUnits))}</b>`,
+      `本批应收：<b>${escapeTgHtml(formatBatchAmount(totalFinalMinor, input.currencyCode, minorUnits, input.theme))}</b> ｜ 剩余待收：<b>${escapeTgHtml(formatBatchAmount(totalRemainingMinor, input.currencyCode, minorUnits, input.theme))}</b>`,
     );
   }
 
   lines.push("");
   lines.push("<b>成员明细：</b>");
   const formattedAmounts = input.members.map((m) =>
-    formatMinorAmount(m.finalAmountMinor, input.currencyCode, minorUnits),
+    formatBatchAmount(m.finalAmountMinor, input.currencyCode, minorUnits, input.theme),
   );
   const maxAmountLen = formattedAmounts.reduce((max, s) => Math.max(max, s.length), 0);
 
@@ -216,7 +238,7 @@ export function renderGroupBatchMessage(
 
     const extras: string[] = [];
     if (m.displayStatus === "partial" || (m.remainingMinor !== m.finalAmountMinor && m.remainingMinor > 0)) {
-      extras.push(`待付 ${formatMinorAmount(m.remainingMinor, input.currencyCode, minorUnits)}`);
+      extras.push(`待付 ${formatBatchAmount(m.remainingMinor, input.currencyCode, minorUnits, input.theme)}`);
     }
     if (primaryPeriod && period !== primaryPeriod) {
       extras.push(period);

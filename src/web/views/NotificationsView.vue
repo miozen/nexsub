@@ -807,6 +807,52 @@ async function handleSaveRules(): Promise<void> {
   }
 }
 
+interface TgPreviewToken {
+  kind: "text" | "bold" | "code";
+  text: string;
+}
+
+function decodeTgHtmlEntities(raw: string): string {
+  return raw
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&amp;", "&");
+}
+
+function parseTelegramHtmlLine(line: string): TgPreviewToken[] {
+  const tokens: TgPreviewToken[] = [];
+  const regex = /<(b|code)>([\s\S]*?)<\/\1>/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push({
+        kind: "text",
+        text: decodeTgHtmlEntities(line.slice(lastIndex, match.index)),
+      });
+    }
+    tokens.push({
+      kind: match[1] === "b" ? "bold" : "code",
+      text: decodeTgHtmlEntities(match[2] ?? ""),
+    });
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < line.length) {
+    tokens.push({
+      kind: "text",
+      text: decodeTgHtmlEntities(line.slice(lastIndex)),
+    });
+  }
+  return tokens;
+}
+
+const parsedPreviewLines = computed<TgPreviewToken[][]>(() => {
+  if (!previewResult.value) return [];
+  return previewResult.value.text.split("\n").map(parseTelegramHtmlLine);
+});
+
 async function refreshTemplatePreview(): Promise<void> {
   if (!templateForm.value) return;
   previewLoading.value = true;
@@ -1675,10 +1721,31 @@ onBeforeUnmount(() => {
             <span class="skeleton-line" style="width: 60%" />
             <span class="skeleton-line" style="width: 100%; height: 6rem" />
           </div>
-          <div v-else-if="previewResult" class="tg-preview-bubble">
-            <pre class="preview-pre">{{ previewResult.text }}</pre>
+          <div v-else-if="previewResult" class="tg-preview-stage">
+            <div class="tg-preview-bubble">
+              <div v-if="previewResult.mode === 'photo_caption'" class="tg-preview-media">
+                <span>🖼️ 收款二维码（图文消息顶部附带）</span>
+              </div>
+              <div class="tg-preview-body">
+                <div
+                  v-for="(lineTokens, idx) in parsedPreviewLines"
+                  :key="idx"
+                  class="tg-preview-line"
+                  :class="{ 'tg-preview-line-empty': lineTokens.length === 0 }"
+                >
+                  <template v-for="(tok, tIdx) in lineTokens" :key="tIdx">
+                    <strong v-if="tok.kind === 'bold'">{{ tok.text }}</strong>
+                    <code v-else-if="tok.kind === 'code'" class="tg-preview-code">{{ tok.text }}</code>
+                    <template v-else>{{ tok.text }}</template>
+                  </template>
+                </div>
+              </div>
+              <div class="tg-preview-meta">
+                <span>📌 09:00</span>
+              </div>
+            </div>
             <div v-if="!previewResult.buttonsRemoved" class="tg-preview-btn">
-              💳 我已付款
+              ✅ 我已付款 · 示例成员 B（月付）
             </div>
           </div>
           <p v-else class="muted small">正在准备预览内容...</p>
