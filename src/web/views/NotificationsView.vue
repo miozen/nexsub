@@ -1744,8 +1744,13 @@ onBeforeUnmount(() => {
                 <span>📌 09:00</span>
               </div>
             </div>
-            <div v-if="!previewResult.buttonsRemoved" class="tg-preview-btn">
-              ✅ 我已付款 · 示例成员 B（月付）
+            <div v-if="!previewResult.buttonsRemoved" class="stack" style="gap: 0.35rem">
+              <div class="tg-preview-btn">
+                ✅ 我已付款 · 示例成员 B
+              </div>
+              <div class="tg-preview-btn">
+                ✅ 我已付款 · 示例成员 D
+              </div>
             </div>
           </div>
           <p v-else class="muted small">正在准备预览内容...</p>
