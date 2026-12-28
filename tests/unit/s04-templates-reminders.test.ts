@@ -68,10 +68,46 @@ describe("S04 Templates, Safe Escaping, Splitting & Reminder Logic (AC-M01, AC-M
     expect(rendered.text).toContain("&lt;img src=x onerror=1&gt;");
     expect(rendered.text).toContain("2026-12-15 ~ 2027-03-15");
     expect(rendered.text).toContain("2026-12-15 ~ 2027-12-15");
-    expect(rendered.text).toContain("45.00 CNY");
-    expect(rendered.text).toContain("150.00 CNY");
+    expect(rendered.text).toContain("￥45.00");
+    expect(rendered.text).toContain("￥150.00");
+    expect(rendered.text).not.toContain("CNY");
     expect(rendered.mode).toBe("photo_caption");
     expect(rendered.buttonsRemoved).toBe(false);
+
+    const plainRendered = renderGroupBatchMessage({
+      carTitle: "Plain Car",
+      startDate: "2026-12-15",
+      dueDate: "2026-12-15",
+      currencyCode: "CNY",
+      minorUnits: 2,
+      batchStatus: "open",
+      theme: "plain",
+      template: {
+        titleTemplate: DEFAULT_TEMPLATE_VALUES.titleTemplate,
+        openingTemplate: DEFAULT_TEMPLATE_VALUES.openingTemplate,
+        closingTemplate: DEFAULT_TEMPLATE_VALUES.closingTemplate,
+        salutation: "车友",
+        hideOptionalSummary: false,
+      },
+      members: [
+        {
+          billId: "b_left",
+          memberDisplayName: "下车成员",
+          serviceStartDate: "2026-12-15",
+          serviceEndDate: "2027-01-15",
+          finalAmountMinor: 1800,
+          netSettledMinor: 0,
+          remainingMinor: 0,
+          displayStatus: "voided",
+          hasPendingClaim: false,
+          leaveConflict: true,
+        },
+      ],
+      hasQr: false,
+    });
+    expect(plainRendered.text).toContain("18.00 CNY");
+    expect(plainRendered.text).toContain("🚪 已下车");
+    expect(plainRendered.text).not.toContain("已下车关闭");
   });
 
   it("degrades long QR caption to text_plus_photo_reply and splits long lists without truncating amounts", () => {

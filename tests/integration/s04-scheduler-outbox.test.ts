@@ -1061,7 +1061,7 @@ describe("S04 Scheduler, Lease Guards, Outbox Retries/Unknown, Overdue Limits & 
       .first<{ status: string; remaining_minor: number; leave_conflict: number }>();
     expect(billAAfter).toEqual({ status: "voided", remaining_minor: 0, leave_conflict: 1 });
 
-    // Dispatch outbox -> group message edited in place: A shows 已下车关闭 and A's button is removed
+    // Dispatch outbox -> group message edited in place: A shows 已下车 and A's button is removed
     events.length = 0;
     await processOutboxQueue({
       db: cfgEnv.DB,
@@ -1071,7 +1071,8 @@ describe("S04 Scheduler, Lease Guards, Outbox Retries/Unknown, Overdue Limits & 
     });
     expect(events.length).toBe(1);
     expect(events[0]?.method).toBe("editMessageText");
-    expect(events[0]?.text).toContain("已下车关闭");
+    expect(events[0]?.text).toContain("🚪 已下车");
+    expect(events[0]?.text).not.toContain("已下车关闭");
     expect(events[0]?.buttonLabels.some((t) => t.includes("成员A"))).toBe(false);
     expect(events[0]?.buttonLabels.some((t) => t.includes("成员B"))).toBe(true);
 
